@@ -41,7 +41,7 @@ void WriteMetricToResponse(const Metric& metric,
   span<Token> proto_path(proto_metric.token_path);
   PW_CHECK_INT_LE(path.size(), proto_path.size());
   std::copy(path.begin(), path.end(), proto_path.begin());
-  proto_metric.token_path_count = path.size();
+  proto_metric.token_path_count = static_cast<pb_size_t>(path.size());
 
   // Copy the metric value.
   if (metric.is_float()) {
@@ -130,8 +130,9 @@ bool FindMetricByAddress(const MetricList& metrics,
                          const GroupList& groups,
                          uint64_t address) {
   bool found = false;
-  metrics.ForEach([&](const auto& metric) {
-    if (reinterpret_cast<uint64_t>(&metric) == address) {
+  metrics.for_each([&](const auto& metric) {
+    if (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&metric)) ==
+        address) {
       found = true;
     }
   });
@@ -139,7 +140,7 @@ bool FindMetricByAddress(const MetricList& metrics,
     return true;
   }
 
-  groups.ForEach([&](const auto& group) {
+  groups.for_each([&](const auto& group) {
     if (FindMetricByAddress(group.metrics(), group.children(), address)) {
       found = true;
     }

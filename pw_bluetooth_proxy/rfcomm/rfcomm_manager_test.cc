@@ -80,6 +80,8 @@ class MockL2capChannelManager final : public L2capChannelManagerInterface {
 
   uint32_t intercept_channel_count() const { return intercept_channel_count_; }
 
+  MockChannelProxy* last_channel_proxy() const { return last_channel_proxy_; }
+
  private:
   Result<UniquePtr<ChannelProxy>> DoInterceptCreditBasedFlowControlChannel(
       ConnectionHandle,
@@ -550,6 +552,63 @@ TEST_F(RfcommManagerTest, CallbacksAreSafe) {
   EXPECT_EQ(event, RfcommEvent::kChannelClosedByRemote);
 }
 
+TEST_F(RfcommManagerTest, ReceiveCallbackDoesNotHoldMutex) {
+  pw::Vector<uint8_t, 256> received_pdu;
+  bool write_success = false;
+  auto mbuf_for_write = multibuf_allocator_.AllocateContiguous(1);
+  ASSERT_TRUE(mbuf_for_write.has_value());
+  multibuf::MultiBuf& mbuf_for_write_ref = mbuf_for_write.value();
+
+  struct {
+    RfcommManager* manager;
+    multibuf::MultiBuf* mbuf;
+    bool* write_success;
+    pw::Vector<uint8_t, 256>* received_pdu;
+  } capture = {&manager_, &mbuf_for_write_ref, &write_success, &received_pdu};
+
+  auto receive_cb = [&capture](multibuf::MultiBuf&& pdu) {
+    capture.received_pdu->resize(pdu.size());
+    std::ignore = pdu.CopyTo(as_writable_bytes(span(*capture.received_pdu)));
+
+    // Verify that calling Write() from within the receive callback is safe.
+    // It should NOT deadlock on `connections_mutex_`.
+    auto write_status = capture.manager->Write(kConnectionHandle1,
+                                               kChannelNumber1,
+                                               RfcommDirection::kResponder,
+                                               std::move(*capture.mbuf));
+    *capture.write_success = write_status.status.ok();
+  };
+
+  auto channel_result =
+      manager_.AcquireRfcommChannel(multibuf_allocator_,
+                                    kConnectionHandle1,
+                                    kChannelNumber1,
+                                    RfcommDirection::kResponder,
+                                    true,
+                                    kDefaultConfig,
+                                    kDefaultConfig,
+                                    std::move(receive_cb),
+                                    nullptr);
+  EXPECT_TRUE(channel_result.ok());
+
+  // Send a valid UIH frame for channel_number 1 (Responder = DLCI 4) to trigger
+  // the receive callback.
+  const pw::Vector<uint8_t, 5> kPdu = {0x11, 0xEF, 0x03, 0x01, 0xbf};
+  auto mbuf_result = multibuf_allocator_.AllocateContiguous(kPdu.size());
+  ASSERT_TRUE(mbuf_result.has_value());
+  ASSERT_EQ(mbuf_result->CopyFrom(as_bytes(span(kPdu))).status(),
+            pw::OkStatus());
+  bool handled = l2cap_manager_.TriggerControllerPdu(std::move(*mbuf_result),
+                                                     kConnectionHandle1,
+                                                     kDefaultConfig.cid,
+                                                     kDefaultConfig.cid);
+  EXPECT_FALSE(handled);
+
+  // The callback should have been executed, and since the channel is still
+  // open, the nested Write should succeed.
+  EXPECT_TRUE(write_success);
+}
+
 TEST_F(RfcommManagerTest, ReleaseLastChannelClosesConnection) {
   auto channel1 = manager_.AcquireRfcommChannel(multibuf_allocator_,
                                                 kConnectionHandle1,
@@ -621,6 +680,85 @@ TEST_F(RfcommManagerTest, ReleaseLastChannelClosesConnection) {
                                     nullptr);
   EXPECT_TRUE(channel_after_close.ok());
   EXPECT_EQ(l2cap_manager_.intercept_channel_count(), 2u);
+}
+
+TEST_F(RfcommManagerTest, SendAdditionalRxCredits) {
+  auto channel_result =
+      manager_.AcquireRfcommChannel(multibuf_allocator_,
+                                    kConnectionHandle1,
+                                    kChannelNumber1,
+                                    RfcommDirection::kInitiator,
+                                    true,
+                                    kDefaultConfig,
+                                    kDefaultConfig,
+                                    nullptr,
+                                    nullptr);
+  EXPECT_TRUE(channel_result.ok());
+
+  const uint8_t kAdditionalCredits = 5;
+  EXPECT_EQ(manager_.SendAdditionalRxCredits(kConnectionHandle1,
+                                             kChannelNumber1,
+                                             RfcommDirection::kInitiator,
+                                             kAdditionalCredits),
+            OkStatus());
+
+  ASSERT_NE(l2cap_manager_.last_channel_proxy(), nullptr);
+  auto payload = l2cap_manager_.last_channel_proxy()->last_written_payload();
+  ASSERT_FALSE(payload.empty());
+
+  // A credit packet is a UIH frame with a length of 0.
+  EXPECT_EQ(payload.size(),
+            1 + static_cast<size_t>(
+                    emboss::RfcommDataFrameOverhead::WITH_SHORT_HEADER));
+
+  // Address field: channel_number=2, D=1 (initiated by initiator), C/R=1 (from
+  // initiator), EA=1
+  const uint8_t expected_address =
+      (kChannelNumber1 << 3) | (1 << 2) | (1 << 1) | 1;
+  EXPECT_EQ(payload[0], expected_address);
+
+  // Control field: UIH with P/F bit.
+  EXPECT_EQ(payload[1],
+            static_cast<uint8_t>(
+                emboss::RfcommFrameType::
+                    UNNUMBERED_INFORMATION_WITH_HEADER_CHECK_AND_POLL_FINAL));
+
+  // Length field: 0 byte of info.
+  const uint8_t expected_length = (0 << 1) | 1;
+  EXPECT_EQ(payload[2], expected_length);
+
+  // Info field: number of credits.
+  EXPECT_EQ(payload[3], kAdditionalCredits);
+}
+
+TEST_F(RfcommManagerTest, SendAdditionalRxCreditsNotFound) {
+  const uint8_t kAdditionalCredits = 5;
+
+  // Connection does not exist.
+  EXPECT_EQ(manager_.SendAdditionalRxCredits(kConnectionHandle1,
+                                             kChannelNumber1,
+                                             RfcommDirection::kInitiator,
+                                             kAdditionalCredits),
+            Status::NotFound());
+
+  auto channel_result =
+      manager_.AcquireRfcommChannel(multibuf_allocator_,
+                                    kConnectionHandle1,
+                                    kChannelNumber1,
+                                    RfcommDirection::kInitiator,
+                                    true,
+                                    kDefaultConfig,
+                                    kDefaultConfig,
+                                    nullptr,
+                                    nullptr);
+  EXPECT_TRUE(channel_result.ok());
+
+  // Channel does not exist.
+  EXPECT_EQ(manager_.SendAdditionalRxCredits(kConnectionHandle1,
+                                             kChannelNumber2,
+                                             RfcommDirection::kInitiator,
+                                             kAdditionalCredits),
+            Status::NotFound());
 }
 
 }  // namespace pw::bluetooth::proxy::rfcomm

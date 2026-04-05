@@ -17,6 +17,7 @@
 
 #include <memory>
 
+#include "pw_async/dispatcher.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/constants.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/advertising_handle_map.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/local_address_delegate.h"
@@ -51,6 +52,7 @@ class AdvertisingIntervalRange final {
 class LowEnergyAdvertiser : public LocalAddressClient {
  public:
   explicit LowEnergyAdvertiser(hci::Transport::WeakPtr hci,
+                               pw::async::Dispatcher& dispatcher,
                                uint16_t max_advertising_data_length);
   ~LowEnergyAdvertiser() override = default;
 
@@ -181,14 +183,16 @@ class LowEnergyAdvertiser : public LocalAddressClient {
 
   // Stops advertisement on all currently advertising addresses. Idempotent and
   // asynchronous.
-  virtual void StopAdvertising(
-      fit::function<void(Result<>)> result_cb = nullptr) = 0;
+  virtual void StopAdvertising(fit::function<void(Result<>)> result_cb) = 0;
+  void StopAdvertising() { StopAdvertising(nullptr); }
 
   // Stops the advertisement identified by |handle|. Idempotent and
   // asynchronous.
-  virtual void StopAdvertising(
-      hci::AdvertisementId advertisement_id,
-      fit::function<void(Result<>)> result_cb = nullptr) = 0;
+  virtual void StopAdvertising(hci::AdvertisementId advertisement_id,
+                               fit::function<void(Result<>)> result_cb) = 0;
+  void StopAdvertising(hci::AdvertisementId advertisement_id) {
+    StopAdvertising(advertisement_id, nullptr);
+  }
 
   // Callback for an incoming LE connection. This function should be called in
   // reaction to any connection that was not initiated locally. This object will
@@ -365,6 +369,7 @@ class LowEnergyAdvertiser : public LocalAddressClient {
   bool EnqueueStopAdvertisingCommands(hci::AdvertisementId advertisement_id);
 
   hci::Transport::WeakPtr hci_;
+  pw::async::Dispatcher& dispatcher_;
   std::unique_ptr<SequentialCommandRunner> hci_cmd_runner_;
   StagedParameters staged_parameters_;
 

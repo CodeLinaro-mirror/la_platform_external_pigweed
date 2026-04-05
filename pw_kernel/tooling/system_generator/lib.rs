@@ -26,8 +26,13 @@ use serde::de::DeserializeOwned;
 pub mod mpu_validation;
 pub mod system_config;
 
+use mpu_validation::MpuValidationMode;
+use mpu_validation::pmsav7::validate_pmsav7_layout;
 use system_config::ObjectConfig::Interrupt;
-use system_config::{InterruptTableConfig, MemoryMapping, MemoryMappingType, SystemConfig};
+use system_config::{
+    InterruptTableConfig, MemoryMapping, MemoryMappingType, ObjectConfig, ProcessObjectConfig,
+    SystemConfig, ThreadObjectConfig,
+};
 
 #[derive(Debug, Parser)]
 pub struct Cli {
@@ -63,13 +68,25 @@ fn parse_template(s: &str) -> Result<(String, PathBuf), String> {
 #[derive(Subcommand, Debug)]
 enum Command {
     RenderTargetTemplate,
-    RenderAppTemplate(AppLinkerScriptArgs),
+    RenderAppTemplate(AppArgs),
 }
 
 #[derive(Args, Debug)]
-pub struct AppLinkerScriptArgs {
-    #[arg(long, required = true)]
+pub struct AppArgs {
+    #[arg(long)]
     pub app_name: String,
+
+    #[arg(long)]
+    pub process_name: Option<String>,
+}
+
+/// Context defining the specific app and process being passed to the app template for rendering.
+#[derive(Serialize)]
+pub struct AppRenderContext<'a, A: ArchConfigInterface + Serialize> {
+    pub arch: &'a A,
+    pub app: &'a system_config::AppConfig,
+    pub process: &'a system_config::ProcessConfig,
+    pub is_multi_process_app: bool,
 }
 
 pub trait ArchConfigInterface {
@@ -99,28 +116,16 @@ pub fn parse_config<A: ArchConfigInterface + DeserializeOwned>(
 const FLASH_ALIGNMENT: u64 = 4;
 const RAM_ALIGNMENT: u64 = 8;
 
-impl ArchConfigInterface for system_config::Armv8MConfig {
-    fn get_arch_crate_name(&self) -> &'static str {
-        "arch_arm_cortex_m"
-    }
-
-    fn get_start_fn_address(&self, flash_start_address: u64) -> u64 {
-        // On Armv8M, the +1 is to denote thumb mode.
-        flash_start_address + 1
-    }
-
-    fn calculate_and_validate_config(
-        &mut self,
-        config: &mut system_config::BaseConfig,
-    ) -> Result<()> {
-        for app in &mut config.apps {
-            // Add a ReadOnlyExecutable mapping for the kernel's code into userspace
-            // to allow the cortex_m's `svc_return` to drop privaldge and still
-            // be executable.
-            //
-            // TODO: https://pwbug.dev/465500606 - Isolate `svc_return` into its own section
-            // to allow selectively mapping it into userspace instead of the whole kernel.
-            app.process.memory_mappings.insert(
+/// Map the kernel's flash region as `ReadOnlyExecutable` into every app's
+/// address space. This is required so that `svc_return` remains executable
+/// after the privilege drop on Cortex-M.
+///
+/// TODO: https://pwbug.dev/465500606 - Isolate `svc_return` into its own
+/// section to allow mapping only that instead of the whole kernel flash.
+fn cortex_m_add_kernel_code_mapping(config: &mut system_config::BaseConfig) {
+    for app in &mut config.apps {
+        for process in &mut app.processes {
+            process.memory_mappings.insert(
                 0,
                 MemoryMapping {
                     name: "kernel_code".to_string(),
@@ -130,32 +135,141 @@ impl ArchConfigInterface for system_config::Armv8MConfig {
                 },
             );
         }
+    }
+}
 
+impl ArchConfigInterface for system_config::Armv8MConfig {
+    fn get_arch_crate_name(&self) -> &'static str {
+        "arch_arm_cortex_m"
+    }
+
+    fn get_start_fn_address(&self, flash_start_address: u64) -> u64 {
+        // +1 to set the Thumb mode bit in the reset vector.
+        flash_start_address + 1
+    }
+
+    fn calculate_and_validate_config(
+        &mut self,
+        config: &mut system_config::BaseConfig,
+    ) -> Result<()> {
+        cortex_m_add_kernel_code_mapping(config);
+
+        // PMSAv8 requires all region base addresses and sizes to be aligned to
+        // 32 bytes (the minimum MPU region granularity).
         for app in &config.apps {
-            for mapping in &app.process.memory_mappings {
-                if mapping.start_address % 32 != 0 {
-                    return Err(anyhow!(
-                        "Unaligned memory mapping: application {}'s memory mapping {}'s start address ({:#10x}) must be aligned to 32 bytes",
-                        app.name,
-                        mapping.name,
-                        mapping.start_address,
-                    ));
-                }
-                if mapping.size_bytes % 32 != 0 {
-                    return Err(anyhow!(
-                        "Unaligned memory mapping: application {}'s memory mapping {}'s size ({}) must be aligned to 32 bytes",
-                        app.name,
-                        mapping.name,
-                        mapping.size_bytes,
-                    ));
+            for process in &app.processes {
+                for mapping in &process.memory_mappings {
+                    if mapping.start_address % 32 != 0 {
+                        return Err(anyhow!(
+                            "Unaligned memory mapping: process {} in application {}'s memory mapping {}'s start address ({:#10x}) must be aligned to 32 bytes",
+                            process.name,
+                            app.name,
+                            mapping.name,
+                            mapping.start_address,
+                        ));
+                    }
+                    if mapping.size_bytes % 32 != 0 {
+                        return Err(anyhow!(
+                            "Unaligned memory mapping: process {} in application {}'s memory mapping {}'s size ({}) must be aligned to 32 bytes",
+                            process.name,
+                            app.name,
+                            mapping.name,
+                            mapping.size_bytes,
+                        ));
+                    }
                 }
             }
         }
+
         Ok(())
     }
 
     fn get_interrupt_table_link_section(&self) -> Option<String> {
         Some(".vector_table.interrupts".to_string())
+    }
+}
+
+impl ArchConfigInterface for system_config::Armv7MConfig {
+    fn get_arch_crate_name(&self) -> &'static str {
+        "arch_arm_cortex_m"
+    }
+
+    fn get_start_fn_address(&self, flash_start_address: u64) -> u64 {
+        // +1 to set the Thumb mode bit in the reset vector.
+        flash_start_address + 1
+    }
+
+    fn calculate_and_validate_config(
+        &mut self,
+        config: &mut system_config::BaseConfig,
+    ) -> Result<()> {
+        cortex_m_add_kernel_code_mapping(config);
+        Ok(())
+    }
+
+    fn get_interrupt_table_link_section(&self) -> Option<String> {
+        Some(".vector_table.interrupts".to_string())
+    }
+
+    fn validate_mpu(&self, config: &system_config::BaseConfig) -> Result<()> {
+        let kernel = &config.kernel;
+
+        // Build app list: (name, flash_start, flash_end, ram_start, ram_end)
+        let apps: Vec<_> = config
+            .apps
+            .iter()
+            .map(|app| {
+                (
+                    app.name.clone(),
+                    app.flash_start_address,
+                    app.flash_start_address + app.flash_size_bytes,
+                    app.ram_start_address,
+                    app.ram_start_address + app.ram_size_bytes,
+                )
+            })
+            .collect();
+
+        let issues = validate_pmsav7_layout(
+            kernel.flash_start_address,
+            kernel.flash_start_address + kernel.flash_size_bytes,
+            kernel.ram_start_address,
+            kernel.ram_start_address + kernel.ram_size_bytes,
+            &apps,
+        );
+
+        if issues.is_empty() {
+            return Ok(());
+        }
+
+        // Report issues based on validation mode
+        let mode = kernel.mpu_validation;
+        let has_errors = issues.iter().any(|i| i.is_error);
+
+        for issue in &issues {
+            match mode {
+                MpuValidationMode::Strict => {
+                    eprintln!("error: {}", issue);
+                }
+                MpuValidationMode::Warn => {
+                    if issue.is_error {
+                        eprintln!("warning: {}", issue);
+                    } else {
+                        eprintln!("info: {}", issue);
+                    }
+                }
+                MpuValidationMode::Permissive => {
+                    // Silent - no output in permissive mode
+                }
+            }
+        }
+
+        if mode == MpuValidationMode::Strict && has_errors {
+            return Err(anyhow!(
+                "PMSAv7 MPU validation failed. Use mpu_validation: \"warn\" to continue anyway."
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -195,12 +309,15 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
         };
 
         instance.env.add_filter("hex", hex);
+        instance.env.add_filter("to_lower_ident", to_lower_ident);
+        instance.env.add_filter("to_upper_ident", to_upper_ident);
         for (name, path) in instance.cli.common_args.templates.clone() {
             let template = fs::read_to_string(path)?;
             instance.env.add_template_owned(name, template)?;
         }
 
         instance.populate_addresses();
+        instance.populate_process_and_thread_objects()?;
         // This must be called after populate_addresses.
         instance.populate_memory_mappings();
         instance.populate_interrupt_table()?;
@@ -219,7 +336,7 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
     pub fn generate(&mut self) -> Result<()> {
         let out_str = match &self.cli.command {
             Command::RenderTargetTemplate => self.render_system()?,
-            Command::RenderAppTemplate(args) => self.render_app_linker_script(&args.app_name)?,
+            Command::RenderAppTemplate(args) => self.render_app_template(args)?,
         };
 
         let mut file = File::create(&self.cli.common_args.output)?;
@@ -234,17 +351,48 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
             .context("Could not render system template")
     }
 
-    fn render_app_linker_script(&self, app_name: &String) -> Result<String> {
+    fn render_app_template(&self, args: &AppArgs) -> Result<String> {
         let template = self.env.get_template("app")?;
         let app = self
             .config
             .base
             .apps
             .iter()
-            .find(|a| a.name == *app_name)
-            .ok_or_else(|| anyhow!("Unable to find app \"{app_name}\" in system manifest"))?;
+            .find(|a| a.name == args.app_name)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Unable to find app \"{0}\" in system manifest",
+                    args.app_name
+                )
+            })?;
+
+        let (process, is_multi_process_app) = match &args.process_name {
+            Some(process_name) => {
+                let p = app
+                    .processes
+                    .iter()
+                    .find(|p| &p.name == process_name)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Unable to find process \"{0}\" in app \"{1}\"",
+                            process_name,
+                            args.app_name
+                        )
+                    })?;
+                (p, true)
+            }
+            None => (&app.processes[0], false),
+        };
+
+        let context = AppRenderContext {
+            arch: &self.config.arch,
+            app,
+            process,
+            is_multi_process_app,
+        };
+
         template
-            .render(app)
+            .render(&context)
             .context("Could not render app template")
     }
 
@@ -287,26 +435,118 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
         }
     }
 
+    fn resolve_linked_process(
+        apps: &[system_config::AppConfig],
+        linked_process: &str,
+    ) -> Option<(String, String)> {
+        for app in apps {
+            if let Some(proc) = app.processes.iter().find(|pr| pr.name == linked_process) {
+                return Some((app.name.clone(), proc.name.clone()));
+            }
+        }
+        None
+    }
+
+    fn populate_process_objects(
+        process: &mut system_config::ProcessConfig,
+        app_name: &str,
+        apps: &[system_config::AppConfig],
+    ) -> Result<()> {
+        let process_name = &process.name;
+        // Verify user-declared process objects
+        for object in &mut process.objects {
+            if let ObjectConfig::Process(p) = object {
+                if p.name == "process" {
+                    return Err(anyhow::anyhow!(
+                        "Process '{}' in App '{}' manually requested a process object named 'process'. This is reserved for the process's own handle.",
+                        process_name,
+                        app_name
+                    ));
+                }
+
+                if let Some((resolved_app, resolved_process)) =
+                    Self::resolve_linked_process(apps, &p.linked_process)
+                {
+                    p.process_object_name = std::format!(
+                        "object_{}_{}_process",
+                        resolved_app.to_lowercase(),
+                        resolved_process.to_lowercase()
+                    );
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "Process '{}' in App '{}' requested handle to process object '{}' linked to '{}' but no such process found in system config",
+                        process_name,
+                        app_name,
+                        p.name,
+                        p.linked_process
+                    ));
+                }
+            }
+        }
+
+        // Add Process object for this process's own process. A fixed name is
+        // used so that generic code can be written to access a process's own
+        // process object.
+        process
+            .objects
+            .push(ObjectConfig::Process(ProcessObjectConfig {
+                name: "process".to_string(),
+                linked_process: process.name.clone(),
+                process_object_name: std::format!(
+                    "object_{}_{}_process",
+                    app_name.to_lowercase().replace(" ", "_"),
+                    process.name.to_lowercase().replace(" ", "_")
+                ),
+            }));
+
+        Ok(())
+    }
+
+    fn populate_thread_objects(process: &mut system_config::ProcessConfig) {
+        for thread in &process.threads {
+            process
+                .objects
+                .push(ObjectConfig::Thread(ThreadObjectConfig {
+                    name: thread.name.clone(),
+                }));
+        }
+    }
+
+    fn populate_process_and_thread_objects(&mut self) -> Result<()> {
+        let apps = self.config.base.apps.clone();
+
+        for app in self.config.base.apps.iter_mut() {
+            let app_name = &app.name;
+            for process in &mut app.processes {
+                Self::populate_process_objects(process, app_name, &apps)?;
+                Self::populate_thread_objects(process);
+            }
+        }
+        Ok(())
+    }
+
     fn populate_memory_mappings(&mut self) {
         for app in self.config.base.apps.iter_mut() {
-            app.process.memory_mappings.insert(
-                0,
-                MemoryMapping {
-                    name: "flash".to_string(),
-                    ty: MemoryMappingType::ReadOnlyExecutable,
-                    start_address: app.flash_start_address,
-                    size_bytes: app.flash_size_bytes,
-                },
-            );
-            app.process.memory_mappings.insert(
-                1,
-                MemoryMapping {
-                    name: "ram".to_string(),
-                    ty: MemoryMappingType::ReadWriteData,
-                    start_address: app.ram_start_address,
-                    size_bytes: app.ram_size_bytes,
-                },
-            );
+            for process in &mut app.processes {
+                process.memory_mappings.insert(
+                    0,
+                    MemoryMapping {
+                        name: "flash".to_string(),
+                        ty: MemoryMappingType::ReadOnlyExecutable,
+                        start_address: app.flash_start_address,
+                        size_bytes: app.flash_size_bytes,
+                    },
+                );
+                process.memory_mappings.insert(
+                    1,
+                    MemoryMapping {
+                        name: "ram".to_string(),
+                        ty: MemoryMappingType::ReadWriteData,
+                        start_address: app.ram_start_address,
+                        size_bytes: app.ram_size_bytes,
+                    },
+                );
+            }
         }
     }
 
@@ -314,62 +554,65 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
         // Add any interrupts handled by interrupt objects.
         for app in &mut self.config.base.apps {
             let app_name = &app.name;
-            for object in &mut app.process.objects {
-                let object_name = object.name().to_string();
-                let &mut Interrupt(ref mut interrupt_config) = object else {
-                    continue;
-                };
+            for process in &mut app.processes {
+                for object in &mut process.objects {
+                    let object_name = object.name().to_string();
+                    let &mut Interrupt(ref mut interrupt_config) = object else {
+                        continue;
+                    };
 
-                // Allow defining interrupt objects without requiring an interrupt_table
-                // to also be defined in the config.
-                if self.config.base.kernel.interrupt_table.is_none() {
-                    self.config.base.kernel.interrupt_table = Some(InterruptTableConfig::default());
-                }
+                    // Allow defining interrupt objects without requiring an interrupt_table
+                    // to also be defined in the config.
+                    if self.config.base.kernel.interrupt_table.is_none() {
+                        self.config.base.kernel.interrupt_table =
+                            Some(InterruptTableConfig::default());
+                    }
 
-                let interrupt_table = self.config.base.kernel.interrupt_table.as_mut().unwrap();
+                    let interrupt_table = self.config.base.kernel.interrupt_table.as_mut().unwrap();
 
-                interrupt_config.object_ref_name =
-                    std::format!("INTERRUPT_OBJECT_{app_name}_{object_name}").to_uppercase();
+                    interrupt_config.object_ref_name =
+                        std::format!("INTERRUPT_OBJECT_{app_name}_{object_name}").to_uppercase();
 
-                if interrupt_config.irqs.len() > 16 {
-                    return Err(anyhow!(
-                        "Interrupt object {} in app {} has more than 16 interrupts",
-                        object_name,
-                        app_name,
-                    ));
-                }
-
-                for (index, irq_config) in interrupt_config.irqs.iter().enumerate() {
-                    let irq_name = &irq_config.name;
-                    let irq = irq_config.number;
-
-                    if interrupt_table.table.contains_key(&*irq.to_string()) {
+                    if interrupt_config.irqs.len() > 16 {
                         return Err(anyhow!(
-                            "IRQ {}={} in app {} object {} already handled.",
-                            irq_name,
-                            irq,
+                            "Interrupt object {} in app {} has more than 16 interrupts",
+                            object_name,
                             app_name,
-                            object_name
                         ));
                     }
 
-                    let handler_name =
-                        std::format!("interrupt_handler_{app_name}_{object_name}_{irq_name}")
-                            .to_lowercase();
+                    for (index, irq_config) in interrupt_config.irqs.iter().enumerate() {
+                        let irq_name = &irq_config.name;
+                        let irq = irq_config.number;
 
-                    interrupt_table
-                        .ordered_table
-                        .insert(irq, handler_name.clone());
+                        if interrupt_table.table.contains_key(&*irq.to_string()) {
+                            return Err(anyhow!(
+                                "IRQ {}={} in app {} object {} already handled.",
+                                irq_name,
+                                irq,
+                                app_name,
+                                object_name
+                            ));
+                        }
 
-                    interrupt_config.handlers.insert(irq, handler_name.clone());
+                        let handler_name =
+                            std::format!("interrupt_handler_{app_name}_{object_name}_{irq_name}")
+                                .to_lowercase();
 
-                    interrupt_config.interrupt_signal_map.insert(
-                        irq_name.to_string(),
-                        std::format!(
-                            "Signals::INTERRUPT_{}",
-                            (b'A' + u8::try_from(index).unwrap()) as char
-                        ),
-                    );
+                        interrupt_table
+                            .ordered_table
+                            .insert(irq, handler_name.clone());
+
+                        interrupt_config.handlers.insert(irq, handler_name.clone());
+
+                        interrupt_config.interrupt_signal_map.insert(
+                            irq_name.to_string(),
+                            std::format!(
+                                "Signals::INTERRUPT_{}",
+                                (b'A' + u8::try_from(index).unwrap()) as char
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -407,8 +650,21 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
     }
 }
 
+//
 // Custom filters
+//
+
 #[must_use]
 pub fn hex(_state: &State, value: usize) -> String {
     format!("{value:#x}")
+}
+
+#[must_use]
+pub fn to_lower_ident(_state: &State, value: String) -> String {
+    value.replace(" ", "_").to_lowercase()
+}
+
+#[must_use]
+pub fn to_upper_ident(_state: &State, value: String) -> String {
+    value.replace(" ", "_").to_uppercase()
 }

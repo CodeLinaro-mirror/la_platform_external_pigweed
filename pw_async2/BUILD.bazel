@@ -56,7 +56,6 @@ pw_cc_test(
 cc_library(
     name = "pw_async2",
     srcs = [
-        "context.cc",
         "dispatcher.cc",
         "future.cc",
         "runnable_dispatcher.cc",
@@ -91,6 +90,7 @@ cc_library(
         "//pw_chrono:system_clock",
         "//pw_containers:intrusive_forward_list",
         "//pw_containers:intrusive_list",
+        "//pw_containers:intrusive_queue",
         "//pw_containers:optional",
         "//pw_function",
         "//pw_log",
@@ -802,7 +802,6 @@ pw_cc_test(
     }),
     deps = [
         ":channel",
-        ":dispatcher",
         ":pw_async2",
         ":testing",
         "//pw_allocator:testing",
@@ -818,7 +817,6 @@ pw_cc_test(
     deps = [
         ":channel",
         ":coro",
-        ":dispatcher",
         ":pw_async2",
         ":testing",
         "//pw_allocator:testing",

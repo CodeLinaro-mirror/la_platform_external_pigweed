@@ -97,13 +97,14 @@ set(PW_BLUETOOTH_PROXY_PUBLIC_DEPS
   pw_allocator
   pw_allocator.best_fit
   pw_allocator.synchronized_allocator
+  pw_async2
   pw_async2.basic_dispatcher
   pw_async2.channel
-  pw_async2.dispatcher
   pw_bluetooth.emboss_hci_data
   pw_bluetooth.emboss_hci_events
   pw_bluetooth.emboss_hci_h4
   pw_bluetooth.emboss_l2cap_frames
+  pw_bluetooth_proxy.config
   pw_bytes
   pw_containers.flat_map
   pw_containers.inline_queue

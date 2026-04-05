@@ -383,7 +383,7 @@ class WorkflowsManager:
                 config = self._get_build_config(fragment)
                 fragment.ClearField('use_config')
                 fragment.build_config.CopyFrom(config)
-            if hasattr(fragment, "use_outputs"):
+            if hasattr(fragment, "use_output"):
                 for spec_name in fragment.use_output:
                     fragment.output_spec.append(
                         self._shared_output_specs[spec_name],
@@ -610,6 +610,7 @@ class WorkflowsManager:
                 group = workflows_pb2.OutputGroup()
                 group.matching_files.extend(outputs)
                 group.strip_prefix = spec.strip_prefix
+                group.add_prefix = spec.add_prefix
                 result.output_groups.append(group)
 
         return result

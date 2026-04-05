@@ -82,6 +82,9 @@ class MergerTest(fake_filesystem_unittest.TestCase):
 
     def setUp(self):
         self.setUpPyfakefs()
+        # pylint: disable=protected-access
+        merger._resolve_single_external_path.cache_clear()
+        # pylint: enable=protected-access
         self.workspace_root = Path('/workspace')
         self.output_base = Path(
             '/home/somebody/.cache/bazel/_bazel_somebody/123abc'
@@ -180,6 +183,11 @@ class MergerTest(fake_filesystem_unittest.TestCase):
             self.workspace_root / 'bazel-out', self.output_path
         )
 
+    def test_aspect_path_has_pigweed_prefix(self):
+        """Ensure the aspect path uses the @pigweed repository prefix."""
+        # pylint: disable=protected-access
+        self.assertTrue(merger._COMPILE_COMMANDS_ASPECT.startswith('@pigweed'))
+
     def test_no_fragments_found(self):
         with io.StringIO() as buf, redirect_stderr(buf):
             with self.assertRaises(SystemExit):
@@ -216,6 +224,47 @@ class MergerTest(fake_filesystem_unittest.TestCase):
         self.assertEqual(len(data), 1)
         self.assertEqual(data[0]['file'], 'a.cc')
         self.assertEqual(data[0]['directory'], str(self.workspace_root))
+
+    def test_merge_with_headers(self):
+        """Test that headers from target_info are included with source flags."""
+        _create_fragment(
+            self.fs,
+            self.output_path,
+            'target1',
+            'k8-fastbuild',
+            [
+                {
+                    'file': 'a.cc',
+                    'directory': '__WORKSPACE_ROOT__',
+                    'arguments': ['c', 'd'],
+                }
+            ],
+            target_info=[
+                {
+                    'label': '//target1',
+                    'srcs': ['a.cc'],
+                    'hdrs': ['a.h'],
+                    'deps': [],
+                }
+            ],
+        )
+        self.assertEqual(merger.main(), 0)
+        merged_path = (
+            self.workspace_root
+            / '.compile_commands'
+            / 'k8-fastbuild'
+            / 'compile_commands.json'
+        )
+        with open(merged_path, 'r') as f:
+            data = json.load(f)
+        # Should have a.cc AND a.h
+        self.assertEqual(len(data), 2)
+        files = {item['file'] for item in data}
+        self.assertIn('a.cc', files)
+        self.assertIn('a.h', files)
+        # Verify a.h has the same arguments as a.cc
+        header_cmd = next(item for item in data if item['file'] == 'a.h')
+        self.assertEqual(header_cmd['arguments'], ['c', 'd'])
 
     def test_validate_environment_symlinks(self):
         """Test that _validate_environment resolves symlinks (e.g. /var vs

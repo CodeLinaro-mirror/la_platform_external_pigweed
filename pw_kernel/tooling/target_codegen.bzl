@@ -50,7 +50,7 @@ _target_codegen_rule = rule(
         "system_config": attr.label(
             doc = "System config file which defines the system.",
             allow_single_file = True,
-            mandatory = True,
+            default = "//pw_kernel/target:system_config_file",
         ),
         "system_generator": attr.label(
             executable = True,
@@ -69,8 +69,8 @@ _target_codegen_rule = rule(
 
 def target_codegen(
         name,
-        system_config,
         arch,
+        system_config = None,
         deps = [],
         system_generator = "@pigweed//pw_kernel/tooling/system_generator:system_generator_bin",
         templates = {
@@ -78,8 +78,12 @@ def target_codegen(
             "object_channel_handler": "@pigweed//pw_kernel/tooling/system_generator/templates/objects:channel_handler.rs.jinja",
             "object_channel_initiator": "@pigweed//pw_kernel/tooling/system_generator/templates/objects:channel_initiator.rs.jinja",
             "object_interrupt": "@pigweed//pw_kernel/tooling/system_generator/templates/objects:interrupt.rs.jinja",
+            "object_process": "@pigweed//pw_kernel/tooling/system_generator/templates/objects:process.rs.jinja",
+            "object_thread": "@pigweed//pw_kernel/tooling/system_generator/templates/objects:thread.rs.jinja",
             "object_wait_group": "@pigweed//pw_kernel/tooling/system_generator/templates/objects:wait_group.rs.jinja",
+            "process_decl": "@pigweed//pw_kernel/tooling/system_generator/templates:process_decl.rs.jinja",
             "system": "@pigweed//pw_kernel/tooling/system_generator/templates:system.rs.jinja",
+            "thread_decl": "@pigweed//pw_kernel/tooling/system_generator/templates:thread_decl.rs.jinja",
         },
         **kwargs):
     """Generated code crate.
@@ -87,7 +91,7 @@ def target_codegen(
     Args:
         name: The name of the target.
         system_config: System config file which defines the system.
-        arch: The target architecture crate,
+        arch: The target architecture crate.
         deps: A list of Rust dependencies.
         system_generator: The code generator executable.
         templates: A dictionary of templates for the code generator.
@@ -130,6 +134,7 @@ def target_codegen(
             "@pigweed//pw_kernel/lib/memory_config",
             "@pigweed//pw_kernel/syscall:syscall_defs",
             "@pigweed//pw_log/rust:pw_log",
+            "@pigweed//pw_kernel/lib/pw_atomic",
         ],
         **kwargs
     )

@@ -14,22 +14,17 @@
 #![no_std]
 #![no_main]
 
-use app_handler3::handle;
-use userspace::entry;
+use handler3_codegen::handle;
+use userspace::process_entry;
 
 mod common_handler;
 
-#[entry]
+#[process_entry("handler3")]
 fn entry() -> ! {
     if let Err(e) = common_handler::handle_increment_ipc(handle::IPC_3, 3) {
         pw_log::error!("IPC service 3 error: {}", e as u32);
         let _ = userspace::syscall::debug_shutdown(Err(e));
     }
 
-    loop {}
-}
-
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }

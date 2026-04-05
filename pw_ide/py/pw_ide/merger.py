@@ -20,6 +20,7 @@ platform-specific compilation databases.
 import argparse
 import collections
 from collections.abc import Iterator
+import functools
 import json
 import logging
 import os
@@ -42,7 +43,7 @@ _FRAGMENT_SUFFIX = '.pw_aspect.compile_commands.json'
 _COMPILE_COMMANDS_OUTPUT_GROUP = 'pw_cc_compile_commands_fragments'
 
 _COMPILE_COMMANDS_ASPECT = (
-    '//pw_ide/bazel/compile_commands:pw_cc_compile_commands_aspect.bzl'
+    '@pigweed//pw_ide/bazel/compile_commands:pw_cc_compile_commands_aspect.bzl'
     '%pw_cc_compile_commands_aspect'
 )
 
@@ -260,6 +261,8 @@ def _run_bazel_build_for_fragments(
             )
         except subprocess.CalledProcessError as e:
             _LOG.fatal('Failed to generate compile commands fragments: %s', e)
+            if hasattr(e, 'stderr') and e.stderr:
+                _LOG.fatal('Stderr: %s', e.stderr)
             return set()
 
         fragments = set()
@@ -493,6 +496,8 @@ def _load_commands_for_platform(
                 _LOG.error("Could not parse %s, skipping.", fragment_path)
                 continue
 
+            target_infos: list[dict] = []
+
             if isinstance(fragment_commands, list):
                 # Legacy fragment format (top level is a list of commands)
                 commands_list = fragment_commands
@@ -506,18 +511,19 @@ def _load_commands_for_platform(
                         all_vrmaps[v_path] = r_path
 
                 target_info_field = fragment_commands.get("target_info")
+
                 if isinstance(target_info_field, dict):
-                    all_infos.append(target_info_field)
+                    target_infos = [target_info_field]
                 elif isinstance(target_info_field, list):
-                    for info_dict in target_info_field:
-                        if isinstance(info_dict, dict):
-                            all_infos.append(info_dict)
+                    for info in target_info_field:
+                        if isinstance(info, dict):
+                            target_infos.append(info)
                         else:
                             _LOG.warning(
                                 "Skipping malformed target_info entry "
                                 "(expected dict, got %s): %s",
-                                type(info_dict),
-                                info_dict,
+                                type(info),
+                                info,
                             )
                 elif target_info_field is not None:
                     _LOG.warning(
@@ -526,14 +532,44 @@ def _load_commands_for_platform(
                         type(target_info_field),
                         target_info_field,
                     )
+
+                if target_infos:
+                    all_infos.extend(target_infos)
+
                 commands_list = fragment_commands.get("commands", [])
 
+                # Associate headers with flags from this fragment. If the
+                # fragment has at least one command, we use its arguments as a
+                # representative set of flags for all headers in this fragment.
+                borrowed_args = None
+                if commands_list:
+                    borrowed_args = commands_list[0].get("arguments")
+
+                if borrowed_args:
+                    src_files = {cmd["file"] for cmd in commands_list}
+                    for info in target_infos:
+                        for hdr in info.get("hdrs", []):
+                            if hdr not in src_files and hdr.endswith(
+                                (".h", ".hh", ".hpp", ".hxx")
+                            ):
+                                # Add a synthetic command for the header
+                                commands_list.append(
+                                    {
+                                        "file": hdr,
+                                        "arguments": borrowed_args,
+                                        "directory": "__WORKSPACE_ROOT__",
+                                        # Headers don't have outputs, but we
+                                        # include it to match the expected
+                                        # schema and avoid errors.
+                                        "outputs": [],
+                                    }
+                                )
+                                # Add to src_files to avoid adding the same
+                                # header multiple times within the same
+                                # fragment.
+                                src_files.add(hdr)
+
             for command_dict in commands_list:
-                # TODO: https://pwbug.dev/446688765 - Support headers, either by
-                # extracting them from the fragments before they hit the compile
-                # commands database, or by enumerating them in separate files.
-                if command_dict['file'].endswith('.h'):
-                    continue
 
                 # Different compiled files may occur multiple times. This
                 # can be because of PIC/non-PIC variants of a library, or
@@ -548,9 +584,16 @@ def _load_commands_for_platform(
                 )
                 if command_tuple in commands_by_file:
                     existing_cmd = commands_by_file[command_tuple]
-                    if tuple(existing_cmd['arguments']) != tuple(
-                        command_dict['arguments']
-                    ):
+                    if existing_cmd['arguments'] != command_dict['arguments']:
+                        if command_dict['file'].endswith(
+                            ('.h', '.hh', '.hpp', '.hxx')
+                        ):
+                            _LOG.debug(
+                                'Header flags conflict for %s; using existing',
+                                command_dict['file'],
+                            )
+                            continue
+
                         _LOG.error(
                             'Conflict for file %s in platform %s',
                             command_dict['file'],
@@ -695,14 +738,29 @@ def _process_platform(
         target_infos = []
         all_vrmaps = {}
 
-    workspace_root_path = workspace_root.resolve()
-    relative_to = workspace_root_path
+    relative_to = workspace_root.resolve()
 
     platform_dir = output_dir / platform
     platform_dir.mkdir(exist_ok=True)
     merged_json_path = platform_dir / "compile_commands.json"
 
+    final_target_infos: dict[str, Any] = {}
+    parent_map: dict[str, list[str]] = {}
+
+    if target_infos:
+        _, final_target_infos, parent_map = _process_target_infos(
+            target_infos,
+            bazel_output_path,
+            output_base_path,
+            relative_to,
+            platform_dir,
+            symlink_prefix,
+        )
+
+    _enrich_with_global_flags(all_commands, final_target_infos, parent_map)
+
     processed_commands = []
+
     for command_dict in all_commands:
         cmd = CompileCommand(
             file=command_dict["file"],
@@ -718,20 +776,20 @@ def _process_platform(
             relative_to=relative_to,
             symlink_prefix=symlink_prefix,
         )
-        resolved_cmd = resolve_external_paths(
+        cmd = resolve_external_paths(
             cmd,
             output_base_path,
             relative_to=relative_to,
             symlink_prefix=symlink_prefix,
         )
-        resolved_cmd = resolve_bazel_out_paths(
-            resolved_cmd,
+        cmd = resolve_bazel_out_paths(
+            cmd,
             bazel_output_path,
             relative_to=relative_to,
             symlink_prefix=symlink_prefix,
         )
-        resolved_cmd = filter_unsupported_march_args(resolved_cmd)
-        processed_commands.append(resolved_cmd._asdict())
+        cmd = filter_unsupported_march_args(cmd)
+        processed_commands.append(cmd._asdict())
 
     with open(merged_json_path, "w") as f:
         json.dump(processed_commands, f, indent=2)
@@ -742,16 +800,7 @@ def _process_platform(
     with open(merged_json_path, "w") as f:
         f.write(content)
 
-    # Process target info (deps mapping)
-    if target_infos:
-        _process_target_infos(
-            target_infos,
-            bazel_output_path,
-            output_base_path,
-            relative_to,
-            platform_dir,
-            symlink_prefix,
-        )
+    # Target info was processed early to support global flag borrowing
 
     (output_dir / 'pw_lastGenerationTime.txt').write_text(str(int(time.time())))
 
@@ -781,10 +830,11 @@ def _process_target_infos(
     relative_to: Path | None,
     platform_dir: Path,
     symlink_prefix: str = '',
-) -> None:
+) -> tuple[dict[str, list[str]], dict[str, Any], dict[str, list[str]]]:
     """Processes target infos and writes deps_mapping.json."""
     final_target_infos: dict[str, Any] = {}
     files_map: dict[str, list[str]] = collections.defaultdict(list)
+    parent_map: dict[str, list[str]] = collections.defaultdict(list)
 
     for info in target_infos:
         label = info.get("label")
@@ -808,6 +858,10 @@ def _process_target_infos(
         else:
             final_target_infos[label] = resolved_info
 
+        for dep in resolved_info.get("deps", []):
+            if label not in parent_map[dep]:
+                parent_map[dep].append(label)
+
         # Retrieve potentially merged paths to update files_map
         current_srcs = final_target_infos[label].get("srcs", [])
         current_hdrs = final_target_infos[label].get("hdrs", [])
@@ -822,6 +876,63 @@ def _process_target_infos(
 
     deps_mapping_path = platform_dir / "deps_mapping.json"
     deps_mapping_path.write_text(json.dumps(deps_mapping, indent=2))
+
+    return files_map, final_target_infos, parent_map
+
+
+def _enrich_with_global_flags(
+    all_commands: list[dict],
+    final_target_infos: dict[str, Any],
+    parent_map: dict[str, list[str]],
+) -> None:
+    """Borrow compile flags for headers in deep chains."""
+    files_with_commands = {cmd["file"] for cmd in all_commands}
+    commands_by_file_path = {cmd["file"]: cmd for cmd in all_commands}
+
+    def find_flags_for_target(target_label: str) -> list[str] | None:
+        info = final_target_infos.get(target_label)
+        if not info:
+            return None
+        for src in info.get("srcs", []):
+            if src in commands_by_file_path:
+                return commands_by_file_path[src].get("arguments")
+        return None
+
+    for label, info in final_target_infos.items():
+        for hdr in info.get("hdrs", []):
+            if hdr in files_with_commands:
+                continue
+
+            if not hdr.endswith((".h", ".hh", ".hpp", ".hxx")):
+                continue
+
+            visited = set()
+            queue = collections.deque([label])
+            found_flags = None
+
+            while queue:
+                current = queue.popleft()
+                if current in visited:
+                    continue
+                visited.add(current)
+
+                found_flags = find_flags_for_target(current)
+                if found_flags:
+                    break
+
+                for parent in parent_map.get(current, []):
+                    queue.append(parent)
+
+            if found_flags:
+                all_commands.append(
+                    {
+                        "file": hdr,
+                        "arguments": found_flags,
+                        "directory": "__WORKSPACE_ROOT__",
+                        "outputs": [],
+                    }
+                )
+                files_with_commands.add(hdr)
 
 
 def main() -> int:
@@ -1076,6 +1187,7 @@ def resolve_bazel_out_paths(
     return command._replace(arguments=new_args, file=new_file)
 
 
+@functools.cache
 def _resolve_single_external_path(
     path: Path,
     output_base: Path,
@@ -1196,6 +1308,7 @@ def resolve_external_paths(
             resolved = _resolve_single_external_path(
                 relevant_part, output_base, relative_to, symlink_prefix
             )
+
             if resolved:
                 new_arg = arg[:prefix_len] + str(resolved)
                 break
@@ -1205,6 +1318,7 @@ def resolve_external_paths(
     # Resolve as an external path first (handles relative external/...
     # and absolute paths to external repositories).
     file_path = Path(command.file)
+
     resolved_file = _resolve_single_external_path(
         file_path, output_base, relative_to, symlink_prefix
     )

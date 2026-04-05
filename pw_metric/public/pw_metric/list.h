@@ -14,6 +14,7 @@
 #pragma once
 
 #include "pw_containers/intrusive_forward_list.h"
+#include "pw_tokenizer/tokenize.h"
 
 namespace pw::metric {
 
@@ -29,8 +30,6 @@ namespace internal {
 template <typename T>
 class ListWrapper {
  public:
-  using iterator = typename IntrusiveForwardList<T>::iterator;
-  using const_iterator = typename IntrusiveForwardList<T>::const_iterator;
   using element_type = typename IntrusiveForwardList<T>::element_type;
   using value_type = typename IntrusiveForwardList<T>::value_type;
   using size_type = typename IntrusiveForwardList<T>::size_type;
@@ -59,33 +58,47 @@ class ListWrapper {
   /// Iterates over the list and calls the functor `f` with a reference to each
   /// item.
   template <typename F>
-  void ForEach(F&& f) {
+  F for_each(F f) {
     for (auto& item : list_) {
       f(item);
     }
+    return f;
   }
 
   /// Iterates over the list and calls the functor `f` with a const reference to
   /// each item.
   template <typename F>
-  void ForEach(F&& f) const {
+  F for_each(F f) const {
     for (const auto& item : list_) {
       f(item);
     }
+    return f;
   }
 
-  [[deprecated(
-      "For thread safety reasons, metrics lists no longer support direct "
-      "iteration. Instead, call ForEach to iterate over items in the list.")]]
-  auto begin() const {
-    return list_.begin();
+  /// Finds an item by name token.
+  ///
+  /// @returns A pointer to the first matching item, or nullptr if no match is
+  /// found.
+  pointer find(pw::tokenizer::Token token) {
+    for (auto& item : list_) {
+      if (item.name() == token) {
+        return &item;
+      }
+    }
+    return nullptr;
   }
 
-  [[deprecated(
-      "For thread safety reasons, metrics lists no longer support direct "
-      "iteration. Instead, call ForEach to iterate over items in the list.")]]
-  auto end() const {
-    return list_.end();
+  /// Finds an item by name token.
+  ///
+  /// @returns A const pointer to the first matching item, or nullptr if no
+  /// match is found.
+  const_pointer find(pw::tokenizer::Token token) const {
+    for (const auto& item : list_) {
+      if (item.name() == token) {
+        return &item;
+      }
+    }
+    return nullptr;
   }
 
  private:

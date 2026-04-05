@@ -458,6 +458,49 @@ TEST(ClockTree, ClockDividerSetNonBlocking) {
   TestClockDividerSet<ElementNonBlockingMightFail>();
 }
 
+template <typename ElementType>
+class DependentElementTest : public DependentElement<ElementType> {
+ public:
+  template <typename SourceType>
+  constexpr DependentElementTest(SourceType& source)
+      : DependentElement<ElementType>(source) {}
+
+  using DependentElement<ElementType>::SetSource;
+
+ private:
+  pw::Status DoEnable() final { return pw::OkStatus(); }
+
+  pw::Status DoDisable() final { return pw::OkStatus(); }
+};
+
+TEST(ClockTree, DependentElementSetSource) {
+  ClockSourceTest<ElementNonBlockingCannotFail> source_a;
+  ClockSourceTest<ElementBlocking> source_b;
+  DependentElementTest<ElementBlocking> dependent(source_a);
+
+  EXPECT_EQ(source_a.ref_count(), 0u);
+  EXPECT_EQ(source_b.ref_count(), 0u);
+
+  // Set source to a and acquire
+  dependent.SetSource(source_a);
+  PW_TEST_EXPECT_OK(dependent.Acquire());
+  EXPECT_EQ(source_a.ref_count(), 1u);
+
+  // Release
+  PW_TEST_EXPECT_OK(dependent.Release());
+  EXPECT_EQ(source_a.ref_count(), 0u);
+
+  // Set source to b and acquire
+  dependent.SetSource(source_b);
+  PW_TEST_EXPECT_OK(dependent.Acquire());
+  EXPECT_EQ(source_a.ref_count(), 0u);
+  EXPECT_EQ(source_b.ref_count(), 1u);
+
+  // Release
+  PW_TEST_EXPECT_OK(dependent.Release());
+  EXPECT_EQ(source_b.ref_count(), 0u);
+}
+
 // Validate that if the `DoEnable` function fails that gets called as part
 // of a divider update, that the state of the divider doesn't change.
 template <typename ElementType>
@@ -907,13 +950,42 @@ TEST(ClockTree, ClockFailureRelease2NonBlocking) {
 
 TEST(ClockTree, ElementMayBlock) {
   ClockSourceTest<ElementNonBlockingCannotFail> clock_non_blocking_cannot_fail;
-  EXPECT_FALSE(clock_non_blocking_cannot_fail.may_block());
+  EXPECT_FALSE(clock_non_blocking_cannot_fail.kMayBlock);
 
   ClockSourceTest<ElementNonBlockingMightFail> clock_non_blocking_might_fail;
-  EXPECT_FALSE(clock_non_blocking_might_fail.may_block());
+  EXPECT_FALSE(clock_non_blocking_might_fail.kMayBlock);
 
   ClockSourceTest<ElementBlocking> clock_blocking;
-  EXPECT_TRUE(clock_blocking.may_block());
+  EXPECT_TRUE(clock_blocking.kMayBlock);
+
+  Element& element_non_blocking_cannot_fail = clock_non_blocking_cannot_fail;
+  EXPECT_TRUE(element_non_blocking_cannot_fail.kMayBlock);
+
+  Element& element_non_blocking_might_fail = clock_non_blocking_might_fail;
+  EXPECT_TRUE(element_non_blocking_might_fail.kMayBlock);
+
+  Element& element_blocking = clock_blocking;
+  EXPECT_TRUE(element_blocking.kMayBlock);
+}
+
+TEST(ClockTree, ElementMayFail) {
+  ClockSourceTest<ElementNonBlockingCannotFail> clock_non_blocking_cannot_fail;
+  EXPECT_FALSE(clock_non_blocking_cannot_fail.kMayFail);
+
+  ClockSourceTest<ElementNonBlockingMightFail> clock_non_blocking_might_fail;
+  EXPECT_TRUE(clock_non_blocking_might_fail.kMayFail);
+
+  ClockSourceTest<ElementBlocking> clock_blocking;
+  EXPECT_TRUE(clock_blocking.kMayFail);
+
+  Element& element_non_blocking_cannot_fail = clock_non_blocking_cannot_fail;
+  EXPECT_TRUE(element_non_blocking_cannot_fail.kMayFail);
+
+  Element& element_non_blocking_might_fail = clock_non_blocking_might_fail;
+  EXPECT_TRUE(element_non_blocking_might_fail.kMayFail);
+
+  Element& element_blocking = clock_blocking;
+  EXPECT_TRUE(element_blocking.kMayFail);
 }
 
 TEST(ClockTree, ClockDividerMayBlock) {
@@ -926,16 +998,38 @@ TEST(ClockTree, ClockDividerMayBlock) {
   ClockDividerTest<ElementNonBlockingCannotFail>
       clock_divider_non_blocking_cannot_fail(
           clock_non_blocking_cannot_fail, 1, 1, test_data);
-  EXPECT_FALSE(clock_divider_non_blocking_cannot_fail.may_block());
+  EXPECT_FALSE(clock_divider_non_blocking_cannot_fail.kMayBlock);
 
   ClockDividerTest<ElementNonBlockingMightFail>
       clock_divider_non_blocking_might_fail(
           clock_non_blocking_might_fail, 1, 1, test_data);
-  EXPECT_FALSE(clock_divider_non_blocking_might_fail.may_block());
+  EXPECT_FALSE(clock_divider_non_blocking_might_fail.kMayBlock);
 
   ClockDividerTest<ElementBlocking> clock_divider_blocking(
       clock_blocking, 1, 1, test_data);
-  EXPECT_TRUE(clock_divider_blocking.may_block());
+  EXPECT_TRUE(clock_divider_blocking.kMayBlock);
+}
+
+TEST(ClockTree, ClockDividerMayFail) {
+  struct clock_divider_test_data test_data;
+
+  ClockSourceTest<ElementNonBlockingCannotFail> clock_non_blocking_cannot_fail;
+  ClockSourceTest<ElementNonBlockingMightFail> clock_non_blocking_might_fail;
+  ClockSourceTest<ElementBlocking> clock_blocking;
+
+  ClockDividerTest<ElementNonBlockingCannotFail>
+      clock_divider_non_blocking_cannot_fail(
+          clock_non_blocking_cannot_fail, 1, 1, test_data);
+  EXPECT_FALSE(clock_divider_non_blocking_cannot_fail.kMayFail);
+
+  ClockDividerTest<ElementNonBlockingMightFail>
+      clock_divider_non_blocking_might_fail(
+          clock_non_blocking_might_fail, 1, 1, test_data);
+  EXPECT_TRUE(clock_divider_non_blocking_might_fail.kMayFail);
+
+  ClockDividerTest<ElementBlocking> clock_divider_blocking(
+      clock_blocking, 1, 1, test_data);
+  EXPECT_TRUE(clock_divider_blocking.kMayFail);
 }
 
 // Validate the behavior of the ClockSourceNoOp class

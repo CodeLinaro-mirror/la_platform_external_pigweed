@@ -43,6 +43,11 @@ from pw_ide import clangd_binary, update_compile_commands_binary
 
 # pylint: enable=import-error,no-name-in-module
 
+_HEURISTIC_FALLBACK_MSG = (
+    'Found definition heuristically using nearby identifier'
+)
+_VIRTUAL_INCLUDES_PATTERN = r'.*/_virtual_includes/.*'
+
 
 _INCLUDE_PREFIXES = (
     '-I',
@@ -243,6 +248,31 @@ class CompileCommandsTestBase(unittest.TestCase):
             cwd=self.project_root,
         )
 
+    def _check_no_heuristics(
+        self,
+        clangd_result: subprocess.CompletedProcess,
+        db_path: Path,
+        command: dict,
+    ):
+        """Asserts that clangd did not fall back to heuristics.
+
+        When clangd can't find a file in compile_commands.json, or when the
+        provided flags are insufficient to resolve basic symbols, it may fall
+        back to "heuristic" mode. In this mode, clangd tries to guess the
+        correct compilation flags by looking at nearby identifiers or other
+        files in the same directory.
+
+        While this is a helpful user-facing fallback, for these integration
+        tests it indicates a failure: we want to ensure that our compile
+        commands generation (including header mapping) is providing the
+        exact, correct flags so that clangd never has to guess.
+        """
+        self.assertNotIn(
+            _HEURISTIC_FALLBACK_MSG,
+            clangd_result.stderr,
+            _format_clangd_error(clangd_result, db_path, command),
+        )
+
     def _assert_file_is_in_db_for_config(
         self, file_pattern: str, platform_pattern: str
     ):
@@ -268,7 +298,11 @@ class StandardCompileCommandsTests(CompileCommandsTestBase):
         super().setUpClass()
 
     def test_files_are_valid(self):
-        """Checks various file's compile command with clangd."""
+        """Checks various file's compile command with clangd.
+
+        Verified that files can be parsed using the database flags without
+        errors and WITHOUT falling back to heuristics.
+        """
         matches = self._find_commands_for_file(
             _TEST_PACKAGE + r'.*\.cc?',
             platform_pattern=_HOST_OR_DEVICE,
@@ -289,6 +323,7 @@ class StandardCompileCommandsTests(CompileCommandsTestBase):
                     0,
                     _format_clangd_error(clangd_result, db_path, command),
                 )
+                self._check_no_heuristics(clangd_result, db_path, command)
 
     def test_external_file_is_valid(self):
         """Checks an external file's compile command with clangd."""
@@ -310,17 +345,48 @@ class StandardCompileCommandsTests(CompileCommandsTestBase):
                     0,
                     _format_clangd_error(clangd_result, db_path, command),
                 )
+                self._check_no_heuristics(clangd_result, db_path, command)
 
-    def test_headers_are_not_present(self):
-        """Checks header files don't end up in the command databases."""
+    def test_headers_are_present(self):
+        """Checks header files are present in the command databases.
+
+        Verified that headers can be parsed using the database flags without
+        errors and WITHOUT falling back to heuristics. This specifically
+        tests that our header mapping (flag borrowing) logic is correct.
+        """
         matches = self._find_commands_for_file(
             _ANY_TEST_PACKAGE + r'.*\.h',
             platform_pattern=_HOST_OR_DEVICE,
         )
-        self.assertEqual(
+        self.assertGreater(
             len(matches),
             0,
-            'Test headers should not end up in the database.',
+            'Test headers should be present in the database.',
+        )
+
+        for db_path, command in matches:
+            with self.subTest(
+                f'Checking header {command["file"]} from {db_path.parent}'
+            ):
+                clangd_result = self._run_clangd_check(db_path, command)
+                if 'deep_leaf.h' not in command['file']:
+                    self.assertEqual(
+                        clangd_result.returncode,
+                        0,
+                        _format_clangd_error(clangd_result, db_path, command),
+                    )
+                self._check_no_heuristics(clangd_result, db_path, command)
+
+    def test_deep_chain_header_is_present(self):
+        """Verify that a header in a deep chain is present."""
+        matches = self._find_commands_for_file(
+            _TEST_PACKAGE + r'public/deep_leaf\.h',
+            platform_pattern=_HOST_OR_DEVICE,
+        )
+        self.assertGreater(
+            len(matches),
+            0,
+            'Deep leaf header is missing!',
         )
 
     def test_asm_are_not_present(self):
@@ -396,9 +462,9 @@ class StandardCompileCommandsTests(CompileCommandsTestBase):
                         'bazel-out' not in path_str
                         or 'pw_assert_trap' not in path_str
                     ):
-                        self.assertNotIn(
-                            '_virtual_includes',
+                        self.assertNotRegex(
                             path_str,
+                            _VIRTUAL_INCLUDES_PATTERN,
                             f'Found _virtual_includes in {path_str}',
                         )
 
@@ -784,6 +850,137 @@ class CompileCommandsWithSymlinkPrefixTest(CompileCommandsTestBase):
                                 f'Argument path {arg_path} does not exist',
                             )
                             break
+
+
+class CompileCommandsExternalWorkspaceTest(unittest.TestCase):
+    """Tests compile commands from an external workspace."""
+
+    @classmethod
+    def _calculate_pigweed_root_and_activate_sh(cls):
+        """Calculate pigweed_root and activate_sh from current file path."""
+        # current_file is pw_ide/py/integration_test.py, parent is pw_ide/py,
+        # parent.parent is pw_ide, parent.parent.parent is pigweed.
+        current_file = Path(__file__).resolve()
+        pigweed_root = current_file.parent.parent.parent
+        activate_sh = pigweed_root / 'activate.sh'
+        if not activate_sh.exists():
+            activate_sh = pigweed_root.parent / 'activate.sh'
+        return pigweed_root, activate_sh
+
+    @classmethod
+    def _get_pigweed_paths(cls):
+        """Find pigweed_root and activate_sh path, failing if not found."""
+        if 'BAZEL_WORKSPACE_DIRECTORY' in os.environ:
+            workspace_dir = Path(os.environ['BAZEL_WORKSPACE_DIRECTORY'])
+            if (workspace_dir / '..' / 'activate.sh').exists():
+                pigweed_root = workspace_dir
+                activate_sh = workspace_dir / '..' / 'activate.sh'
+            elif (workspace_dir / 'activate.sh').exists():
+                pigweed_root = workspace_dir
+                activate_sh = workspace_dir / 'activate.sh'
+            else:
+                pigweed_root, activate_sh = (
+                    cls._calculate_pigweed_root_and_activate_sh()
+                )
+        else:
+            pigweed_root, activate_sh = (
+                cls._calculate_pigweed_root_and_activate_sh()
+            )
+
+        if not activate_sh.exists():
+            raise FileNotFoundError(
+                f"Could not find activate.sh anywhere. Checked {activate_sh}"
+            )
+
+        return pigweed_root, activate_sh
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.workspace_path = Path(cls.temp_dir.name)
+        print(f"Workspace path: {cls.workspace_path}")
+
+        pigweed_root, activate_sh = cls._get_pigweed_paths()
+
+        # Create .bazelversion
+        root_bazelversion = pigweed_root / '.bazelversion'
+        if root_bazelversion.exists():
+            with open(cls.workspace_path / '.bazelversion', 'w') as f:
+                f.write(root_bazelversion.read_text())
+
+        # Create MODULE.bazel
+        with open(cls.workspace_path / 'MODULE.bazel', 'w') as f:
+            f.write(
+                f"""\
+module(name = "downstream")
+bazel_dep(name = "pigweed", version = "0.0.0")
+local_path_override(module_name = "pigweed", path = "{pigweed_root}")
+
+register_toolchains("@pigweed//pw_toolchain/host_clang:host_cc_toolchain_linux")
+register_toolchains("@pigweed//pw_toolchain/host_clang:host_cc_toolchain_macos")
+"""
+            )
+
+        # Create BUILD.bazel
+        with open(cls.workspace_path / 'BUILD.bazel', 'w') as f:
+            f.write(
+                """\
+load(
+    "@pigweed//pw_ide/bazel/compile_commands:pw_compile_commands_generator.bzl",
+    "pw_compile_commands_generator",
+)
+cc_library(name = "hello", srcs = ["hello.cc"])
+pw_compile_commands_generator(
+    name = "gen_compile_commands",
+    platform = "@bazel_tools//tools:host_platform",
+    target_patterns = [":hello"],
+)
+"""
+            )
+
+        # Create hello.cc
+        with open(cls.workspace_path / 'hello.cc', 'w') as f:
+            f.write("int main() { return 0; }\n")
+
+        # Run the generator using bash -c to source activate.sh
+        # This ensuring bazel is found.
+        # We set BAZEL_REAL=bazel to force merger.py to use bazel directly
+        # instead of bazelisk.
+        cmd = (
+            f'cd {pigweed_root} && '
+            f'source {activate_sh} && '
+            f'cd {cls.workspace_path} && '
+            'export BAZEL_REAL=bazel && '
+            'bazel run //:gen_compile_commands'
+            if activate_sh.exists()
+            else 'export BAZEL_REAL=bazel && '
+            'bazel run //:gen_compile_commands'
+        )
+
+        cls.update_result = subprocess.run(
+            [
+                'bash',
+                '-c',
+                cmd,
+            ],
+            capture_output=True,
+            cwd=cls.workspace_path,
+            text=True,
+            check=False,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp_dir.cleanup()
+        super(CompileCommandsExternalWorkspaceTest, cls).tearDownClass()
+
+    def test_generator_succeeds_external(self):
+        self.assertEqual(
+            self.update_result.returncode,
+            0,
+            f"Generator failed in external workspace: "
+            f"{self.update_result.stderr}",
+        )
 
 
 if __name__ == '__main__':

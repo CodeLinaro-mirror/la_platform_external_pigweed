@@ -47,6 +47,14 @@ const LOG_CONTEXT_SWITCH: bool = false;
 
 const STACK_ALIGNMENT: usize = 8;
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum InterruptPriority {
+    PendSv = 0b1111_1111,
+    SvcCall = 0b1011_1111,
+    Interrupt = 0b0111_1111,
+}
+
 // Remember the thread that the cpu is currently running off of.
 // NOTE this may lag behind the Scheduler's notion of current_thread due to the way
 // pendsv may have a queuing effect in particular contexts, notably when preempting
@@ -76,7 +84,7 @@ impl ArchThreadState {
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
     #[allow(unused_variables)]
-    fn initialize_frame(
+    fn initialize(
         &mut self,
         user_frame: *mut ExceptionFrame,
         kernel_frame: *mut KernelExceptionFrame,
@@ -86,6 +94,8 @@ impl ArchThreadState {
         initial_pc: usize,
         (r0, r1, r2, r3): (usize, usize, usize, usize),
     ) {
+        self.local = ThreadLocalState::new();
+
         // Clear the stack and set up the exception frame such that it would
         // return to the function passed in with arg0 and arg1 passed in the
         // first two argument slots.
@@ -244,16 +254,19 @@ impl Arch for crate::Arch {
             // Set PendSV (used by context switching) to the lowest priority.
             // This is necessary so that context switches do not happen while
             // anything is executing in handler mode.
-            scb.set_priority(scb::SystemHandler::PendSV, 0b1111_1111);
+            scb.set_priority(scb::SystemHandler::PendSV, InterruptPriority::PendSv as u8);
 
             // Set SVCall (system calls) to between PendSV and SysTick to
             // give interrupts a higher priority than the system call preamble.
             // Note: the system call iteself does not execute in handler mode
             // and this priority just affects the trampoline preamble.
-            scb.set_priority(scb::SystemHandler::SVCall, 0b1011_1111);
+            scb.set_priority(scb::SystemHandler::SVCall, InterruptPriority::SvcCall as u8);
 
             // Set SysTick to a priority above SVCall and PendSV
-            scb.set_priority(scb::SystemHandler::SysTick, 0b0111_1111);
+            scb.set_priority(
+                scb::SystemHandler::SysTick,
+                InterruptPriority::Interrupt as u8,
+            );
 
             // External IRQ priorities are set by the interrupt controller.
 
@@ -303,7 +316,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
         local: ThreadLocalState::new(),
     };
 
-    unsafe fn initialize_kernel_frame(
+    unsafe fn initialize_kernel_state(
         &mut self,
         kernel_stack: Stack,
         memory_config: *const MemoryConfig,
@@ -311,6 +324,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
         args: (usize, usize, usize),
     ) {
         self.memory_config = memory_config;
+
         let user_frame: *mut ExceptionFrame =
             Stack::aligned_stack_allocation_mut(unsafe { kernel_stack.end_mut() }, STACK_ALIGNMENT);
 
@@ -325,7 +339,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
         // TODO: This is unsound: `user_frame` and `kernel_frame` need to be
         // `*mut` to preserve the ability to mutate their referents in the Rust
         // memory model.
-        self.initialize_frame(
+        self.initialize(
             user_frame,
             kernel_frame.cast::<KernelExceptionFrame>(),
             ControlVal::default()
@@ -344,7 +358,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
     }
 
     #[cfg(feature = "user_space")]
-    unsafe fn initialize_user_frame(
+    unsafe fn initialize_user_state(
         &mut self,
         kernel_stack: Stack,
         memory_config: *const MemoryConfig,
@@ -370,7 +384,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
         let kernel_frame: *mut KernelExceptionFrame =
             Stack::aligned_stack_allocation_mut(unsafe { kernel_stack.end_mut() }, STACK_ALIGNMENT);
 
-        self.initialize_frame(
+        self.initialize(
             user_frame,
             kernel_frame,
             ControlVal::default()
@@ -457,6 +471,7 @@ extern "C" fn pendsv_swap_sp(frame: *mut KernelExceptionFrame) -> *mut KernelExc
     // Return the arch frame for the current thread
     let mut sched_state = crate::Arch.get_scheduler().lock(crate::Arch);
     let new_thread = unsafe { sched_state.get_current_arch_thread_state() };
+
     log_if::info_if!(
         LOG_CONTEXT_SWITCH,
         "Context switch to thread '{}' ({:#010x})",

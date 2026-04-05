@@ -26,7 +26,6 @@
 #include "pw_assert/check.h"
 #include "pw_async2/await.h"
 #include "pw_async2/basic_dispatcher.h"
-#include "pw_async2/context.h"
 #include "pw_async2/coro.h"
 #include "pw_async2/coro_task.h"
 #include "pw_async2/func_task.h"
@@ -85,7 +84,7 @@ Result<T> RunFutureToCompletionWithTimeout(
   typename decltype(select)::value_type select_result;
 
   BasicDispatcher dispatcher;
-  auto task = FuncTask([&](Context cx) -> Poll<> {
+  auto task = FuncTask([&](Context& cx) -> Poll<> {
     PW_AWAIT(select_result, select, cx);
     return Ready();
   });
