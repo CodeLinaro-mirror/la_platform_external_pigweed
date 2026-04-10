@@ -22,13 +22,10 @@
 #include <vector>
 
 #include "pw_bluetooth_sapphire/internal/host/gap/gap.h"
-#include "pw_bluetooth_sapphire/internal/host/gap/generic_access_client.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/low_energy_connection.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/pairing_delegate.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/peer.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/peer_cache.h"
-#include "pw_bluetooth_sapphire/internal/host/gatt/local_service_manager.h"
-#include "pw_bluetooth_sapphire/internal/host/hci-spec/constants.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/defaults.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/util.h"
@@ -38,7 +35,6 @@
 #include "pw_bluetooth_sapphire/internal/host/sm/security_manager.h"
 #include "pw_bluetooth_sapphire/internal/host/sm/smp.h"
 #include "pw_bluetooth_sapphire/internal/host/sm/types.h"
-#include "pw_bluetooth_sapphire/internal/host/sm/util.h"
 #include "pw_bluetooth_sapphire/internal/host/transport/transport.h"
 
 using bt::sm::BondableMode;
@@ -124,6 +120,10 @@ const char* kInspectLastDisconnectedItemConnectedTimePropertyName =
     "connected_@time";
 const char* kInspectLastDisconnectedItemTimePropertyName = "@time";
 const char* kInspectLastDisconnectedItemReasonPropertyName = "reason";
+const char* kInspectLastDisconnectedItemConnectionIntervalPropertyName =
+    "connection_interval_ms";
+const char* kInspectLastDisconnectedItemSupervisionTimeoutPropertyName =
+    "supervision_timeout_ms";
 
 }  // namespace
 
@@ -406,6 +406,7 @@ void LowEnergyConnectionManager::AttachInspect(inspect::Node& parent,
       inspect_node_, kInspectDisconnectZeroRefNodeName);
   inspect_properties_.disconnect_remote_disconnection_count_.AttachInspect(
       inspect_node_, kInspectDisconnectRemoteDisconnectionNodeName);
+
   last_disconnected_list_.AttachInspect(inspect_node_,
                                         kInspectLastDisconnectedListName);
 }
@@ -802,6 +803,25 @@ void LowEnergyConnectionManager::RecordDisconnectInspect(
                               dispatcher_.now().time_since_epoch().count());
   inspect_item.node.RecordString(kInspectLastDisconnectedItemReasonPropertyName,
                                  LowEnergyDisconnectReasonToString(reason));
+
+  if (conn.link()) {
+    // The Controller accepts the connection interval n * 1.25. We store it the
+    // same way in memory. This multiplier converts it back to milliseconds.
+    static float kConnectionIntervalMultiplier = 1.25;
+    inspect_item.node.RecordUint(
+        kInspectLastDisconnectedItemConnectionIntervalPropertyName,
+        conn.link()->low_energy_parameters().interval() *
+            kConnectionIntervalMultiplier);
+
+    // The Controller accepts the supervision timeout as centiseconds. We store
+    // it the same way in memory. This multiplier converts it back to
+    // milliseconds.
+    static float kSupervisionTimeoutMultiplier = 10;
+    inspect_item.node.RecordUint(
+        kInspectLastDisconnectedItemSupervisionTimeoutPropertyName,
+        conn.link()->low_energy_parameters().supervision_timeout() *
+            kSupervisionTimeoutMultiplier);
+  }
 }
 
 void LowEnergyConnectionManager::CleanUpConnection(
@@ -832,7 +852,8 @@ Peer* LowEnergyConnectionManager::UpdatePeerWithLink(
 }
 
 void LowEnergyConnectionManager::OnPeerDisconnect(
-    const hci::Connection* connection, pw::bluetooth::emboss::StatusCode) {
+    const hci::Connection* connection,
+    pw::bluetooth::emboss::StatusCode reason) {
   auto handle = connection->handle();
   if (test_disconn_cb_) {
     test_disconn_cb_(handle);
@@ -856,12 +877,12 @@ void LowEnergyConnectionManager::OnPeerDisconnect(
 
   bt_log(INFO,
          "gap-le",
-         "peer disconnected (peer: %s, handle: %#.4x)",
+         "peer disconnected (peer: %s, %s, reason: %s)",
          bt_str(conn->peer_id()),
-         handle);
+         bt_str(*connection),
+         hci_spec::StatusCodeToString(reason).c_str());
 
   inspect_properties_.disconnect_remote_disconnection_count_.Add(1);
-
   CleanUpConnection(std::move(conn),
                     LowEnergyDisconnectReason::kPeerDisconnection);
 }

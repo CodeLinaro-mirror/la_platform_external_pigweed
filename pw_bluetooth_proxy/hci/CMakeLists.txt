@@ -27,6 +27,8 @@ pw_add_library(pw_bluetooth_proxy.hci.types INTERFACE
 # LINT.IfChange
   HEADERS
     public/pw_bluetooth_proxy/hci/types.h
+  PUBLIC_INCLUDES
+    public
 # LINT.ThenChange(Android.bp, BUILD.bazel, BUILD.gn)
 )
 
@@ -35,6 +37,8 @@ pw_add_library(pw_bluetooth_proxy.hci.command_multiplexer STATIC
   HEADERS
     public/pw_bluetooth_proxy/hci/command_multiplexer.h
     public/pw_bluetooth_proxy/hci/internal/type_safe_ids.h
+  PUBLIC_INCLUDES
+    public
   PUBLIC_DEPS
     pw_bluetooth.emboss_hci_common
     pw_bluetooth.emboss_hci_commands
@@ -42,7 +46,7 @@ pw_add_library(pw_bluetooth_proxy.hci.command_multiplexer STATIC
     pw_bluetooth.emboss_hci_h4
     pw_containers.flat_map
     pw_function
-    pw_multibuf
+    pw_multibuf.v2.multibuf
     pw_result
     pw_result.expected
     pw_span
@@ -59,6 +63,8 @@ pw_add_library(pw_bluetooth_proxy.hci.sniff_offload STATIC
 # LINT.IfChange
   HEADERS
     public/pw_bluetooth_proxy/hci/sniff_offload_manager.h
+  PUBLIC_INCLUDES
+    public
   PUBLIC_DEPS
     pw_allocator
     pw_assert.check
@@ -77,7 +83,7 @@ pw_add_library(pw_bluetooth_proxy.hci.sniff_offload STATIC
     pw_chrono.system_clock
     pw_containers.intrusive_map
     pw_function
-    pw_multibuf
+    pw_multibuf.v2.multibuf
     pw_sync.lock_annotations
     pw_sync.mutex
   SOURCES

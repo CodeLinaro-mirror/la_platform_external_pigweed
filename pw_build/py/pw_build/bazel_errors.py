@@ -1,4 +1,4 @@
-# Copyright 2023 The Pigweed Authors
+# Copyright 2026 The Pigweed Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not
 # use this file except in compliance with the License. You may obtain a copy of
@@ -11,12 +11,14 @@
 # WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 # License for the specific language governing permissions and limitations under
 # the License.
-include_guard(GLOBAL)
+"""
+Provides common error classes for the pw_build Bazel API.
+"""
 
-include($ENV{PW_ROOT}/pw_build/pigweed.cmake)
 
-# DO NOT USE! This file is **DEPRECATED**, and will be removed once the
-# remaining downstream project is no longer depending on it.
+class ParseError(Exception):
+    """Raised when a Bazel query returns data that can't be parsed."""
 
-set(pw_allocator_COLLECT_METRICS OFF CACHE STRING
-    "Deprecated, and to be removed in a future update.")
+
+class ExecError(Exception):
+    """Raised when a Bazel command fails to execute."""

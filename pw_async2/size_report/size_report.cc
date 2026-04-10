@@ -34,7 +34,7 @@ sync::ThreadNotification notification;
 sync::Mutex mutex;
 sync::InterruptSpinLock isl;
 
-int value = 0;
+[[maybe_unused]] int value = 0;
 
 class Item : public IntrusiveForwardList<Item>::Item {
  public:
@@ -106,7 +106,7 @@ int SetBaseline(uint32_t mask) {
   return item_count - 1;
 }
 
-allocator::Allocator& GetAllocator() {
+Allocator& GetAllocator() {
   static std::array<std::byte, 1024> region;
   static allocator::FirstFitAllocator<> allocator(region);
   return allocator;

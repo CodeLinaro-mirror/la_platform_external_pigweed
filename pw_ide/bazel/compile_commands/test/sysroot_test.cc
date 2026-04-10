@@ -1,4 +1,4 @@
-// Copyright 2024 The Pigweed Authors
+// Copyright 2026 The Pigweed Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not
 // use this file except in compliance with the License. You may obtain a copy of
@@ -11,16 +11,9 @@
 // WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 // License for the specific language governing permissions and limitations under
 // the License.
-#pragma once
 
-#include "pw_allocator/config.h"
-#include "pw_allocator/first_fit.h"
+// Including a standard header ensures that clangd must resolve the sysroot to
+// find it, verifying the sysroot path resolution fix.
+#include <cstddef>
 
-namespace pw::allocator {
-
-/// Alias providing the legacy name for a first fit allocator with a threshold.
-template <typename OffsetType = uintptr_t>
-using FirstFitBlockAllocator PW_ALLOCATOR_DEPRECATED =
-    FirstFitAllocator<FirstFitBlock<uintptr_t>>;
-
-}  // namespace pw::allocator
+int main() { return 0; }
