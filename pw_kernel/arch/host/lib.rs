@@ -15,8 +15,8 @@
 #![no_std]
 
 use kernel::interrupt_controller::InterruptController;
+use kernel::scheduler::SchedulerState;
 use kernel::scheduler::thread::{Stack, ThreadState};
-use kernel::scheduler::{PreemptDisableGuard, SchedulerState};
 use kernel::sync::spinlock::SpinLockGuard;
 use kernel::{Arch, Kernel, KernelState};
 use memory_config::MemoryRegionType;
@@ -153,6 +153,8 @@ impl HostInterruptController {
 }
 
 impl InterruptController for HostInterruptController {
+    type InterruptHandler = unsafe extern "C" fn();
+
     fn early_init(&self) {
         pw_assert::panic!("Unimplemented: early_init");
     }
@@ -169,29 +171,26 @@ impl InterruptController for HostInterruptController {
         pw_assert::panic!("Unimplemented: userspace_interrupt_ack");
     }
 
-    fn userspace_interrupt_handler_enter<K: Kernel>(
-        _kernel: K,
-        _irq: u32,
-    ) -> PreemptDisableGuard<K> {
+    fn userspace_interrupt_handler_enter<K: Kernel>(_kernel: K, _irq: u32) {
         pw_assert::panic!("Unimplemented: userspace_interrupt_handler_enter");
     }
 
     fn userspace_interrupt_handler_exit<K: Kernel>(
         _kernel: K,
         _irq: u32,
-        _preempt_guard: PreemptDisableGuard<K>,
+        _guard: kernel::interrupt_controller::InterruptGuard<K>,
     ) {
         pw_assert::panic!("Unimplemented: userspace_interrupt_handler_exit");
     }
 
-    fn kernel_interrupt_handler_enter<K: Kernel>(_kernel: K, _irq: u32) -> PreemptDisableGuard<K> {
+    fn kernel_interrupt_handler_enter<K: Kernel>(_kernel: K, _irq: u32) {
         pw_assert::panic!("Unimplemented: kernel_interrupt_handler_enter");
     }
 
     fn kernel_interrupt_handler_exit<K: Kernel>(
         _kernel: K,
         _irq: u32,
-        _preempt_guard: PreemptDisableGuard<K>,
+        _guard: kernel::interrupt_controller::InterruptGuard<K>,
     ) {
         pw_assert::panic!("Unimplemented: kernel_interrupt_handler_exit");
     }

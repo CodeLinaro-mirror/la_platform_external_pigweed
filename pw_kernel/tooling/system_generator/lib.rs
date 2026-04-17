@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 
 pub mod mpu_validation;
 pub mod system_config;
+pub mod validation;
 
 use mpu_validation::MpuValidationMode;
 use mpu_validation::pmsav7::validate_pmsav7_layout;
@@ -72,12 +73,34 @@ enum Command {
 }
 
 #[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
 pub struct AppArgs {
     #[arg(long)]
-    pub app_name: String,
+    pub app_name: Option<String>,
 
     #[arg(long)]
     pub process_name: Option<String>,
+}
+
+enum AppType {
+    SingleProcess { app_name: String },
+    MultiProcess { process_name: String },
+}
+
+impl From<&AppArgs> for AppType {
+    fn from(args: &AppArgs) -> AppType {
+        if let Some(ref app_name) = args.app_name {
+            return AppType::SingleProcess {
+                app_name: app_name.clone(),
+            };
+        }
+        if let Some(ref process_name) = args.process_name {
+            return AppType::MultiProcess {
+                process_name: process_name.clone(),
+            };
+        }
+        unreachable!("AppArgs group requires either app_name or process_name");
+    }
 }
 
 /// Context defining the specific app and process being passed to the app template for rendering.
@@ -97,9 +120,27 @@ pub trait ArchConfigInterface {
         config: &mut system_config::BaseConfig,
     ) -> Result<()>;
     fn get_interrupt_table_link_section(&self) -> Option<String>;
+
+    /// Returns true if the interrupt table entries should have no arguments.
+    ///
+    /// Vectored interrupt controllers (like NVIC on ARM) require the entries to
+    /// have no arguments because the hardware jumps directly to the handler.
+    /// Non-vectored controllers (or architectures where all interrupts go to a
+    /// single handler like RISC-V) need to capture the `from_userspace` flag
+    /// earlier in the call chain and pass it to the specific interrupt handler.
+    fn bare_interrupt_table_entries(&self) -> bool;
+
     /// Validate memory layout for MPU compatibility.
     fn validate_mpu(&self, _config: &system_config::BaseConfig) -> Result<()> {
         Ok(()) // Default: no MPU validation
+    }
+    /// Get required alignment for a process RAM region.
+    fn get_ram_alignment(&self, _size: u64) -> u64 {
+        32
+    }
+    /// Get minimum RAM alignment.
+    fn get_minimum_ram_alignment(&self) -> u64 {
+        32
     }
 }
 
@@ -114,7 +155,6 @@ pub fn parse_config<A: ArchConfigInterface + DeserializeOwned>(
 }
 
 const FLASH_ALIGNMENT: u64 = 4;
-const RAM_ALIGNMENT: u64 = 8;
 
 /// Map the kernel's flash region as `ReadOnlyExecutable` into every app's
 /// address space. This is required so that `svc_return` remains executable
@@ -187,6 +227,10 @@ impl ArchConfigInterface for system_config::Armv8MConfig {
     fn get_interrupt_table_link_section(&self) -> Option<String> {
         Some(".vector_table.interrupts".to_string())
     }
+
+    fn bare_interrupt_table_entries(&self) -> bool {
+        true
+    }
 }
 
 impl ArchConfigInterface for system_config::Armv7MConfig {
@@ -204,11 +248,40 @@ impl ArchConfigInterface for system_config::Armv7MConfig {
         config: &mut system_config::BaseConfig,
     ) -> Result<()> {
         cortex_m_add_kernel_code_mapping(config);
+
+        // Validate power-of-2 size for Armv7-M
+        for app in &config.apps {
+            for process in &app.processes {
+                if !process.ram_size_bytes.is_power_of_two() {
+                    return Err(anyhow!(
+                        "Process {} RAM size ({}) must be a power of 2 for Armv7-M",
+                        process.name,
+                        process.ram_size_bytes
+                    ));
+                }
+                if process.ram_size_bytes < 32 {
+                    return Err(anyhow!(
+                        "Process {} RAM size ({}) must be at least 32 bytes for Armv7-M",
+                        process.name,
+                        process.ram_size_bytes
+                    ));
+                }
+            }
+        }
+
         Ok(())
+    }
+
+    fn get_ram_alignment(&self, size: u64) -> u64 {
+        size
     }
 
     fn get_interrupt_table_link_section(&self) -> Option<String> {
         Some(".vector_table.interrupts".to_string())
+    }
+
+    fn bare_interrupt_table_entries(&self) -> bool {
+        true
     }
 
     fn validate_mpu(&self, config: &system_config::BaseConfig) -> Result<()> {
@@ -292,12 +365,17 @@ impl ArchConfigInterface for system_config::RiscVConfig {
     fn get_interrupt_table_link_section(&self) -> Option<String> {
         None
     }
+
+    fn bare_interrupt_table_entries(&self) -> bool {
+        false
+    }
 }
 
 pub struct SystemGenerator<'a, A: ArchConfigInterface> {
     cli: Cli,
     config: system_config::SystemConfig<A>,
     env: Environment<'a>,
+    validators: Vec<Box<dyn crate::validation::ManifestValidator<A>>>,
 }
 
 impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
@@ -306,7 +384,13 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
             cli,
             config,
             env: Environment::new(),
+            validators: vec![Box::new(crate::validation::IdentifierValidator)],
         };
+
+        // Run manifest validation first before rendering any templates.
+        for validator in &instance.validators {
+            validator.validate(&instance.config)?;
+        }
 
         instance.env.add_filter("hex", hex);
         instance.env.add_filter("to_lower_ident", to_lower_ident);
@@ -353,35 +437,25 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
 
     fn render_app_template(&self, args: &AppArgs) -> Result<String> {
         let template = self.env.get_template("app")?;
-        let app = self
-            .config
-            .base
-            .apps
-            .iter()
-            .find(|a| a.name == args.app_name)
-            .ok_or_else(|| {
-                anyhow!(
-                    "Unable to find app \"{0}\" in system manifest",
-                    args.app_name
-                )
-            })?;
+        let is_multi_process_app = args.process_name.is_some();
 
-        let (process, is_multi_process_app) = match &args.process_name {
-            Some(process_name) => {
-                let p = app
-                    .processes
-                    .iter()
-                    .find(|p| &p.name == process_name)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Unable to find process \"{0}\" in app \"{1}\"",
-                            process_name,
-                            args.app_name
-                        )
-                    })?;
-                (p, true)
+        let (app, process) = match AppType::from(args) {
+            AppType::MultiProcess { process_name } => self
+                .config
+                .base
+                .get_process_and_app(&process_name)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Unable to find process `{}` in system manifest",
+                        process_name
+                    )
+                })?,
+            AppType::SingleProcess { app_name } => {
+                let a = self.config.base.get_app(&app_name).ok_or_else(|| {
+                    anyhow!("Unable to find app `{}` in system manifest", app_name)
+                })?;
+                (a, &a.processes[0])
             }
-            None => (&app.processes[0], false),
         };
 
         let context = AppRenderContext {
@@ -411,9 +485,14 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
         next_flash_start_address = Self::align(next_flash_start_address, FLASH_ALIGNMENT);
         let mut next_ram_start_address =
             self.config.base.kernel.ram_start_address + self.config.base.kernel.ram_size_bytes;
-        next_ram_start_address = Self::align(next_ram_start_address, RAM_ALIGNMENT);
+        next_ram_start_address = Self::align(
+            next_ram_start_address,
+            self.config.arch.get_minimum_ram_alignment(),
+        );
 
         self.config.base.arch_crate_name = self.config.arch.get_arch_crate_name();
+        self.config.base.bare_interrupt_table_entries =
+            self.config.arch.bare_interrupt_table_entries();
 
         for app in self.config.base.apps.iter_mut() {
             app.flash_start_address = next_flash_start_address;
@@ -423,8 +502,21 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
             );
 
             app.ram_start_address = next_ram_start_address;
-            next_ram_start_address =
-                Self::align(app.ram_start_address + app.ram_size_bytes, RAM_ALIGNMENT);
+
+            // Calculate app RAM size as sum of process RAM sizes.
+            app.ram_size_bytes = app.processes.iter().map(|p| p.ram_size_bytes).sum();
+
+            let mut current_process_ram_start = app.ram_start_address;
+            for process in &mut app.processes {
+                let alignment = self.config.arch.get_ram_alignment(process.ram_size_bytes);
+                process.ram_start_address = Self::align(current_process_ram_start, alignment);
+                current_process_ram_start = process.ram_start_address + process.ram_size_bytes;
+            }
+
+            next_ram_start_address = Self::align(
+                app.ram_start_address + app.ram_size_bytes,
+                self.config.arch.get_minimum_ram_alignment(),
+            );
 
             app.start_fn_address = self
                 .config
@@ -438,10 +530,10 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
     fn resolve_linked_process(
         apps: &[system_config::AppConfig],
         linked_process: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<String> {
         for app in apps {
             if let Some(proc) = app.processes.iter().find(|pr| pr.name == linked_process) {
-                return Some((app.name.clone(), proc.name.clone()));
+                return Some(proc.name.clone());
             }
         }
         None
@@ -464,14 +556,11 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
                     ));
                 }
 
-                if let Some((resolved_app, resolved_process)) =
+                if let Some(resolved_process) =
                     Self::resolve_linked_process(apps, &p.linked_process)
                 {
-                    p.process_object_name = std::format!(
-                        "object_{}_{}_process",
-                        resolved_app.to_lowercase(),
-                        resolved_process.to_lowercase()
-                    );
+                    p.process_object_name =
+                        std::format!("object_{}_process", resolved_process.to_lowercase());
                 } else {
                     return Err(anyhow::anyhow!(
                         "Process '{}' in App '{}' requested handle to process object '{}' linked to '{}' but no such process found in system config",
@@ -492,11 +581,7 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
             .push(ObjectConfig::Process(ProcessObjectConfig {
                 name: "process".to_string(),
                 linked_process: process.name.clone(),
-                process_object_name: std::format!(
-                    "object_{}_{}_process",
-                    app_name.to_lowercase().replace(" ", "_"),
-                    process.name.to_lowercase().replace(" ", "_")
-                ),
+                process_object_name: std::format!("object_{}_process", process.name.to_lowercase()),
             }));
 
         Ok(())
@@ -542,8 +627,8 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
                     MemoryMapping {
                         name: "ram".to_string(),
                         ty: MemoryMappingType::ReadWriteData,
-                        start_address: app.ram_start_address,
-                        size_bytes: app.ram_size_bytes,
+                        start_address: process.ram_start_address,
+                        size_bytes: process.ram_size_bytes,
                     },
                 );
             }
@@ -571,7 +656,8 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
                     let interrupt_table = self.config.base.kernel.interrupt_table.as_mut().unwrap();
 
                     interrupt_config.object_ref_name =
-                        std::format!("INTERRUPT_OBJECT_{app_name}_{object_name}").to_uppercase();
+                        std::format!("INTERRUPT_OBJECT_{}_{object_name}", process.name)
+                            .to_uppercase();
 
                     if interrupt_config.irqs.len() > 16 {
                         return Err(anyhow!(
@@ -595,9 +681,11 @@ impl<'a, A: ArchConfigInterface + Serialize> SystemGenerator<'a, A> {
                             ));
                         }
 
-                        let handler_name =
-                            std::format!("interrupt_handler_{app_name}_{object_name}_{irq_name}")
-                                .to_lowercase();
+                        let handler_name = std::format!(
+                            "interrupt_handler_{}_{object_name}_{irq_name}",
+                            process.name
+                        )
+                        .to_lowercase();
 
                         interrupt_table
                             .ordered_table
@@ -661,10 +749,10 @@ pub fn hex(_state: &State, value: usize) -> String {
 
 #[must_use]
 pub fn to_lower_ident(_state: &State, value: String) -> String {
-    value.replace(" ", "_").to_lowercase()
+    value.to_lowercase()
 }
 
 #[must_use]
 pub fn to_upper_ident(_state: &State, value: String) -> String {
-    value.replace(" ", "_").to_uppercase()
+    value.to_uppercase()
 }

@@ -48,6 +48,7 @@ constexpr size_t kInternalAllocatorSize = 256;
 constexpr auto kDefaultErrorAction = SniffOffloadManager::ErrorAction::kIgnore;
 constexpr auto kDefaultLinkInactivityTimeout = std::chrono::milliseconds(1000);
 constexpr auto kTick = chrono::SystemClock::duration(1);
+constexpr uint16_t kConnectionHandle = 0x123;
 
 constexpr HandlerAction kPassthroughResume = {
     .intercept = HandlerAction::Interception::kPassthrough,
@@ -274,7 +275,8 @@ class SniffOffloadManagerTest : public ::testing::Test {
   bool CheckSniffExitSent(
       std::optional<uint16_t> connection_handle = std::nullopt);
   bool CheckCommandCompleteEventSent(
-      std::optional<CommandOpcode> opcode = std::nullopt);
+      std::optional<CommandOpcode> opcode = std::nullopt,
+      std::optional<emboss::StatusCode> status = std::nullopt);
   bool CheckCommandStatusEventSent(
       std::optional<CommandOpcode> opcode = std::nullopt,
       std::optional<emboss::StatusCode> status = std::nullopt);
@@ -352,7 +354,8 @@ TEST_F(SniffOffloadManagerTest, CreationAndDestructionAllConnectionsClosed) {
 TEST_F(SniffOffloadManagerTest, EnableSniffBeforeConnection) {
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(DisconnectionComplete(0x123)), kPassthroughResume);
 
@@ -363,7 +366,8 @@ TEST_F(SniffOffloadManagerTest, EnableSniffAfterConnection) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(DisconnectionComplete(0x123)), kPassthroughResume);
 
   EXPECT_TRUE(NoErrors());
@@ -373,10 +377,12 @@ TEST_F(SniffOffloadManagerTest, AutosniffOnTimeout) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -391,10 +397,12 @@ TEST_F(SniffOffloadManagerTest, AutoSniffOnTimeoutExitOnRx) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -413,10 +421,12 @@ TEST_F(SniffOffloadManagerTest, AutoSniffOnTimeoutExitOnTx) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -435,12 +445,14 @@ TEST_F(SniffOffloadManagerTest, AutoSniffOnTimeoutNoExitOnRx) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(
                 0x123, {.allow_exit_sniff_on_rx = false})),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -459,12 +471,14 @@ TEST_F(SniffOffloadManagerTest, AutoSniffOnTimeoutNoExitOnTx) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(
                 0x123, {.allow_exit_sniff_on_tx = false})),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -483,10 +497,12 @@ TEST_F(SniffOffloadManagerTest, AutoSniffDelaysOnAclActivityTx) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -536,10 +552,12 @@ TEST_F(SniffOffloadManagerTest, AutoSniffDelaysOnAclActivityRx) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -589,10 +607,12 @@ TEST_F(SniffOffloadManagerTest, AutoSniffDelaysOnAclActivityMixed) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -642,10 +662,12 @@ TEST_F(SniffOffloadManagerTest, AutosniffResetsTimerOnModeChangeActive) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -672,10 +694,12 @@ TEST_F(SniffOffloadManagerTest, AutosniffDoesNotSendSniffModeIfAlreadySniff) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -702,10 +726,12 @@ TEST_F(SniffOffloadManagerTest, AutosniffTreatsHoldModeAsSniff) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -732,10 +758,12 @@ TEST_F(SniffOffloadManagerTest, AutosniffDisable) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -746,7 +774,8 @@ TEST_F(SniffOffloadManagerTest, AutosniffDisable) {
 
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(false)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_TRUE(packets_to_controller().empty());
   EXPECT_TRUE(NoErrors());
 
@@ -761,25 +790,29 @@ TEST_F(SniffOffloadManagerTest, SuppressModeChange) {
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true, true, true)),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(ModeChangeEvent(0x123)), kInterceptResume);
   EXPECT_TRUE(NoErrors());
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true, true, false)),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(ModeChangeEvent(0x123)), kInterceptResume);
   EXPECT_TRUE(NoErrors());
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true, false, true)),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(ModeChangeEvent(0x123)), kPassthroughResume);
   EXPECT_TRUE(NoErrors());
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true, false, false)),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(ModeChangeEvent(0x123)), kPassthroughResume);
   EXPECT_TRUE(NoErrors());
 }
@@ -789,26 +822,111 @@ TEST_F(SniffOffloadManagerTest, SuppressSniffSubrating) {
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true, true, true)),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(SniffSubratingEvent(0x123)), kInterceptResume);
   EXPECT_TRUE(NoErrors());
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true, true, false)),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(SniffSubratingEvent(0x123)), kPassthroughResume);
   EXPECT_TRUE(NoErrors());
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true, false, true)),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(SniffSubratingEvent(0x123)), kInterceptResume);
   EXPECT_TRUE(NoErrors());
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true, false, false)),
             kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(SniffSubratingEvent(0x123)), kPassthroughResume);
+  EXPECT_TRUE(NoErrors());
+}
+
+TEST_F(SniffOffloadManagerTest, PushActiveFromPending) {
+  EXPECT_EQ(Simulate(ConnectionComplete(kConnectionHandle)),
+            kPassthroughResume);
+  EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+
+  // Send parameters with sniff_max_interval = 0
+  EXPECT_EQ(Simulate(WriteSniffOffloadParameters(kConnectionHandle,
+                                                 {.sniff_max_interval = 0})),
+            kInterceptResume);
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+
+  // Should send Exit Sniff Mode
+  EXPECT_TRUE(CheckSniffExitSent(kConnectionHandle));
+  EXPECT_TRUE(NoErrors());
+
+  // Timer should be stopped, so advancing time should not send anything.
+  AdvanceTime(kDefaultLinkInactivityTimeout + kTick);
+  EXPECT_TRUE(packets_to_controller().empty());
+  EXPECT_TRUE(NoErrors());
+}
+
+TEST_F(SniffOffloadManagerTest, PushActiveFromControlStarted) {
+  EXPECT_EQ(Simulate(ConnectionComplete(kConnectionHandle)),
+            kPassthroughResume);
+  EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+
+  // Send normal parameters
+  EXPECT_EQ(Simulate(WriteSniffOffloadParameters(kConnectionHandle)),
+            kInterceptResume);
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+  EXPECT_TRUE(CheckSniffSubratingSent(kConnectionHandle));
+
+  // Send parameters with sniff_max_interval = 0
+  EXPECT_EQ(Simulate(WriteSniffOffloadParameters(kConnectionHandle,
+                                                 {.sniff_max_interval = 0})),
+            kInterceptResume);
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+
+  // Should send Exit Sniff Mode
+  EXPECT_TRUE(CheckSniffExitSent(kConnectionHandle));
+  EXPECT_TRUE(NoErrors());
+}
+
+TEST_F(SniffOffloadManagerTest, TransitionFromPushActiveToControlStarted) {
+  EXPECT_EQ(Simulate(ConnectionComplete(kConnectionHandle)),
+            kPassthroughResume);
+  EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+
+  // Send parameters with sniff_max_interval = 0
+  EXPECT_EQ(Simulate(WriteSniffOffloadParameters(kConnectionHandle,
+                                                 {.sniff_max_interval = 0})),
+            kInterceptResume);
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+  EXPECT_TRUE(CheckSniffExitSent(kConnectionHandle));
+
+  // Send normal parameters
+  EXPECT_EQ(Simulate(WriteSniffOffloadParameters(kConnectionHandle)),
+            kInterceptResume);
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+
+  // Should send Sniff Subrating
+  EXPECT_TRUE(CheckSniffSubratingSent(kConnectionHandle));
+  EXPECT_TRUE(NoErrors());
+
+  // Timer should be started, so advancing time should send Sniff Mode.
+  AdvanceTime(kDefaultLinkInactivityTimeout + kTick);
+  EXPECT_TRUE(CheckSniffModeSent(kConnectionHandle));
   EXPECT_TRUE(NoErrors());
 }
 
@@ -870,7 +988,7 @@ TEST_F(SniffOffloadManagerTest, ErrorConnectionNotFound) {
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x456)), kInterceptResume);
   EXPECT_EQ(PopLastError(),
             Error({ErrorReason::kConnectionNotFound, ConnectionHandle{0x456}}));
-  EXPECT_TRUE(CheckCommandStatusEventSent(
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
       CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
       emboss::StatusCode::UNKNOWN_CONNECTION_ID));
 
@@ -901,14 +1019,14 @@ TEST_F(SniffOffloadManagerTest, ErrorInvalidPacket) {
                             CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE),
             kInterceptResume);
   EXPECT_EQ(PopLastError(), Error({ErrorReason::kInvalidPacket, std::nullopt}));
-  EXPECT_TRUE(CheckCommandStatusEventSent(
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
       CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
       emboss::StatusCode::INVALID_HCI_COMMAND_PARAMETERS));
   EXPECT_EQ(SimulateCommand(MakeZeroBuffer(kWriteSniffOffloadEnableSize),
                             CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE),
             kInterceptResume);
   EXPECT_EQ(PopLastError(), Error({ErrorReason::kInvalidPacket, std::nullopt}));
-  EXPECT_TRUE(CheckCommandStatusEventSent(
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
       CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
       emboss::StatusCode::INVALID_HCI_COMMAND_PARAMETERS));
 
@@ -917,7 +1035,7 @@ TEST_F(SniffOffloadManagerTest, ErrorInvalidPacket) {
                       CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS),
       kInterceptResume);
   EXPECT_EQ(PopLastError(), Error({ErrorReason::kInvalidPacket, std::nullopt}));
-  EXPECT_TRUE(CheckCommandStatusEventSent(
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
       CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
       emboss::StatusCode::INVALID_HCI_COMMAND_PARAMETERS));
   EXPECT_EQ(
@@ -925,7 +1043,7 @@ TEST_F(SniffOffloadManagerTest, ErrorInvalidPacket) {
                       CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS),
       kInterceptResume);
   EXPECT_EQ(PopLastError(), Error({ErrorReason::kInvalidPacket, std::nullopt}));
-  EXPECT_TRUE(CheckCommandStatusEventSent(
+  EXPECT_TRUE(CheckCommandCompleteEventSent(
       CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
       emboss::StatusCode::INVALID_HCI_COMMAND_PARAMETERS));
 
@@ -1023,10 +1141,12 @@ TEST_F(SniffOffloadManagerTest, ErrorSendCommandFailed) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(packets_to_controller().empty());
   EXPECT_EQ(PopLastError(),
@@ -1058,10 +1178,12 @@ TEST_F(SniffOffloadManagerTest, ProcessCommandStatus) {
   EXPECT_EQ(Simulate(ConnectionComplete(0x123)), kPassthroughResume);
   EXPECT_EQ(Simulate(WriteSniffOffloadEnable(true)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE,
+      emboss::StatusCode::SUCCESS));
   EXPECT_EQ(Simulate(WriteSniffOffloadParameters(0x123)), kInterceptResume);
   EXPECT_TRUE(CheckCommandCompleteEventSent(
-      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS));
+      CommandOpcode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS,
+      emboss::StatusCode::SUCCESS));
 
   EXPECT_TRUE(CheckSniffSubratingSent(0x123));
   EXPECT_TRUE(NoErrors());
@@ -1569,6 +1691,9 @@ bool SniffOffloadManagerTest::CheckSniffSubratingSent(
     std::optional<uint16_t> connection_handle) {
   VERIFY_OR_RETURN(!packets_to_controller().empty());
 
+  VERIFY_OR_RETURN(packets_to_controller().front().completion ==
+                   SniffOffloadManager::CompletionEvent::kCommandComplete);
+
   std::array<std::byte, emboss::SniffSubratingCommand::IntrinsicSizeInBytes()>
       scratch;
   auto span = packets_to_controller().front().buf->Get(scratch);
@@ -1628,20 +1753,28 @@ bool SniffOffloadManagerTest::CheckSniffExitSent(
 }
 
 bool SniffOffloadManagerTest::CheckCommandCompleteEventSent(
-    std::optional<CommandOpcode> opcode) {
+    std::optional<CommandOpcode> opcode,
+    std::optional<emboss::StatusCode> status) {
   VERIFY_OR_RETURN(!packets_to_host().empty());
 
-  std::array<std::byte, emboss::CommandCompleteEvent::IntrinsicSizeInBytes()>
+  std::array<std::byte,
+             emboss::SimpleCommandCompleteEvent::IntrinsicSizeInBytes()>
       scratch;
   auto span = packets_to_host().front()->Get(scratch);
-  emboss::CommandCompleteEventView view(span.data(), span.size());
+  emboss::SimpleCommandCompleteEventView view(span.data(), span.size());
 
-  VERIFY_OR_RETURN(view.Ok());
-  VERIFY_OR_RETURN(view.header().event_code().Read() ==
+  VERIFY_OR_RETURN(view.command_complete().Ok());
+  VERIFY_OR_RETURN(view.command_complete().header().event_code().Read() ==
                    emboss::EventCode::COMMAND_COMPLETE);
 
   if (opcode.has_value()) {
-    VERIFY_OR_RETURN(view.command_opcode().Read() == *opcode);
+    VERIFY_OR_RETURN(view.command_complete().command_opcode().Read() ==
+                     *opcode);
+  }
+
+  if (status.has_value()) {
+    VERIFY_OR_RETURN(view.status().Ok());
+    VERIFY_OR_RETURN(view.status().Read() == *status);
   }
 
   packets_to_host().pop_front();

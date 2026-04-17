@@ -68,6 +68,8 @@ constexpr auto kSniffSubratingEventCode =
 constexpr auto kCommandCompleteEventCode =
     cpp23::to_underlying(emboss::EventCode::COMMAND_COMPLETE);
 
+constexpr uint16_t kPushActiveInterval = 0x0000;
+
 namespace WriteSniffOffloadEnableCommand =
     vendor::android_hci::WriteSniffOffloadEnableCommand;
 namespace WriteSniffOffloadParametersCommand =
@@ -77,11 +79,13 @@ namespace DisconnectionCompleteEvent = emboss::DisconnectionCompleteEvent;
 namespace CommandCompleteEvent = emboss::CommandCompleteEvent;
 namespace CommandStatusEvent = emboss::CommandStatusEvent;
 namespace EventHeader = emboss::EventHeader;
+namespace SimpleCommandCompleteEvent = emboss::SimpleCommandCompleteEvent;
 
 using emboss::CommandCompleteEventWriter;
 using emboss::CommandStatusEventWriter;
 using emboss::ConnectionCompleteEventView;
 using emboss::DisconnectionCompleteEventView;
+using emboss::SimpleCommandCompleteEventWriter;
 using vendor::android_hci::WriteSniffOffloadEnableCommandView;
 using vendor::android_hci::WriteSniffOffloadParametersCommandView;
 
@@ -89,9 +93,18 @@ template <size_t kSize>
 using Scratch = std::array<std::byte, kSize>;
 
 // State that a connection can be in under the sniff offload spec.
-enum class ConnectionState : bool {
+enum class ConnectionState : uint8_t {
+  /// In kPendingParameters, a connection has been established but no parameters
+  /// have been provided for the specific connection.
   kPendingParameters,
+
+  /// In kControlStarted, a connection is actively being managed by the sniff
+  /// offload manager, entering sniff on timeout and exiting sniff on activity.
   kControlStarted,
+
+  /// In kPushActive, exit sniff immediately and do not return to sniff on any
+  /// inactivity timeout.
+  kPushActive,
 };
 
 // Sniff modes and transitional states between them.
@@ -182,8 +195,17 @@ class SniffOffloadManager::ConnectionFsm final : public ConnectionMap::Item {
 
   ConnectionState connection_state() const
       PW_EXCLUSIVE_LOCKS_REQUIRED(manager_.mutex_) {
-    return ConnectionState{parameters_.has_value()};
+    if (!parameters_.has_value()) {
+      return ConnectionState::kPendingParameters;
+    }
+
+    if (parameters_->sniff_max_interval == kPushActiveInterval) {
+      return ConnectionState::kPushActive;
+    }
+
+    return ConnectionState::kControlStarted;
   }
+
   bool should_control() PW_EXCLUSIVE_LOCKS_REQUIRED(manager_.mutex_) {
     return enabled_ && connection_state() == ConnectionState::kControlStarted;
   }
@@ -359,8 +381,8 @@ SniffOffloadManager::ProcessWriteSniffOffloadEnable(
                         emboss::OpCode::ANDROID_WRITE_SNIFF_OFFLOAD_ENABLE) {
     PW_LOG_ERROR("Invalid WriteSniffOffloadEnable packet.");
     OnError(ErrorReason::kInvalidPacket);
-    SendCommandStatus(kWriteSniffOffloadEnableOpcode,
-                      CommandStatus::kBadArguments);
+    SendCommandComplete(kWriteSniffOffloadEnableOpcode,
+                        CommandStatus::kBadArguments);
     return kBlockPacket;
   }
 
@@ -397,8 +419,8 @@ SniffOffloadManager::ProcessWriteSniffOffloadParameters(
           emboss::OpCode::ANDROID_WRITE_SNIFF_OFFLOAD_PARAMETERS) {
     PW_LOG_ERROR("Invalid WriteSniffOffloadParameters packet.");
     OnError(ErrorReason::kInvalidPacket);
-    SendCommandStatus(kWriteSniffOffloadParametersOpcode,
-                      CommandStatus::kBadArguments);
+    SendCommandComplete(kWriteSniffOffloadParametersOpcode,
+                        CommandStatus::kBadArguments);
     return kBlockPacket;
   }
 
@@ -409,8 +431,8 @@ SniffOffloadManager::ProcessWriteSniffOffloadParameters(
         "Cannot set sniff offload parameters for unknown connection 0x%04x.",
         cpp23::to_underlying(handle));
     OnError(ErrorReason::kConnectionNotFound, handle);
-    SendCommandStatus(kWriteSniffOffloadParametersOpcode,
-                      CommandStatus::kUnknownConnection);
+    SendCommandComplete(kWriteSniffOffloadParametersOpcode,
+                        CommandStatus::kUnknownConnection);
     return kBlockPacket;
   }
 
@@ -719,39 +741,23 @@ SniffOffloadManager::ProcessLeGetVendorCapabilitiesCommandComplete(
   return {};
 }
 
-void SniffOffloadManager::SendCommandComplete(uint16_t opcode) {
-  Scratch<CommandCompleteEvent::IntrinsicSizeInBytes()> scratch;
-  auto writer = MakeEmbossWriter<CommandCompleteEventWriter>(scratch);
+void SniffOffloadManager::SendCommandComplete(uint16_t opcode,
+                                              CommandStatus status) {
+  Scratch<SimpleCommandCompleteEvent::IntrinsicSizeInBytes()> scratch;
+  auto writer = MakeEmbossWriter<SimpleCommandCompleteEventWriter>(scratch);
   PW_CHECK_OK(writer.status());
 
-  writer->header().event_code().Write(emboss::EventCode::COMMAND_COMPLETE);
-  writer->header().parameter_total_size().Write(
+  auto cmd_complete = writer->command_complete();
+  auto evt_header = cmd_complete.header();
+
+  evt_header.event_code().Write(emboss::EventCode::COMMAND_COMPLETE);
+  evt_header.parameter_total_size().Write(
       CommandCompleteEvent::IntrinsicSizeInBytes() -
       EventHeader::IntrinsicSizeInBytes());
-  writer->num_hci_command_packets().Write(1);
-  writer->command_opcode_uint().Write(opcode);
-
-  PW_CHECK(writer->Ok());
-
-  auto buf = AllocateBuffer(scratch);
-
-  if (!buf.ok()) {
-    PW_LOG_WARN("Failed to allocate buffer for CommandComplete event.");
-    OnError(ErrorReason::kCannotAllocateBuffer);
-    return;
-  }
-
-  SendEvent(std::move(*buf));
-}
-
-void SniffOffloadManager::SendCommandStatus(uint16_t opcode,
-                                            CommandStatus status) {
-  Scratch<CommandStatusEvent::IntrinsicSizeInBytes()> scratch;
-  auto writer = MakeEmbossWriter<CommandStatusEventWriter>(scratch);
-  PW_CHECK_OK(writer.status());
+  cmd_complete.num_hci_command_packets().Write(1);
+  cmd_complete.command_opcode_uint().Write(opcode);
 
   emboss::StatusCode status_code;
-
   switch (status) {
     case CommandStatus::kSuccess:
       status_code = emboss::StatusCode::SUCCESS;
@@ -763,20 +769,14 @@ void SniffOffloadManager::SendCommandStatus(uint16_t opcode,
       status_code = emboss::StatusCode::UNKNOWN_CONNECTION_ID;
       break;
   }
-
-  writer->header().event_code().Write(emboss::EventCode::COMMAND_STATUS);
-  writer->header().parameter_total_size().Write(
-      CommandStatusEvent::IntrinsicSizeInBytes() -
-      EventHeader::IntrinsicSizeInBytes());
   writer->status().Write(status_code);
-  writer->num_hci_command_packets().Write(1);
-  writer->command_opcode_uint().Write(opcode);
 
   PW_CHECK(writer->Ok());
 
   auto buf = AllocateBuffer(scratch);
+
   if (!buf.ok()) {
-    PW_LOG_WARN("Failed to allocate buffer for CommandStatus event.");
+    PW_LOG_WARN("Failed to allocate buffer for CommandComplete event.");
     OnError(ErrorReason::kCannotAllocateBuffer);
     return;
   }
@@ -879,10 +879,25 @@ void SniffOffloadManager::ConnectionFsm::HandleInput(
     SniffOffloadParametersInput&& input) {
   auto previous_connection_state = connection_state();
   parameters_ = std::move(input);
-  PW_CHECK(connection_state() == ConnectionState::kControlStarted);
-  if (previous_connection_state == ConnectionState::kPendingParameters) {
-    ResetTimer();
+  PW_CHECK(connection_state() != ConnectionState::kPendingParameters);
+
+  if (connection_state() == ConnectionState::kPushActive) {
+    SendExitSniffMode();
+    Stop();  // Do not trigger timeouts.
+    return;
   }
+
+  switch (previous_connection_state) {
+    case ConnectionState::kPushActive:
+      Start();
+      [[fallthrough]];
+    case ConnectionState::kPendingParameters:
+      ResetTimer();
+      break;
+    case ConnectionState::kControlStarted:
+      break;
+  }
+
   SendSniffSubrating();
 }
 
@@ -1007,13 +1022,14 @@ void SniffOffloadManager::ConnectionFsm::SendSniffSubrating() {
     return;
   }
 
-  manager_.SendCommand(std::move(*buf), CompletionEvent::kCommandStatus);
+  manager_.SendCommand(std::move(*buf), CompletionEvent::kCommandComplete);
 }
 
 void SniffOffloadManager::ConnectionFsm::SendExitSniffMode() {
   Scratch<emboss::ExitSniffModeCommand::IntrinsicSizeInBytes()> scratch;
 
-  PW_CHECK(should_control());
+  PW_CHECK(should_control() ||
+           connection_state() == ConnectionState::kPushActive);
 
   auto writer = MakeEmbossWriter<emboss::ExitSniffModeCommandWriter>(scratch);
   PW_CHECK_OK(writer);

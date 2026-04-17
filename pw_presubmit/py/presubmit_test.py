@@ -14,9 +14,16 @@
 # the License.
 """Tests for presubmit tools."""
 
+import contextlib
+import io
+import tempfile
+from pathlib import Path
 import unittest
+from unittest import mock
 
 from pw_presubmit import presubmit
+from pw_presubmit.events import PresubmitEvents, HumanUI
+from pw_presubmit.check import PresubmitResult, Program, ProgramResult
 
 
 def _fake_function_1(_):
@@ -91,6 +98,67 @@ class ProgramsTest(unittest.TestCase):
         self.assertEqual(all_substeps['_fake_function_1'], _fake_function_1)
         self.assertEqual(all_substeps['_fake_function_2'], _fake_function_2)
         # pylint: enable=protected-access
+
+
+class PresubmitEventsTest(unittest.TestCase):
+    """Tests for PresubmitEvents."""
+
+    def test_run_calls_events(self):  # pylint: disable=no-self-use
+        """Test that Presubmit.run calls event methods."""
+        mock_events = mock.Mock(spec=PresubmitEvents)
+        with tempfile.TemporaryDirectory() as tmp_dir_name:
+            tmp_dir = Path(tmp_dir_name)
+            pre = presubmit.Presubmit(
+                root=Path('.'),
+                repos=[Path('.')],
+                output_directory=tmp_dir / 'out',
+                paths=[Path('file.cc')],
+                all_paths=[Path('file.cc')],
+                package_root=tmp_dir / 'packages',
+                override_gn_args={},
+                continue_after_build_error=False,
+                rng_seed=1,
+                full=False,
+                events=mock_events,
+            )
+
+            program = Program('test_program', [_fake_function_1])
+            pre.run(program)
+
+            # Verify calls
+            mock_events.program_start.assert_called_once()
+            args, _ = mock_events.program_start.call_args
+            self.assertEqual(args[0].name, program.name)
+            self.assertEqual(tuple(args[0]), tuple(program))
+            self.assertEqual(tuple(c.check for c in args[1]), tuple(program))
+            self.assertEqual(args[2], (Path('file.cc'),))
+
+            mock_events.step_start.assert_called_once_with(
+                program[0], 1, (Path('file.cc'),)
+            )
+
+            mock_events.step_end.assert_called_once_with(
+                program[0], 1, PresubmitResult.PASS, mock.ANY
+            )
+
+            mock_events.summary.assert_called_once_with(
+                ProgramResult(passed=1, failed=0, skipped=0), mock.ANY
+            )
+
+
+class HumanUITest(unittest.TestCase):
+    """Tests for HumanUI."""
+
+    def test_title(self):
+        """Test title rendering."""
+        ui = HumanUI(width=40)
+        output = io.StringIO()
+        program = Program('test_program', [])
+        with contextlib.redirect_stdout(output):
+            ui.program_start(program, [], [])
+
+        self.assertIn('test_program', output.getvalue())
+        self.assertIn('═', output.getvalue())
 
 
 if __name__ == '__main__':

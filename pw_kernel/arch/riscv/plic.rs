@@ -14,9 +14,8 @@
 
 use core::ptr;
 
-use kernel::interrupt_controller::{InterruptController, InterruptTableEntry};
-use kernel::scheduler::PreemptDisableGuard;
-use kernel::{Kernel, interrupt_controller};
+use kernel::Kernel;
+use kernel::interrupt_controller::{InterruptController, InterruptGuard, InterruptTableEntry};
 use kernel_config::{PlicConfig, PlicConfigInterface};
 use log_if::debug_if;
 use pw_log::info;
@@ -116,10 +115,10 @@ impl IcrValue {
 }
 
 unsafe extern "Rust" {
-    static PW_KERNEL_INTERRUPT_TABLE: &'static [InterruptTableEntry];
+    static PW_KERNEL_INTERRUPT_TABLE: &'static [InterruptTableEntry<Plic>];
 }
 
-pub fn interrupt() {
+pub fn interrupt(from_userspace: bool) {
     // Claim the interrupt
     let icr = Icr;
     let irq = icr.read(&CONTEXT_0).irq();
@@ -140,7 +139,7 @@ pub fn interrupt() {
         pw_assert::panic!("Unhandled interrupt: irq={}", irq as u32);
     };
 
-    unsafe { handler() };
+    unsafe { handler(from_userspace) };
 
     // It is up to the interrupt handler to call userspace_interrupt_ack()
     // or kernel_interrupt_handler_exit() (kernel drivers) to release the claim.
@@ -155,6 +154,8 @@ impl Plic {
 }
 
 impl InterruptController for Plic {
+    type InterruptHandler = unsafe extern "C" fn(bool);
+
     fn early_init(&self) {
         info!(
             "Initializing PLIC {:#x}",
@@ -206,44 +207,35 @@ impl InterruptController for Plic {
         icr.write(&CONTEXT_0, IcrValue(irq));
     }
 
-    fn userspace_interrupt_handler_enter<K: Kernel>(kernel: K, irq: u32) -> PreemptDisableGuard<K> {
+    fn userspace_interrupt_handler_enter<K: Kernel>(_kernel: K, irq: u32) {
         debug_if!(
             LOG_INTERRUPTS,
             "Userspace interrupt {} handler enter",
             irq as u32
         );
-        // For the PLIC, the interrupt has already been claimed in the handler, so there
-        // is no need to mask the interrupt here.
-        PreemptDisableGuard::new(kernel)
     }
 
     fn userspace_interrupt_handler_exit<K: Kernel>(
-        kernel: K,
+        _kernel: K,
         irq: u32,
-        preempt_guard: PreemptDisableGuard<K>,
+        _guard: InterruptGuard<K>,
     ) {
         debug_if!(
             LOG_INTERRUPTS,
             "Userspace interrupt {} handler exit",
             irq as u32
         );
-        interrupt_controller::handler_done(kernel, preempt_guard);
     }
 
-    fn kernel_interrupt_handler_enter<K: Kernel>(kernel: K, irq: u32) -> PreemptDisableGuard<K> {
+    fn kernel_interrupt_handler_enter<K: Kernel>(_kernel: K, irq: u32) {
         debug_if!(
             LOG_INTERRUPTS,
             "Kernel interrupt {} handler enter",
             irq as u32
         );
-        PreemptDisableGuard::new(kernel)
     }
 
-    fn kernel_interrupt_handler_exit<K: Kernel>(
-        kernel: K,
-        irq: u32,
-        preempt_guard: PreemptDisableGuard<K>,
-    ) {
+    fn kernel_interrupt_handler_exit<K: Kernel>(_kernel: K, irq: u32, _guard: InterruptGuard<K>) {
         debug_if!(
             LOG_INTERRUPTS,
             "Kernel interrupt {} handler exit",
@@ -252,7 +244,6 @@ impl InterruptController for Plic {
         // Release the claim on the interrupt
         let mut icr = Icr;
         icr.write(&CONTEXT_0, IcrValue(irq));
-        interrupt_controller::handler_done(kernel, preempt_guard);
     }
 
     fn enable_interrupts() {

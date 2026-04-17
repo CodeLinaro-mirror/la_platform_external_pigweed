@@ -649,13 +649,40 @@
     {
       "name": "default",
       "description": "Common builds/configurations",
+      "groups": [
+        "rpc",
+        "gtest",
+        "device",
+        "asan_fuzz"
+      ]
+    },
+    {
+      "name": "asan_fuzz",
+      "description": "ASAN Fuzztest",
+      "builds": [
+        "asan_fuzztest"
+      ]
+    },
+    {
+      "name": "rpc",
+      "description": "RPC-specific tests",
+      "builds": [
+        "rpc_callback",
+        "grpc"
+      ]
+    },
+    {
+      "name": "gtest",
+      "description": "GoogleTest-based tests",
+      "builds": [
+        "googletest"
+      ]
+    },
+    {
+      "name": "device",
+      "description": "Device-specific tests",
       "builds": [
         "lm3s6965evb",
-        "jni",
-        "googletest",
-        "asan_fuzztest",
-        "rpc_callback",
-        "grpc",
         "build_rp2040_tests",
         "build_rp2350_tests"
       ]
@@ -663,15 +690,32 @@
     {
       "name": "host",
       "description": "Most common host builds/configurations",
+      "builds": [
+        "all_host",
+        "docs",
+        "jni"
+      ]
+    },
+    {
+      "name": "host_cpp17",
+      "description": "Most common host builds/configurations",
+      "builds": [
+        "all_host_cpp17"
+      ]
+    },
+    {
+      "name": "host_cpp23",
+      "description": "Most common host builds/configurations",
+      "builds": [
+        "all_host_cpp23"
+      ]
+    },
+    {
+      "name": "host_analyzers",
+      "description": "Most common host builds/configurations",
       "analyzers": [
         "compile_commands_integration_test",
         "compile_commands_performance_test"
-      ],
-      "builds": [
-        "all_host",
-        "all_host_cpp17",
-        "all_host_cpp23",
-        "docs"
       ]
     },
     {
@@ -709,24 +753,66 @@
     {
       "name": "asan",
       "description": "ASAN-related builds",
+      "groups": [
+        "asan_bld",
+        "asan_gtest"
+      ]
+    },
+    {
+      "name": "asan_bld",
+      "description": "ASAN build",
       "builds": [
-        "asan_build",
+        "asan_build"
+      ]
+    },
+    {
+      "name": "asan_gtest",
+      "description": "ASAN googletest build",
+      "builds": [
         "asan_googletest"
       ]
     },
     {
       "name": "tsan",
       "description": "TSAN-related builds",
+      "groups": [
+        "tsan_bld",
+        "tsan_gtest"
+      ]
+    },
+    {
+      "name": "tsan_bld",
+      "description": "TSAN build",
       "builds": [
-        "tsan_build",
+        "tsan_build"
+      ]
+    },
+    {
+      "name": "tsan_gtest",
+      "description": "TSAN googletest build",
+      "builds": [
         "tsan_googletest"
       ]
     },
     {
       "name": "ubsan",
       "description": "UBSAN-related builds",
+      "groups": [
+        "ubsan_bld",
+        "ubsan_gtest"
+      ]
+    },
+    {
+      "name": "ubsan_bld",
+      "description": "UBSAN build",
       "builds": [
-        "ubsan_build",
+        "ubsan_build"
+      ]
+    },
+    {
+      "name": "ubsan_gtest",
+      "description": "UBSAN googletest build",
+      "builds": [
         "ubsan_googletest"
       ]
     }

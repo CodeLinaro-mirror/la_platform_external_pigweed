@@ -150,7 +150,7 @@ cipd_repository = use_repo_rule("//pw_env_setup/bazel/cipd_setup:cipd_rules.bzl"
 pw_cxx_toolchain = use_extension("//pw_toolchain/cc:pw_cxx_toolchain.bzl", "pw_cxx_toolchain")
 
 # Fetch llvm toolchain.
-LLVM_VERSION = "git_revision:9de31c4a3e77ceb1e736d4df3ae9e3f5a1dc8748"
+LLVM_VERSION = "git_revision:26697f4d07eb921aebabdaa7d064c5165c70717e"
 
 pw_cxx_toolchain.llvm(cipd_tag = LLVM_VERSION)
 pw_cxx_toolchain.arm_gcc(cipd_tag = "version:2@12.2.MPACBTI-Rel1.1")
@@ -190,7 +190,10 @@ use_repo(cc_compatibility_proxy, "cc_compatibility_proxy")
 # Rust toolchains
 pw_rust = use_extension("//pw_toolchain/rust:extensions.bzl", "pw_rust")
 
-RUST_VERSION = "git_revisions:9f0615c4301206eeba76468f78d34876c4a2997e,9de31c4a3e77ceb1e736d4df3ae9e3f5a1dc8748"
+# ROLL: Warning: this variable is automatically updated.
+# ROLL: Last updated 2026-04-16.
+# ROLL: By https://cr-buildbucket.appspot.com/build/8684340144123280929.
+RUST_VERSION = "git_revisions:d32e620a107b5b3dccd9ddb53fa124956a92b589,26697f4d07eb921aebabdaa7d064c5165c70717e"
 
 # TODO(b/488384121): Setup a roller
 # ROLL: Warning: this variable is automatically updated.
@@ -615,11 +618,11 @@ git_override(
     module_name = "fuchsia_infra",
     # ROLL: Warning: this entry is automatically updated by
     # ROLL: https://cr-buildbucket.appspot.com/builder/pigweed/tools.roll/fuchsia-infra-bazel-rules-roller
-    commit = "a1d2f9ba1cc45fbf2ca6042230190e6f4050b79a",
+    commit = "7ada7dc844fcaa8b56df3f23b7ea85b1b821a861",
     remote = "https://fuchsia.googlesource.com/fuchsia-infra-bazel-rules",
 )
 
-FUCHSIA_SDK_VERSION = "version:31.20260320.2.1"
+FUCHSIA_SDK_VERSION = "version:31.20260410.4.1"
 
 # Use `cipd_ext` and `fuchsia_clang_ext` from `@fuchsia_infra` to override `@fuchsia_infra`'s
 # instantiations of `@rules_fuchsia`, `@fuchsia_sdk` and `@fuchsia_clang`.

@@ -13,14 +13,17 @@
 // the License.
 
 use kernel_config::{KernelConfig, KernelConfigInterface};
+use syscall_user::{SysCall, SysCallInterface};
 
 pub struct Clock;
 
 impl time::Clock for Clock {
     const TICKS_PER_SEC: u64 = KernelConfig::SYSTEM_CLOCK_HZ;
     fn now() -> time::Instant<Self> {
-        // Placeholder until a get_time() system call exists.
-        Instant::from_ticks(0)
+        // Use the debug_clock_now() system call until userspace time is designed
+        // and implemented.
+        let ticks = SysCall::debug_clock_now();
+        Instant::from_ticks(ticks)
     }
 }
 

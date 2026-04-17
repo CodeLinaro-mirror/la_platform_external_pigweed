@@ -25,10 +25,10 @@
     {
       name: "test_uart",
       flash_size_bytes: 261120,
-      ram_size_bytes: 65536,
       processes: [
         {
           name: "test_uart",
+          ram_size_bytes: 65536,
           objects: [
             {
               name: "ipc",
@@ -45,9 +45,9 @@
           ],
           threads: [
             {
-              name: "uart thread",
+              name: "uart_thread",
               // Generous stacks size pending kernel stack size optimization.
-              stack_size_bytes: 2048,
+              kernel_stack_size_bytes: 2048,
             },
           ],
         },
@@ -56,10 +56,10 @@
     {
       name: "test_uart_listener",
       flash_size_bytes: 261120,
-      ram_size_bytes: 65536,
       processes: [
         {
           name: "test_uart_listener",
+          ram_size_bytes: 65536,
           objects: [
             {
               name: "uart_interrupts",
@@ -88,9 +88,9 @@
           ],
           threads: [
             {
-              name: "uart listener thread",
+              name: "uart_listener_thread",
               // Generous stacks size pending kernel stack size optimization.
-              stack_size_bytes: 2048,
+              kernel_stack_size_bytes: 2048,
             },
           ],
         },
