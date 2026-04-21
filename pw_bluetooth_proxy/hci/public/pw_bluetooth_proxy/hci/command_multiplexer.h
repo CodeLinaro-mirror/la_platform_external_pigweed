@@ -261,6 +261,9 @@ class CommandMultiplexer final {
 
   ~CommandMultiplexer();
 
+  /// Reset the multiplexer. Clears the command queue and reset credit.
+  void Reset();
+
   /// Asynchronously poll/pend for a command timeout. Only 1 client/waker is
   /// supported at a time.
   ///
@@ -467,10 +470,11 @@ class CommandMultiplexer final {
       MultiBuf::Instance&& buf,
       UniquePtr<QueuedSentCommandData> sent_command_data = nullptr)
       PW_EXCLUSIVE_LOCKS_REQUIRED(event_interceptors_mutex_, mutex_);
-  uint8_t UpdateNumHciCommandPackets(uint8_t num_hci_command_packets)
-      PW_EXCLUSIVE_LOCKS_REQUIRED(event_interceptors_mutex_, mutex_);
   uint8_t TryReserveQueueSpace(uint8_t requested)
       PW_EXCLUSIVE_LOCKS_REQUIRED(event_interceptors_mutex_, mutex_);
+  void UpdateCreditsAndProcessQueue(EventCodeValue event_code,
+                                    ConstByteSpan bytes)
+      PW_EXCLUSIVE_LOCKS_REQUIRED(event_interceptors_mutex_);
   void ProcessQueue()
       PW_EXCLUSIVE_LOCKS_REQUIRED(event_interceptors_mutex_, mutex_);
   bool SendQueuedCommand(QueuedCommandState& command)
@@ -478,6 +482,7 @@ class CommandMultiplexer final {
   Result<EventInterceptor> RegisterEventInterceptorLocked(
       EventCodeVariant event_code, EventHandler&& handler)
       PW_EXCLUSIVE_LOCKS_REQUIRED(event_interceptors_mutex_, mutex_);
+  void DoReset() PW_EXCLUSIVE_LOCKS_REQUIRED(event_interceptors_mutex_, mutex_);
 
   using CommandQueue = pw::DynamicDeque<QueuedCommandState>;
   using ActiveCommandQueue = pw::DynamicDeque<UniquePtr<ActiveSentCommandData>>;
