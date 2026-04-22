@@ -49,16 +49,18 @@ from pw_presubmit.presubmit import (
     filter_paths,
     install_package,
 )
-from pw_presubmit.check import (
+from pw_presubmit.private.check import (
     Check,
-    PresubmitResult,
     SubStep,
+)
+from pw_presubmit.private.result import (
+    PresubmitResult,
+    PresubmitFailure,
 )
 from pw_presubmit.presubmit_context import (
     LuciContext,
     LuciTrigger,
     PresubmitContext,
-    PresubmitFailure,
 )
 from pw_presubmit import (
     bazel_parser,
@@ -169,8 +171,7 @@ def bazel(
         if stdout:
             failure = bazel_parser.parse_bazel_stdout(Path(stdout.name))
             if failure:
-                with ctx.failure_summary_log.open('w') as outs:
-                    outs.write(failure)
+                ctx.fail(failure)
 
         raise exc
 
@@ -299,8 +300,7 @@ def ninja(
     except PresubmitFailure as exc:
         failure = ninja_parser.parse_ninja_stdout(ninja_stdout)
         if failure:
-            with ctx.failure_summary_log.open('w') as outs:
-                outs.write(failure)
+            ctx.fail(failure)
 
         raise exc
 

@@ -34,14 +34,14 @@ from pw_presubmit.presubmit import (
     Check,
     fetch_file_lists,
 )
-from pw_presubmit.check import Programs
+from pw_presubmit import Programs
 import pw_presubmit.pigweed_presubmit
 from pw_presubmit.build import GnGenNinja, gn_args
+from pw_presubmit import PresubmitFailure
 from pw_presubmit.presubmit_context import (
-    PresubmitCheckTrace,
-    PresubmitFailure,
     get_check_traces,
 )
+from pw_presubmit.private.check import PresubmitCheckTrace
 
 # pw_watch is not required by pw_build, this is an optional feature.
 try:
@@ -244,7 +244,6 @@ def presubmit_build_recipe(  # pylint: disable=too-many-locals
         root=repo_root,
         repos=(repo_root,),
         output_dir=out_dir,
-        failure_summary_log=out_dir / 'failure-summary.log',
         paths=tuple(modified_files),
         all_paths=tuple(all_files),
         package_root=package_root,
@@ -252,7 +251,6 @@ def presubmit_build_recipe(  # pylint: disable=too-many-locals
         override_gn_args={},
         num_jobs=None,
         continue_after_build_error=True,
-        _failed=False,
         format_options=pw_presubmit.presubmit.FormatOptions.load(),
         dry_run=True,
     )

@@ -29,6 +29,9 @@ pw_py_library(
         "pw_module/templates/__init__.py",
         "pw_module/templates/helpers/__init__.py",
     ],
+    data = glob([
+        "pw_module/templates/**/*.jinja",
+    ]),
     imports = ["."],
     deps = [
         "//pw_build/py:pw_build",
@@ -59,5 +62,11 @@ pw_py_test(
 pw_py_test(
     name = "check_test",
     srcs = ["check_test.py"],
+    deps = [":pw_module"],
+)
+
+pw_py_test(
+    name = "create_test",
+    srcs = ["create_test.py"],
     deps = [":pw_module"],
 )

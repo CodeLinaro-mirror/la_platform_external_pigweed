@@ -466,14 +466,18 @@ class AdapterImpl final : public Adapter {
     uint8_t max_filters = 0;
     PeerDeliveryMode peer_delivery_mode = PeerDeliveryMode::kImmediate;
 
-    constexpr pw::bluetooth::Controller::FeaturesBits feature =
-        pw::bluetooth::Controller::FeaturesBits::kAndroidVendorExtensions;
-    if (state().IsControllerFeatureSupported(feature) &&
-        state().android_vendor_capabilities.has_value() &&
-        state().android_vendor_capabilities->supports_filtering()) {
-      offloading_enabled = true;
-      max_filters = state().android_vendor_capabilities->max_filters();
-    }
+    // TODO(b/448475405): We suspect there is a bug with advertising packet
+    // filtering where we don't get scan results on time from the Controller. So
+    // as not to affect others who use Bluetooth scanning, disable advertising
+    // packet filtering for now while we investigate.
+    // constexpr pw::bluetooth::Controller::FeaturesBits feature =
+    //     pw::bluetooth::Controller::FeaturesBits::kAndroidVendorExtensions;
+    // if (state().IsControllerFeatureSupported(feature) &&
+    //     state().android_vendor_capabilities.has_value() &&
+    //     state().android_vendor_capabilities->supports_filtering()) {
+    //   offloading_enabled = true;
+    //   max_filters = state().android_vendor_capabilities->max_filters();
+    // }
 
     bt_log(INFO,
            "gap",
@@ -1630,6 +1634,9 @@ void AdapterImpl::InitializeStep4() {
   // Initialize the LE manager objects
   le_discovery_manager_ = std::make_unique<LowEnergyDiscoveryManager>(
       hci_le_scanner_.get(), &peer_cache_, packet_filter_config, dispatcher_);
+  le_discovery_manager_->set_active_scan_interval(
+      config_.le_active_scan_interval);
+  le_discovery_manager_->set_active_scan_window(config_.le_active_scan_window);
   le_discovery_manager_->AttachInspect(
       adapter_node_, kInspectLowEnergyDiscoveryManagerNodeName);
   le_discovery_manager_->set_peer_connectable_callback(
@@ -1671,6 +1678,19 @@ void AdapterImpl::InitializeStep4() {
 
   le_advertising_manager_ = std::make_unique<LowEnergyAdvertisingManager>(
       hci_le_advertiser_.get(), le_address_manager_.get());
+  le_advertising_manager_->set_slow_advertising_interval(
+      config_.le_slow_adv_interval_min, config_.le_slow_adv_interval_max);
+  le_advertising_manager_->set_fast_advertising_interval(
+      config_.le_fast_adv_interval_min, config_.le_fast_adv_interval_max);
+  le_advertising_manager_->set_very_fast_advertising_interval(
+      config_.le_very_fast_adv_interval_min,
+      config_.le_very_fast_adv_interval_max);
+  le_advertising_manager_->set_slow_adv_max_tx_power(
+      config_.le_slow_adv_max_tx_power);
+  le_advertising_manager_->set_fast_adv_max_tx_power(
+      config_.le_fast_adv_max_tx_power);
+  le_advertising_manager_->set_very_fast_adv_max_tx_power(
+      config_.le_very_fast_adv_max_tx_power);
 
   if (state().low_energy_state.IsFeatureSupported(
           hci_spec::LESupportedFeature::kSynchronizedReceiver)) {
