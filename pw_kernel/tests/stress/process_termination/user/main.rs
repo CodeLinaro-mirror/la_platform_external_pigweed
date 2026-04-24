@@ -18,34 +18,42 @@
 use main_codegen::handle;
 use pw_log::info;
 use pw_status::{Result, StatusCode};
-use time::Clock;
+use userspace::time::{Clock, Duration, SystemClock};
 use userspace::{entry, syscall};
 
 fn do_test() -> Result<()> {
     info!("🔄 [User Process Termination Stress] RUNNING");
 
     let mut pass = 0;
-    let timeout_ticks = 5 * userspace::time::Clock::TICKS_PER_SEC;
 
     loop {
         info!("🔄 ├─ Pass {}", pass as u32);
 
-        let result = syscall::process_terminate(handle::EXTRA_PROCESS);
-        if result.is_err() {
+        if let Err(err) = syscall::process_terminate(handle::EXTRA_PROCESS) {
             pw_log::error!("Failed to terminate extra process");
-            return Err(pw_status::Error::Internal.into());
+            return Err(err);
         }
 
         info!("🔄 ├─ Waiting", pass as u32);
-        let now = syscall::debug_clock_now();
-        let deadline = userspace::time::Instant::from_ticks(now.ticks() + timeout_ticks);
-        syscall::object_wait(handle::EXTRA_PROCESS, syscall::Signals::JOINABLE, deadline)?;
+        let deadline = SystemClock::now() + Duration::from_secs(5);
+        if let Err(err) =
+            syscall::object_wait(handle::EXTRA_PROCESS, syscall::Signals::JOINABLE, deadline)
+        {
+            pw_log::error!("Failed to wait for extra process to become joinable");
+            return Err(err);
+        }
 
         info!("🔄 ├─ Joining", pass as u32);
-        syscall::process_join(handle::EXTRA_PROCESS)?;
+        if let Err(err) = syscall::process_join(handle::EXTRA_PROCESS) {
+            pw_log::error!("Failed to join extra process");
+            return Err(err);
+        }
 
         info!("🔄 ├─ Starting", pass as u32);
-        syscall::process_start(handle::EXTRA_PROCESS)?;
+        if let Err(err) = syscall::process_start(handle::EXTRA_PROCESS) {
+            pw_log::error!("Failed to restart extra process");
+            return Err(err);
+        }
 
         pass += 1;
     }
