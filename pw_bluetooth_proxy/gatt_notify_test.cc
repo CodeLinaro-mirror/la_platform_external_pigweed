@@ -48,13 +48,15 @@ Result<AttNotifyWithStorage> SetupAttNotify(
       emboss::AttHandleValueNtf::MinSizeInBytes() + attribute_value.size();
 
   AttNotifyWithStorage frame;
-  PW_TRY_ASSIGN(frame.bframe,
-                SetupBFrame(connection_handle, kAttChannelId, att_size));
+  PW_TRY_ASSIGN(
+      frame.bframe,
+      SetupBFrame(
+          connection_handle, kAttChannelId, static_cast<uint16_t>(att_size)));
 
   EXPECT_EQ(att_size, frame.bframe.writer.payload().SizeInBytes());
   PW_TRY_ASSIGN(frame.writer,
                 MakeEmbossWriter<emboss::AttHandleValueNtfWriter>(
-                    attribute_value.size(),
+                    static_cast<int32_t>(attribute_value.size()),
                     frame.bframe.writer.payload().BackingStorage().data(),
                     frame.bframe.writer.payload().SizeInBytes()));
   EXPECT_TRUE(frame.writer.IsComplete());

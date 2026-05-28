@@ -20,11 +20,10 @@
 #include "pw_async2/time_provider.h"
 #include "pw_bluetooth/hci_common.emb.h"
 #include "pw_bluetooth/hci_events.emb.h"
+#include "pw_bluetooth_proxy/clock.h"
 #include "pw_bluetooth_proxy/hci/internal/type_safe_ids.h"
-#include "pw_chrono/system_clock.h"
-#include "pw_chrono/system_timer.h"
+#include "pw_containers/dynamic_hash_map.h"
 #include "pw_containers/dynamic_queue.h"
-#include "pw_containers/intrusive_map.h"
 #include "pw_function/function.h"
 #include "pw_multibuf/v2/multibuf.h"
 #include "pw_result/expected.h"
@@ -93,12 +92,12 @@ class CommandCompleteOpcode {
  public:
   pw::bluetooth::emboss::OpCode code;
 
-  bool operator<(Self right) const { return code < right.code; }
-  bool operator>(Self right) const { return code > right.code; }
-  bool operator<=(Self right) const { return code <= right.code; }
-  bool operator>=(Self right) const { return code >= right.code; }
   bool operator==(Self right) const { return code == right.code; }
   bool operator!=(Self right) const { return code != right.code; }
+
+  friend HashState PwHashValue(HashState&& h, const Self& v) {
+    return HashState::combine(std::move(h), v.code);
+  }
 };
 
 // The Opcode to intercept for Command Status events (event code 0x0F).
@@ -110,17 +109,17 @@ class CommandStatusOpcode {
  public:
   pw::bluetooth::emboss::OpCode code;
 
-  bool operator<(Self right) const { return code < right.code; }
-  bool operator>(Self right) const { return code > right.code; }
-  bool operator<=(Self right) const { return code <= right.code; }
-  bool operator>=(Self right) const { return code >= right.code; }
   bool operator==(Self right) const { return code == right.code; }
   bool operator!=(Self right) const { return code != right.code; }
+
+  friend HashState PwHashValue(HashState&& h, const Self& v) {
+    return HashState::combine(std::move(h), v.code);
+  }
 };
 
 class CommandMultiplexer final {
  public:
-  static constexpr chrono::SystemClock::duration kDefaultCommandTimeout =
+  static constexpr Clock::duration kDefaultCommandTimeout =
       std::chrono::seconds(30);
 
   using InterceptorId = Identifier<uint16_t>;
@@ -241,8 +240,22 @@ class CommandMultiplexer final {
       Allocator& allocator,
       Function<void(MultiBuf::Instance&& h4_packet)>&& send_to_host_fn,
       Function<void(MultiBuf::Instance&& h4_packet)>&& send_to_controller_fn,
-      async2::TimeProvider<chrono::SystemClock>& time_provider,
-      chrono::SystemClock::duration command_timeout = kDefaultCommandTimeout);
+      async2::TimeProvider<Clock>& time_provider,
+      Clock::duration command_timeout = kDefaultCommandTimeout);
+
+  /// Creates a `CommandMultiplexer` that will process HCI command and event
+  /// packets.
+  /// @param[in] allocator - The allocator to use for buffers and internal data
+  /// structures.
+  /// @param[in] send_to_host_fn - Callback that will be called when proxy wants
+  /// to send H4 HCI event packets towards the host. All unhandled events will
+  /// be forwarded to the host, so this is also the default event handler.
+  /// @param[in] send_to_controller_fn - Callback that will be called when
+  /// proxy wants to send H4 HCI command packets towards the controller.
+  CommandMultiplexer(
+      Allocator& allocator,
+      Function<void(MultiBuf::Instance&& h4_packet)>&& send_to_host_fn,
+      Function<void(MultiBuf::Instance&& h4_packet)>&& send_to_controller_fn);
 
   /// This constructor will use chrono::SystemTimer for command timeouts.
   /// Prefer to use the other constructor with async2::TimeProvider if possible.
@@ -257,7 +270,7 @@ class CommandMultiplexer final {
       Function<void(MultiBuf::Instance&& h4_packet)>&& send_to_host_fn,
       Function<void(MultiBuf::Instance&& h4_packet)>&& send_to_controller_fn,
       Function<void()> timeout_fn,
-      chrono::SystemClock::duration command_timeout = kDefaultCommandTimeout);
+      Clock::duration command_timeout = kDefaultCommandTimeout);
 
   ~CommandMultiplexer();
 
@@ -378,25 +391,14 @@ class CommandMultiplexer final {
   std::optional<InterceptorId> AllocateInterceptorId()
       PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
-  // Because we use intrusive maps, we need to have a small type hierarchy,
-  // wrapping the actual state inside a separate type to ensure the types are
-  // inheritance-independent for the maps. Fortunately we can keep all of this
-  // private, and the implementation details in the .cc file so the complexity
-  // doesn't leak into client code.
-  //
-  // Once `DynamicMap` is supported, most of the complexity here goes away.
-  class InterceptorStateWrapper;
-  class EventInterceptorState;
-  class EventInterceptorWrapper;
-  class CommandInterceptorState;
-  class CommandInterceptorWrapper;
-
+  using InterceptorKey =
+      std::variant<EventCodeVariant, pw::bluetooth::emboss::OpCode>;
   using InterceptorMap =
-      pw::IntrusiveMap<InterceptorId::ValueType, InterceptorStateWrapper>;
+      pw::DynamicHashMap<InterceptorId::ValueType, InterceptorKey>;
   using EventInterceptorMap =
-      pw::IntrusiveMap<EventCodeVariant, EventInterceptorState>;
+      pw::DynamicHashMap<EventCodeVariant, EventHandler>;
   using CommandInterceptorMap =
-      pw::IntrusiveMap<pw::bluetooth::emboss::OpCode, CommandInterceptorState>;
+      pw::DynamicHashMap<pw::bluetooth::emboss::OpCode, CommandHandler>;
 
   // A command injected by a call to SendCommand that has been queued and not
   // yet sent to the controller.
@@ -462,8 +464,6 @@ class CommandMultiplexer final {
       PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_, command_interceptors_mutex_);
   void RemoveEventInterceptor(InterceptorId id)
       PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_, event_interceptors_mutex_);
-  void DeleteInterceptor(InterceptorMap::iterator iterator)
-      PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void SendToHost(MultiBuf::Instance&& buf)
       PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_, event_interceptors_mutex_);
   void SendToControllerOrQueue(

@@ -26,7 +26,7 @@ static INTERRUPT_COUNT: AtomicU32 = AtomicU32::new(1);
 
 fn handle_interrupt(interrupts: Signals) -> Result<()> {
     if !interrupts.contains(signals::TEST_IRQ) {
-        pw_log::error!(
+        test_logger::step_failed!(
             "Interrupt on wrong signal. {} not in {}",
             signals::TEST_IRQ.bits() as u32,
             interrupts.bits() as u32
@@ -51,7 +51,7 @@ fn handle_interrupt(interrupts: Signals) -> Result<()> {
     };
 
     if len != RECV_BUF_LEN {
-        pw_log::error!(
+        test_logger::step_failed!(
             "Received {} bytes, {} expected",
             len as usize,
             RECV_BUF_LEN as usize
@@ -62,31 +62,28 @@ fn handle_interrupt(interrupts: Signals) -> Result<()> {
     Ok(())
 }
 
-#[entry]
-fn entry() -> ! {
+fn run_test() -> Result<()> {
     loop {
-        let res =
-            match syscall::object_wait(handle::TEST_INTERRUPTS, signals::TEST_IRQ, Instant::MAX) {
-                Ok(wait_return) => {
-                    if !wait_return.pending_signals.contains(signals::TEST_IRQ)
-                        || wait_return.user_data != 0
-                    {
-                        pw_log::error!("Incorrect WaitReturn values");
-                        Err(Error::Internal)
-                    } else {
-                        handle_interrupt(wait_return.pending_signals)
-                    }
-                }
-                Err(err) => {
-                    pw_log::error!("Failed to wait on interrupt");
-                    Err(err)
-                }
-            };
+        let wait_return =
+            syscall::object_wait(handle::TEST_INTERRUPTS, signals::TEST_IRQ, Instant::MAX)
+                .inspect_err(|_| {
+                    test_logger::step_failed!("Failed to wait on interrupt");
+                })?;
 
-        if res.is_err() {
-            let _ = syscall::debug_shutdown(res);
+        if !wait_return.pending_signals.contains(signals::TEST_IRQ) || wait_return.user_data != 0 {
+            test_logger::step_failed!("Incorrect WaitReturn values");
+            return Err(Error::Internal);
         }
+
+        handle_interrupt(wait_return.pending_signals)?;
     }
+}
+
+#[entry]
+fn entry() -> Result<()> {
+    run_test().inspect_err(|e| {
+        let _ = syscall::debug_shutdown(Err(*e));
+    })
 }
 
 #[panic_handler]

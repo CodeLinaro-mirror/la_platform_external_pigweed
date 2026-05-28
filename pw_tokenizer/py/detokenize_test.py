@@ -406,7 +406,7 @@ class DetokenizeWithCollisions(unittest.TestCase):
 
     def test_collision_no_args_favors_most_recently_present(self) -> None:
         no_args = self.detok.detokenize(b'\xad\xba\0\0')
-        self.assertFalse(no_args.ok())
+        self.assertTrue(no_args.ok())
         self.assertEqual(len(no_args.successes), 2)
         self.assertEqual(len(no_args.failures), 5)
         self.assertEqual(len(no_args.matches()), 7)
@@ -420,8 +420,7 @@ class DetokenizeWithCollisions(unittest.TestCase):
         self,
     ) -> None:
         multiple_correct = self.detok.detokenize(b'\xad\xba\0\0\x7a')
-        self.assertFalse(multiple_correct.ok())
-        self.assertIn('ERROR', repr(multiple_correct))
+        self.assertTrue(multiple_correct.ok())
         self.assertEqual(len(multiple_correct.successes), 2)
         self.assertEqual(len(multiple_correct.failures), 5)
         self.assertEqual(len(multiple_correct.matches()), 7)
@@ -1285,6 +1284,37 @@ class DetokenizeNestedDomains(unittest.TestCase):
             str(detok.detokenize(b'\x02\0\0\0\x14')),  # token for 2
             'This is a double-nested token :)',
         )
+
+    def test_nested_token_unresolved_collisions_do_not_decode(self) -> None:
+        detok = detokenize.Detokenizer(
+            tokens.Database(
+                [
+                    tokens.TokenizedStringEntry(0, 'This is a message', ''),
+                    tokens.TokenizedStringEntry(0, 'Uh oh, collision!', ''),
+                    tokens.TokenizedStringEntry(1, 'There are two', ''),
+                    tokens.TokenizedStringEntry(1, 'But this has %d', ''),
+                ]
+            )
+        )
+
+        self.assertFalse(detok.detokenize(b'\x00\0\0\0').ok())
+        self.assertTrue(detok.detokenize(b'\x01\0\0\0').ok())
+
+        self.assertEqual(
+            detok.detokenize_text('$AAAAAA=='),
+            '$AAAAAA==',
+            'Should not decode due to a collision',
+        )
+        self.assertEqual(
+            detok.detokenize_text('$AQAAAA=='),
+            'There are two',
+            'Collision resolves, should decode',
+        )
+
+        # Collision resolution logic doesn't apply for base 10/16 nested
+        # messages since they can't have arguments.
+        self.assertEqual(detok.detokenize_text('$#00000000'), '$#00000000')
+        self.assertEqual(detok.detokenize_text('$#00000001'), '$#00000001')
 
 
 if __name__ == '__main__':

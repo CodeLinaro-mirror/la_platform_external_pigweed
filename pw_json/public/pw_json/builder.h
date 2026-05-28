@@ -40,10 +40,7 @@
 
 namespace pw {
 
-/// @module{pw_json}
-
-/// @defgroup pw_json_builder_api
-/// @{
+/// @submodule{pw_json,builder_api}
 
 /// A `JsonArray` nested inside an object or array. Only provides functions for
 /// appending values to the nested array.
@@ -562,7 +559,7 @@ class JsonBuffer final : public JsonBuilder {
 
   char static_buffer_[kMaxSize + 1];
 };
-/// @}
+/// @endsubmodule
 
 // Implementation details
 namespace json_impl {
@@ -659,8 +656,8 @@ constexpr StatusWithSize WriteQuotedString(std::string_view value,
   }
   // If the string might fit, try to copy it. May still run out of room due to
   // escaping.
-  const int written =
-      EscapedStringCopy(buffer + 1 /* quote */, buffer_size - kOverhead, value);
+  const int written = EscapedStringCopy(
+      buffer + 1 /* quote */, static_cast<int>(buffer_size - kOverhead), value);
   if (written < 0) {
     return StatusWithSize::ResourceExhausted();
   }
@@ -708,7 +705,8 @@ constexpr StatusWithSize SerializeJson(const T& value,
   } else if constexpr (std::is_convertible_v<T, std::string_view>) {  // strings
     return WriteQuotedString(value, buffer, remaining);
   } else if constexpr (std::is_floating_point_v<T>) {
-    return string::FloatAsIntToString(value, {buffer, remaining});
+    return string::FloatAsIntToString(static_cast<float>(value),
+                                      {buffer, remaining});
   } else if constexpr (std::is_same_v<T, bool>) {  // boolean
     return WriteString(value ? "true" : "false", buffer, remaining);
   } else if constexpr (std::is_integral_v<T>) {  // integers

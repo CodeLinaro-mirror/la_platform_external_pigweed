@@ -28,6 +28,7 @@ pw_add_library(pw_function.config INTERFACE
 pw_add_library(pw_function INTERFACE
   HEADERS
     public/pw_function/function.h
+    public/pw_function/function_ref.h
   PUBLIC_INCLUDES
     public
   PUBLIC_DEPS

@@ -16,6 +16,7 @@ import("//build_overrides/pigweed.gni")
 
 import("$dir_pigweed/third_party/emboss/emboss.gni")
 import("$dir_pw_bloat/bloat.gni")
+import("$dir_pw_build/facade.gni")
 import("$dir_pw_build/module_config.gni")
 import("$dir_pw_build/target_types.gni")
 import("$dir_pw_chrono/backend.gni")
@@ -29,6 +30,10 @@ declare_args() {
   # module. This should point to a source set that provides defines through a
   # public config (which may -include a file or add defines directly).
   pw_bluetooth_proxy_CONFIG = pw_build_DEFAULT_MODULE_CONFIG
+
+  # Backend for the pw_bluetooth_proxy module's clock.
+  pw_bluetooth_proxy_CLOCK_BACKEND =
+      "$dir_pw_bluetooth_proxy:system_clock_backend"
 }
 
 config("public_include_path") {
@@ -53,6 +58,30 @@ config("sync") {
 
 config("async") {
   defines = [ "PW_BLUETOOTH_PROXY_ASYNC=1" ]
+}
+
+config("system_clock_backend_include_path") {
+  include_dirs = [ "public_overrides/system_clock_backend" ]
+  visibility = [ ":*" ]
+}
+
+pw_source_set("system_clock_backend") {
+  public_configs = [ ":system_clock_backend_include_path" ]
+  public = [
+    "public_overrides/system_clock_backend/pw_bluetooth_proxy_backend/clock.h",
+  ]
+  public_deps = [
+    "$dir_pw_async2:system_time_provider",
+    "$dir_pw_chrono:system_clock",
+  ]
+}
+
+pw_facade("clock") {
+  backend = pw_bluetooth_proxy_CLOCK_BACKEND
+  public = [ "public/pw_bluetooth_proxy/clock.h" ]
+  public_configs = [ ":public_include_path" ]
+  public_deps = [ ":config" ]
+  visibility = [ "$dir_pw_bluetooth_proxy/*" ]
 }
 
 # LINT.IfChange
@@ -117,9 +146,10 @@ _pw_bluetooth_proxy_public_deps = [
   "$dir_pw_bluetooth:emboss_hci_events",
   "$dir_pw_bluetooth:emboss_hci_h4",
   "$dir_pw_bluetooth:emboss_l2cap_frames",
+  "$dir_pw_containers:dynamic_map",
+  "$dir_pw_containers:dynamic_queue",
   "$dir_pw_containers:flat_map",
   "$dir_pw_containers:inline_queue",
-  "$dir_pw_containers:intrusive_map",
   "$dir_pw_containers:vector",
   "$dir_pw_multibuf:simple_allocator",
   "$dir_pw_sync:lock_annotations",
@@ -143,7 +173,7 @@ _pw_bluetooth_proxy_deps = [
   "$dir_pw_bluetooth:emboss_hci_commands",
   "$dir_pw_bluetooth:emboss_util",
   "$dir_pw_containers:algorithm",
-  "$dir_pw_containers:intrusive_map",
+  "$dir_pw_containers:dynamic_map",
   "$dir_pw_span:cast",
   dir_pw_log,
 ]
@@ -224,6 +254,7 @@ _pw_bluetooth_proxy_test_deps = [
   "$dir_pw_bluetooth:emboss_hci_commands",
   "$dir_pw_multibuf:from_span",
   "$dir_pw_span:cast",
+  "$dir_pw_thread:sleep",
 ]
 
 _pw_bluetooth_proxy_test_sources = [
@@ -234,6 +265,7 @@ _pw_bluetooth_proxy_test_sources = [
   "credit_based_flow_control_channel_proxy_test.cc",
   "credit_based_flow_control_rx_engine_test.cc",
   "credit_based_flow_control_tx_engine_test.cc",
+  "dynamic_credit_sharing_test.cc",
   "gatt_notify_test.cc",
   "gatt_notify_tx_engine_test.cc",
   "h4_packet_test.cc",

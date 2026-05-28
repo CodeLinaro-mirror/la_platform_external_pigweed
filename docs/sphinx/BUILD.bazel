@@ -178,6 +178,7 @@ sphinx_docs_library(
         # start (sentinel for pw module create)
         "//pw_alignment:docs",
         "//pw_allocator:docs",
+        "//pw_allocator_zephyr:docs",
         "//pw_analog:docs",
         "//pw_android_toolchain:docs",
         "//pw_arduino_build:docs",
@@ -242,6 +243,7 @@ sphinx_docs_library(
         "//pw_doctor:docs",
         "//pw_elf:docs",
         "//pw_emu:docs",
+        "//pw_enum:docs",
         "//pw_env_setup:docs",
         "//pw_env_setup/bazel/cipd:docs",
         "//pw_env_setup_zephyr:docs",
@@ -425,6 +427,14 @@ sphinx_build_binary(
 # code and assets to our CDN.
 sphinx_docs(
     name = "docs",
+    # Persistent worker dramatically speeds up iterative docs builds. Tradeoff
+    # is that the docs build becomes non-hermetic. If Sphinx is failing at
+    # `Ignored unreadable document` it means you're having non-hermetic caching
+    # issues. Set `allow_persistent_workers` to `False`, re-run the docs build
+    # (this one will be longer because it's a hermetic build), and then set it
+    # back to `True` to get faster iterative builds.
+    # https://github.com/bazel-contrib/rules_python/pull/2938
+    allow_persistent_workers = True,
     config = "conf.py",
     extra_opts = [
         "--silent",

@@ -20,6 +20,10 @@ import("$dir_pw_build/target_types.gni")
 import("$dir_pw_crypto/backend.gni")
 import("$dir_pw_unit_test/test.gni")
 
+_is_host_toolchain = defined(pw_toolchain_SCOPE.is_host_toolchain) &&
+                     pw_toolchain_SCOPE.is_host_toolchain
+not_needed([ "_is_host_toolchain" ])
+
 config("default_config") {
   include_dirs = [ "public" ]
   visibility = [ ":*" ]
@@ -45,6 +49,7 @@ pw_test_group("tests") {
     ":sha256_mock_test",
     ":ecdh_test",
     ":ecdsa_test",
+    ":chacha20_test",
   ]
 }
 
@@ -245,21 +250,62 @@ pw_source_set("ecdh_boringssl") {
   ]
 }
 
-pw_source_set("ecdh_mbedtls") {
+pw_source_set("ecdh_mbedtls_v3") {
   public_configs = [ ":mbedtls_config" ]
   sources = [ "ecdh_mbedtls.cc" ]
   public = [ "public_overrides/mbedtls/pw_crypto/ecdh_backend.h" ]
   deps = [ "$dir_pw_assert" ]
   public_deps = [
     ":ecdh.facade",
-    "$pw_external_mbedtls",
+    "$pw_external_mbedtls:mbedtls_v3",
   ]
 }
 
 # This test targets the specific backend pointed to by
 # pw_crypto_ECDH_BACKEND.
+#
+# TODO: b/513578015 - This test doesn't have to be host-only.
 pw_test("ecdh_test") {
-  enable_if = pw_crypto_ECDH_BACKEND != ""
+  enable_if = pw_crypto_ECDH_BACKEND != "" && _is_host_toolchain
   deps = [ ":ecdh" ]
   sources = [ "ecdh_test.cc" ]
+}
+
+pw_facade("chacha20") {
+  backend = pw_crypto_CHACHA20_BACKEND
+  public_configs = [ ":default_config" ]
+  public = [ "public/pw_crypto/chacha20.h" ]
+  public_deps = [
+    "$dir_pw_bytes",
+    "$dir_pw_status",
+  ]
+  deps = [ "$dir_pw_assert" ]
+}
+
+pw_source_set("chacha20_boringssl") {
+  public_configs = [ ":boringssl_config" ]
+  sources = [ "chacha20_boringssl.cc" ]
+  public = [ "public/pw_crypto/chacha20_backend.h" ]
+  deps = [ "$dir_pw_assert" ]
+  public_deps = [
+    ":chacha20.facade",
+    "$dir_pw_third_party/boringssl",
+  ]
+}
+
+pw_source_set("chacha20_mbedtls_v3") {
+  public_configs = [ ":mbedtls_config" ]
+  sources = [ "chacha20_mbedtls.cc" ]
+  public = [ "public/pw_crypto/chacha20_backend.h" ]
+  deps = [ "$dir_pw_assert" ]
+  public_deps = [
+    ":chacha20.facade",
+    "$pw_external_mbedtls:mbedtls_v3",
+  ]
+}
+
+pw_test("chacha20_test") {
+  enable_if = pw_crypto_CHACHA20_BACKEND != ""
+  deps = [ ":chacha20" ]
+  sources = [ "chacha20_test.cc" ]
 }

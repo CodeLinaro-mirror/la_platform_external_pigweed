@@ -57,13 +57,12 @@ from typing import (
     Iterable,
     Pattern,
     Sequence,
-    Set,
 )
 
 import pw_cli.env
 from pw_cli.plural import plural
-from pw_cli.file_filter import FileFilter, exclude_paths
-from pw_package import package_manager
+from pw_cli.file_filter import FileFilter
+from pw_cli.git_repo import collect_files
 from pw_presubmit import git_repo, tools
 from pw_presubmit.private.check import (  # pylint: disable=unused-import
     Program,
@@ -111,6 +110,9 @@ class Presubmit:  # pylint: disable=too-many-instance-attributes
         self._output_directory = output_directory.resolve()
         self._paths = tuple(paths)
         self._all_paths = tuple(all_paths)
+        self._relative_paths = tuple(
+            tools.relative_paths(self._paths, self._root)
+        )
 
         self._package_root = package_root.resolve()
         self._override_gn_args = override_gn_args
@@ -135,7 +137,11 @@ class Presubmit:  # pylint: disable=too-many-instance-attributes
             filtered_checks[0].substep = substep
 
         _LOG.debug('Running %s for %s', program.title(), self._root.name)
-        self.events.program_start(program, filtered_checks, self._paths)
+        all_checks = [c.name for c in program]
+        selected_checks = [c.name for c in filtered_checks]
+        self.events.program_start(
+            program.name, all_checks, selected_checks, self._relative_paths
+        )
 
         _LOG.info(
             '%d of %d checks apply to %s in %s',
@@ -159,10 +165,18 @@ class Presubmit:  # pylint: disable=too-many-instance-attributes
         return not failed and not skipped
 
     def _log_summary(
-        self, time_s: float, passed: int, failed: int, skipped: int
+        self,
+        time_s: float,
+        passed: list[str],
+        failed: list[str],
+        skipped: list[str],
     ) -> None:
         program_result = ProgramResult(
-            passed=passed, failed=failed, skipped=skipped
+            passed=passed,
+            failed=failed,
+            skipped=skipped,
+            fixed=[],
+            success=not failed,
         )
 
         _LOG.debug(
@@ -177,7 +191,7 @@ class Presubmit:  # pylint: disable=too-many-instance-attributes
             program_result.message(),
         )
 
-        self.events.summary(program_result, time_s)
+        self.events.program_completed(program_result, time_s)
 
     def _create_presubmit_context(  # pylint: disable=no-self-use
         self, **kwargs
@@ -227,7 +241,7 @@ class Presubmit:  # pylint: disable=too-many-instance-attributes
                         for (
                             failure
                         ) in ctx._failures:  # pylint: disable=protected-access
-                            outs.write(f'{failure.message()}\n')
+                            outs.write(str(failure) + '\n')
 
         finally:
             _LOG.removeHandler(handler)
@@ -237,103 +251,34 @@ class Presubmit:  # pylint: disable=too-many-instance-attributes
         checks: Sequence[FilteredCheck],
         keep_going: bool,
         dry_run: bool = False,
-    ) -> tuple[int, int, int]:
+    ) -> tuple[list[str], list[str], list[str]]:
         """Runs presubmit checks; returns (passed, failed, skipped) lists."""
-        passed = failed = 0
+        passed: list[str] = []
+        failed: list[str] = []
+        skipped: list[str] = []
 
         for i, filtered_check in enumerate(checks, 1):
             with self._context(filtered_check, dry_run) as ctx:
-                self.events.step_start(filtered_check.check, i, ctx.paths)
+                self.events.step_start(filtered_check.name, i, ctx.paths)
                 start_time = time.time()
                 result = filtered_check.run(ctx)
                 if ctx.dry_run:
                     log_check_traces(ctx)
                 duration = time.time() - start_time
-                self.events.step_end(filtered_check.check, i, result, duration)
+                self.events.step_end(filtered_check.name, i, result, duration)
 
             if result is PresubmitResult.PASS:
-                passed += 1
+                passed.append(filtered_check.name)
             elif result is PresubmitResult.CANCEL:
+                skipped.extend(c.name for c in checks[i:])
                 break
             else:
-                failed += 1
+                failed.append(filtered_check.name)
                 if not keep_going:
+                    skipped.extend(c.name for c in checks[i:])
                     break
 
-        return passed, failed, len(checks) - passed - failed
-
-
-def _process_pathspecs(
-    repos: Iterable[Path], pathspecs: Iterable[str]
-) -> dict[Path, list[str]]:
-    pathspecs_by_repo: dict[Path, list[str]] = {repo: [] for repo in repos}
-    repos_with_paths: Set[Path] = set()
-
-    for pathspec in pathspecs:
-        # If the pathspec is a path to an existing file, only use it for the
-        # repo it is in.
-        if os.path.exists(pathspec):
-            # Raise an exception if the path exists but is not in a known repo.
-            repo = git_repo.within_repo(pathspec)
-            if repo not in pathspecs_by_repo:
-                raise ValueError(
-                    f'{pathspec} is not in a Git repository in this presubmit'
-                )
-
-            # Make the path relative to the repo's root.
-            pathspecs_by_repo[repo].append(os.path.relpath(pathspec, repo))
-            repos_with_paths.add(repo)
-        else:
-            # Pathspecs that are not paths (e.g. '*.h') are used for all repos.
-            for patterns in pathspecs_by_repo.values():
-                patterns.append(pathspec)
-
-    # If any paths were specified, only search for paths in those repos.
-    if repos_with_paths:
-        for repo in set(pathspecs_by_repo) - repos_with_paths:
-            del pathspecs_by_repo[repo]
-
-    return pathspecs_by_repo
-
-
-def fetch_file_lists(
-    root: Path,
-    repo: Path,
-    pathspecs: list[str],
-    exclude: Sequence[Pattern] = (),
-    base: str | None = None,
-) -> tuple[list[Path], list[Path]]:
-    """Returns lists of all files and modified files for the given repo.
-
-    Args:
-        root: root path of the project
-        repo: path to the roots of Git repository to check
-        base: optional base Git commit to list files against
-        pathspecs: optional list of Git pathspecs to run the checks against
-        exclude: regular expressions for Posix-style paths to exclude
-    """
-
-    all_files: list[Path] = []
-    modified_files: list[Path] = []
-
-    all_files_repo = tuple(
-        exclude_paths(exclude, git_repo.list_files(None, pathspecs, repo), root)
-    )
-    all_files += all_files_repo
-
-    if base is None:
-        modified_files += all_files_repo
-    else:
-        modified_files += exclude_paths(
-            exclude, git_repo.list_files(base, pathspecs, repo), root
-        )
-
-    _LOG.info(
-        'Checking %s',
-        git_repo.describe_files(repo, repo, base, pathspecs, exclude, root),
-    )
-
-    return all_files, modified_files
+        return passed, failed, skipped
 
 
 def run(  # pylint: disable=too-many-arguments,too-many-locals
@@ -405,8 +350,6 @@ def run(  # pylint: disable=too-many-arguments,too-many-locals
                 )
     repos = non_empty_repos
 
-    pathspecs_by_repo = _process_pathspecs(repos, paths)
-
     all_files: list[Path] = []
     modified_files: list[Path] = []
     list_steps_data: dict[str, Any] = {}
@@ -425,12 +368,17 @@ def run(  # pylint: disable=too-many-arguments,too-many-locals
         )
 
     else:
-        for repo, pathspecs in pathspecs_by_repo.items():
-            new_all_files_items, new_modified_file_items = fetch_file_lists(
-                root, repo, pathspecs, exclude, base
-            )
-            all_files.extend(new_all_files_items)
-            modified_files.extend(new_modified_file_items)
+        file_filter = FileFilter(exclude=exclude)
+        repo_files = collect_files(
+            repos=repos,
+            pathspecs=paths,
+            base=base,
+            file_filter=file_filter,
+            root=root,
+            tool_runner=tools.PresubmitToolRunner(),
+        )
+        all_files = list(repo_files.paths)
+        modified_files = list(repo_files.modified_paths)
 
     if output_directory is None:
         output_directory = root / '.presubmit'
@@ -546,9 +494,7 @@ def filter_paths(
             )
     else:
         # TODO: b/238426363 - Remove these arguments and use FileFilter only.
-        real_file_filter = FileFilter(
-            endswith=tools.make_str_tuple(endswith), exclude=exclude
-        )
+        real_file_filter = FileFilter(endswith=endswith, exclude=exclude)
 
     def filter_paths_for_function(function: Callable) -> Check:
         return Check(function, real_file_filter, always_run=always_run)
@@ -625,32 +571,3 @@ def call(
 
     if process.returncode:
         raise PresubmitFailure
-
-
-def install_package(
-    ctx: PresubmitContext,
-    name: str,
-    force: bool = False,
-) -> None:
-    """Install package with given name in given path."""
-    root = ctx.package_root
-    mgr = package_manager.PackageManager(root)
-
-    ctx.append_check_command(
-        'pw',
-        'package',
-        'install',
-        name,
-        call_annotation={'pw_package_install': name},
-    )
-    if ctx.dry_run:
-        return
-
-    if not mgr.list():
-        raise PresubmitFailure(
-            'no packages configured, please import your pw_package '
-            'configuration module'
-        )
-
-    if not mgr.status(name) or force:
-        mgr.install(name, force=force)

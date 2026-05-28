@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -29,6 +30,15 @@ from typing import Callable, Pattern, Sequence
 
 import pw_package.pigweed_packages
 from pw_cli.file_filter import FileFilter
+from pw_env_setup import python_packages
+from pw_presubmit.private.check import Check
+from pw_presubmit.build_with_pw_package import GnGenNinja, install_package
+from pw_presubmit.private.build_common import (
+    CoverageOptions,
+    CommonCoverageOptions,
+    CodeSearchCoverageOptions,
+    GerritCoverageOptions,
+)
 
 from pw_presubmit import (
     bazel_checks,
@@ -40,13 +50,13 @@ from pw_presubmit import (
     javascript_checks,
     module_owners,
     npm_presubmit,
-    pigweed_local_presubmit,
     pw_internal_namespace,
     python_checks,
     shell_checks,
     source_in_build,
     upstream_checks,
 )
+from pw_presubmit.private import upstream_programs
 from pw_presubmit.install_hook import install_git_hook
 from pw_presubmit.presubmit import call, filter_paths
 from pw_presubmit import Programs, PresubmitFailure
@@ -71,7 +81,7 @@ def _at_all_optimization_levels(target):
         yield f'{target}_{level}'
 
 
-class PigweedGnGenNinja(build.GnGenNinja):  # pylint: disable=abstract-method
+class PigweedGnGenNinja(GnGenNinja):  # pylint: disable=abstract-method
     """Add Pigweed-specific defaults to GnGenNinja."""
 
     def add_default_gn_args(self, args):
@@ -243,8 +253,8 @@ coverage = PigweedGnGenNinja(
     path_filter=upstream_checks.BUILD_FILE_FILTER,
     packages=('boringssl', 'emboss', 'googletest'),
     ninja_targets=('coverage',),
-    coverage_options=build.CoverageOptions(
-        common=build.CommonCoverageOptions(
+    coverage_options=CoverageOptions(
+        common=CommonCoverageOptions(
             target_bucket_project='pigweed',
             target_bucket_root='gs://ng3-metrics/ng3-pigweed-coverage',
             trace_type='LLVM',
@@ -252,7 +262,7 @@ coverage = PigweedGnGenNinja(
             bug_component='503634',
         ),
         codesearch=(
-            build.CodeSearchCoverageOptions(
+            CodeSearchCoverageOptions(
                 host='pigweed-internal',
                 project='codesearch',
                 add_prefix='pigweed',
@@ -260,7 +270,7 @@ coverage = PigweedGnGenNinja(
                 source='infra:main',
             ),
         ),
-        gerrit=build.GerritCoverageOptions(
+        gerrit=GerritCoverageOptions(
             project='pigweed/pigweed',
         ),
     ),
@@ -558,7 +568,7 @@ def _env_with_zephyr_vars(ctx: PresubmitContext) -> dict:
 def zephyr_build(ctx: PresubmitContext) -> None:
     """Run Zephyr compatible tests"""
     # Install the Zephyr package
-    build.install_package(ctx, 'zephyr')
+    install_package(ctx, 'zephyr')
     # Configure the environment
     env = _env_with_zephyr_vars(ctx)
     sysroot_dir = Path(
@@ -648,13 +658,13 @@ def docs_build(ctx: PresubmitContext) -> None:
             'Please run with: "pw presubmit --step"'
         )
 
-    build.install_package(ctx, 'emboss')
-    build.install_package(ctx, 'boringssl')
-    build.install_package(ctx, 'freertos')
-    build.install_package(ctx, 'nanopb')
-    build.install_package(ctx, 'pico_sdk')
-    build.install_package(ctx, 'pigweed_examples_repo')
-    build.install_package(ctx, 'stm32cube_f4')
+    install_package(ctx, 'emboss')
+    install_package(ctx, 'boringssl')
+    install_package(ctx, 'freertos')
+    install_package(ctx, 'nanopb')
+    install_package(ctx, 'pico_sdk')
+    install_package(ctx, 'pigweed_examples_repo')
+    install_package(ctx, 'stm32cube_f4')
     emboss_dir = ctx.package_root / 'emboss'
     boringssl_dir = ctx.package_root / 'boringssl'
     pico_sdk_dir = ctx.package_root / 'pico_sdk'
@@ -779,9 +789,9 @@ def docs_build(ctx: PresubmitContext) -> None:
 
 
 def _run_cmake(ctx: PresubmitContext, toolchain='host_clang') -> None:
-    build.install_package(ctx, 'emboss')
-    build.install_package(ctx, 'flatbuffers')
-    build.install_package(ctx, 'nanopb')
+    install_package(ctx, 'emboss')
+    install_package(ctx, 'flatbuffers')
+    install_package(ctx, 'nanopb')
 
     env = None
     if 'clang' in toolchain:
@@ -1208,16 +1218,55 @@ SECURITY = (
 
 FUZZ = (gn_fuzz_build, oss_fuzz_build)
 
-_LINTFORMAT = pigweed_local_presubmit.QUICK + (
+_LINTFORMAT = upstream_programs.QUICK_COMMON + (
     format_code.presubmit_checks(),
     build.bazel_lint,  # TODO: b/432484923 - Remove when added to Bazel checks
     source_is_in_cmake_build_warn_only,
     javascript_checks.eslint if shutil.which('npm') else (),
 )
 
+
+@Check
+def check_python_versions(ctx: PresubmitContext):
+    """Checks that the list of installed packages is as expected."""
+
+    build.gn_gen(ctx)
+    constraint_file: str | None = None
+    requirement_file: str | None = None
+    try:
+        for arg in build.get_gn_args(ctx.output_dir):
+            if arg['name'] == 'pw_build_PIP_CONSTRAINTS':
+                constraint_file = json.loads(arg['current']['value'])[0].strip(
+                    '/'
+                )
+            if arg['name'] == 'pw_build_PIP_REQUIREMENTS':
+                requirement_file = json.loads(arg['current']['value'])[0].strip(
+                    '/'
+                )
+    except json.JSONDecodeError:
+        _LOG.warning('failed to parse GN args json')
+        return
+
+    if not constraint_file:
+        _LOG.warning('could not find pw_build_PIP_CONSTRAINTS GN arg')
+        return
+    ignored_requirements_arg = None
+    if requirement_file:
+        ignored_requirements_arg = [(ctx.root / requirement_file)]
+
+    if (
+        python_packages.diff(
+            expected=(ctx.root / constraint_file),
+            ignore_requirements_file=ignored_requirements_arg,
+        )
+        != 0
+    ):
+        raise PresubmitFailure
+
+
 LINTFORMAT = (
     _LINTFORMAT,
-    python_checks.check_python_versions,
+    check_python_versions,
 )
 
 QUICK = (
@@ -1283,7 +1332,7 @@ def run(install: bool, exclude: list[Pattern[str]], **presubmit_args) -> int:
         )
         return 0
 
-    exclude.extend(pigweed_local_presubmit.EXCLUDES)
+    exclude.extend(re.compile(p) for p in upstream_programs.EXCLUDES)
     return cli.run(exclude=exclude, **presubmit_args)
 
 

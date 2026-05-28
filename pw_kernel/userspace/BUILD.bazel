@@ -68,6 +68,7 @@ config_setting(
 rust_library(
     name = "userspace",
     srcs = [
+        "buffer.rs",
         "lib.rs",
         "syscall.rs",
         "time.rs",
@@ -106,7 +107,6 @@ rust_proc_macro(
         "arm_cortex_m/entry.s",
         "riscv/entry.s",
     ],
-    crate_features = ["user_space"],
     edition = "2024",
     tags = ["kernel"],
     deps = [

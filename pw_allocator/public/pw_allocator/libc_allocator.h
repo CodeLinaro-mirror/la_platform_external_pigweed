@@ -15,7 +15,7 @@
 
 #include <cstddef>
 
-#include "pw_allocator/allocator.h"
+#include "pw_allocator/abstract_allocator.h"
 #include "pw_allocator/capability.h"
 
 namespace pw::allocator {
@@ -26,11 +26,11 @@ namespace pw::allocator {
 ///
 /// As a result of using `malloc`, this allocator always uses an alignment of
 /// `std::align_max_t`.
-class LibCAllocator final : public pw::Allocator {
+class LibCAllocator final : public AbstractAllocator {
  public:
   static constexpr Capabilities kCapabilities = 0;
 
-  constexpr LibCAllocator() : pw::Allocator(kCapabilities) {}
+  constexpr LibCAllocator() : AbstractAllocator(kCapabilities) {}
 
  private:
   /// @copydoc Allocator::Allocate
@@ -42,7 +42,6 @@ class LibCAllocator final : public pw::Allocator {
   /// @copydoc Allocator::Reallocate
   void* DoReallocate(void* ptr, Layout new_layout) override;
 
- private:
   static LibCAllocator kSingleton;
 };
 

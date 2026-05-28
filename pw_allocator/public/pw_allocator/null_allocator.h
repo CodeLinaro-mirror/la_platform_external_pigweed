@@ -15,7 +15,7 @@
 
 #include <cstddef>
 
-#include "pw_allocator/allocator.h"
+#include "pw_allocator/abstract_allocator.h"
 #include "pw_allocator/capability.h"
 
 namespace pw::allocator {
@@ -28,18 +28,18 @@ namespace pw::allocator {
 /// should be disallowed under certain circumstances. For example, a function
 /// that returns different allocators based on an input parameter may return a
 /// null allocator when given an invalid or unsupported parameter value.
-class NullAllocator : public pw::Allocator {
+class NullAllocator final : public AbstractAllocator {
  public:
   static constexpr Capabilities kCapabilities = 0;
 
-  constexpr NullAllocator() : pw::Allocator(kCapabilities) {}
+  constexpr NullAllocator() : AbstractAllocator(kCapabilities) {}
 
- private:
+ protected:
   /// @copydoc Allocator::Allocate
-  void* DoAllocate(Layout) override { return nullptr; }
+  void* DoAllocate([[maybe_unused]] Layout layout) override { return nullptr; }
 
   /// @copydoc Allocator::Deallocate
-  void DoDeallocate(void*) override {}
+  void DoDeallocate([[maybe_unused]] void* ptr) override {}
 };
 
 /// Returns a reference to a NullAllocator singleton.

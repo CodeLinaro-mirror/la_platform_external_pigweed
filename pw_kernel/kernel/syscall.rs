@@ -17,7 +17,7 @@ use memory_config::MemoryRegionType;
 use pw_cast::CastInto as _;
 use pw_log::info;
 use pw_status::{Error, Result};
-use syscall_defs::{Signals, SysCallId, SysCallReturnValue, WaitReturn};
+use syscall_defs::{ExitStatus, Signals, SysCallId, SysCallReturnValue, WaitReturn};
 use time::{Clock, Instant};
 
 use crate::Kernel;
@@ -104,7 +104,7 @@ fn handle_object_wait<'a, K: Kernel>(
     ret
 }
 
-fn handle_wait_group_add<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
+fn handle_wait_group_add<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<()> {
     let wait_group_handle = args.next_u32()?;
     let object_handle = args.next_u32()?;
     let signals = args.next_u32()?;
@@ -134,10 +134,10 @@ fn handle_wait_group_add<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>)
     // Safety: `wait_group` is returned from lookup_handle() as a ForeignRc.
     let ret = unsafe { wait_group.wait_group_add(kernel, &*object, signal_mask, user_data) };
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: wait_group_add complete");
-    ret.map(|_| 0)
+    ret
 }
 
-fn handle_wait_group_remove<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
+fn handle_wait_group_remove<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<()> {
     let wait_group_handle = args.next_u32()?;
     let object_handle = args.next_u32()?;
 
@@ -152,7 +152,7 @@ fn handle_wait_group_remove<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'
     let object = lookup_handle(kernel, object_handle)?;
     let ret = wait_group.wait_group_remove(kernel, &*object);
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: wait_group_remove complete");
-    ret.map(|_| 0)
+    ret
 }
 
 fn handle_channel_transact<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
@@ -179,12 +179,14 @@ fn handle_channel_transact<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a
     let send_buffer = SyscallBuffer::new_in_current_process(
         kernel,
         MemoryRegionType::ReadOnlyData,
-        send_data_addr..(send_data_addr + send_data_len),
+        send_data_addr,
+        send_data_len.cast_signed(),
     )?;
     let recv_buffer = SyscallBuffer::new_in_current_process(
         kernel,
         MemoryRegionType::ReadWriteData,
-        recv_data_addr..(recv_data_addr + recv_data_len),
+        recv_data_addr,
+        recv_data_len.cast_signed(),
     )?;
 
     let ret = object.channel_transact(kernel, send_buffer, recv_buffer, deadline);
@@ -195,7 +197,7 @@ fn handle_channel_transact<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a
 fn handle_channel_async_transact<'a, K: Kernel>(
     kernel: K,
     mut args: K::SyscallArgs<'a>,
-) -> Result<u64> {
+) -> Result<()> {
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling channel_async_transact");
     let handle = args.next_u32()?;
     let send_data_addr = args.next_usize()?;
@@ -207,17 +209,19 @@ fn handle_channel_async_transact<'a, K: Kernel>(
     let send_buffer = SyscallBuffer::new_in_current_process(
         kernel,
         MemoryRegionType::ReadOnlyData,
-        send_data_addr..(send_data_addr + send_data_len),
+        send_data_addr,
+        send_data_len.cast_signed(),
     )?;
     let recv_buffer = SyscallBuffer::new_in_current_process(
         kernel,
         MemoryRegionType::ReadWriteData,
-        recv_data_addr..(recv_data_addr + recv_data_len),
+        recv_data_addr,
+        recv_data_len.cast_signed(),
     )?;
 
     let ret = object.channel_async_transact(kernel, send_buffer, recv_buffer);
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: channel_async_transact complete");
-    ret.map(|_| 0)
+    ret
 }
 
 fn handle_channel_async_transact_complete<'a, K: Kernel>(
@@ -242,14 +246,14 @@ fn handle_channel_async_transact_complete<'a, K: Kernel>(
 fn handle_channel_async_cancel<'a, K: Kernel>(
     kernel: K,
     mut args: K::SyscallArgs<'a>,
-) -> Result<u64> {
+) -> Result<()> {
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling channel_async_cancel");
     let handle = args.next_u32()?;
     let object = lookup_handle(kernel, handle)?;
 
     let ret = object.channel_async_cancel(kernel);
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: channel_async_cancel complete");
-    ret.map(|_| 0)
+    ret
 }
 
 fn handle_channel_read<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
@@ -263,7 +267,8 @@ fn handle_channel_read<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -
     let buffer = SyscallBuffer::new_in_current_process(
         kernel,
         MemoryRegionType::ReadWriteData,
-        buffer_addr..(buffer_addr + buffer_len),
+        buffer_addr,
+        buffer_len.cast_signed(),
     )?;
 
     let ret = object.channel_read(kernel, offset, buffer);
@@ -271,7 +276,7 @@ fn handle_channel_read<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -
     ret.map(|v| v.cast_into())
 }
 
-fn handle_channel_respond<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
+fn handle_channel_respond<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<()> {
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling channel_respond");
     let handle = args.next_u32()?;
     let buffer_addr = args.next_usize()?;
@@ -281,15 +286,16 @@ fn handle_channel_respond<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>
     let buffer = SyscallBuffer::new_in_current_process(
         kernel,
         MemoryRegionType::ReadOnlyData,
-        buffer_addr..(buffer_addr + buffer_len),
+        buffer_addr,
+        buffer_len.cast_signed(),
     )?;
 
     let ret = object.channel_respond(kernel, buffer);
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: channel_respond complete");
-    ret.map(|_| 0)
+    ret
 }
 
-fn handle_interrupt_ack<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
+fn handle_interrupt_ack<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<()> {
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling interrupt_ack");
     let handle = args.next_u32()?;
     let signals = args.next_u32()?;
@@ -307,59 +313,74 @@ fn handle_interrupt_ack<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) 
     let object = lookup_handle(kernel, handle)?;
     let ret = object.interrupt_ack(kernel, signal_mask);
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: interrupt_ack complete");
-    ret.map(|_| 0)
+    ret
 }
 
-fn handle_thread_start<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
+fn handle_thread_start<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<()> {
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling thread_start");
     let handle = args.next_u32()?;
     let initial_pc = args.next_usize()?;
     let initial_sp = args.next_usize()?;
     let object = lookup_handle(kernel, handle)?;
-    object
-        .thread_start(kernel, initial_pc, initial_sp)
-        .map(|_| 0)
+    object.thread_start(kernel, initial_pc, initial_sp)
 }
 
-fn handle_thread_terminate<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
-    log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling thread_terminate");
+fn handle_task_terminate<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<()> {
+    log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling task_terminate");
     let handle = args.next_u32()?;
     let object = lookup_handle(kernel, handle)?;
-    object.thread_terminate(kernel).map(|_| 0)
+    object.task_terminate(kernel)
 }
 
-fn handle_thread_join<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
-    log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling thread_join");
+fn handle_task_join<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<ExitStatus> {
+    log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling task_join");
     let handle = args.next_u32()?;
     let object = lookup_handle(kernel, handle)?;
-    object.thread_join(kernel).map(|_| 0)
+    object.task_join(kernel)
 }
 
-fn handle_process_start<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
+fn handle_thread_exit<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> ! {
+    log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling thread_exit");
+    // TODO: b/510812835 - infallible syscalls.
+    let exit_code = args.next_u32().unwrap_or(0);
+    crate::scheduler::exit_thread(kernel, syscall_defs::ExitStatus::Success(exit_code));
+}
+
+fn handle_process_exit<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> ! {
+    log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling process_exit");
+    // TODO: b/510812835 - infallible syscalls.
+    let exit_code = args.next_u32().unwrap_or(0);
+    let mut sched = kernel.get_scheduler().lock(kernel);
+    let current_process = sched.current_process_handle().clone();
+    sched.process_terminate(
+        kernel,
+        &current_process,
+        syscall_defs::ExitStatus::Success(exit_code),
+    );
+
+    // Drop the reference to the current process before calling exit_thread.
+    // Since exit_thread does not return, the reference would otherwise be leaked,
+    // preventing the process from being successfully joined (which requires ref_count == 1).
+    drop(current_process);
+
+    // Release the scheduler lock to allow preemption.
+    drop(sched);
+
+    // Now exit the current thread as well.
+    crate::scheduler::exit_thread(kernel, syscall_defs::ExitStatus::ProcessTerminated);
+}
+
+fn handle_process_start<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<()> {
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling process_start");
     let handle = args.next_u32()?;
     let object = lookup_handle(kernel, handle)?;
-    object.process_start(kernel).map(|_| 0)
-}
-
-fn handle_process_terminate<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
-    log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling process_terminate");
-    let handle = args.next_u32()?;
-    let object = lookup_handle(kernel, handle)?;
-    object.process_terminate(kernel).map(|_| 0)
-}
-
-fn handle_process_join<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
-    log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling process_join");
-    let handle = args.next_u32()?;
-    let object = lookup_handle(kernel, handle)?;
-    object.process_join(kernel).map(|_| 0)
+    object.process_start(kernel)
 }
 
 fn handle_set_peer_user_signal<'a, K: Kernel>(
     kernel: K,
     mut args: K::SyscallArgs<'a>,
-) -> Result<u64> {
+) -> Result<()> {
     log_if::debug_if!(
         SYSCALL_DEBUG,
         "syscall: handling object_set_peer_user_signal"
@@ -373,7 +394,7 @@ fn handle_set_peer_user_signal<'a, K: Kernel>(
         SYSCALL_DEBUG,
         "syscall: object_set_peer_user_signal complete"
     );
-    ret.map(|_| 0)
+    ret
 }
 
 // TODO: Remove this syscall when logging is added.
@@ -407,35 +428,49 @@ fn handle_debug_shutdown<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>)
     crate::target::shutdown(exit_code);
 }
 
-fn handle_debug_log<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<u64> {
+fn handle_debug_log<'a, K: Kernel>(kernel: K, mut args: K::SyscallArgs<'a>) -> Result<()> {
     let buffer_addr = args.next_usize()?;
     let buffer_len = args.next_usize()?;
     let buffer = SyscallBuffer::new_in_current_process(
         kernel,
         MemoryRegionType::ReadOnlyData,
-        buffer_addr..(buffer_addr + buffer_len),
+        buffer_addr,
+        buffer_len.cast_signed(),
     )?;
     let mut console = console::Console::new();
-    console.write_all(buffer.as_slice()).map(|_| 0)
+    for byteslice in buffer.as_slices() {
+        console.write_all(byteslice)?;
+    }
+    Ok(())
 }
 
 fn handle_debug_trigger_interrupt<'a, K: Kernel>(
     _kernel: K,
     mut args: K::SyscallArgs<'a>,
-) -> Result<u64> {
+) -> Result<()> {
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: handling debug_trigger_interrupt");
 
     let irq = args.next_u32()?;
     K::InterruptController::trigger_interrupt(irq);
 
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: debug_trigger_interrupt complete");
-    Ok(0)
+    Ok(())
 }
 
 fn handle_debug_clock_now<'a, K: Kernel>(kernel: K, mut _args: K::SyscallArgs<'a>) -> u64 {
     kernel.now().ticks()
 }
 
+/// Handle a system call.
+///
+/// This is the architecture-independent entry point for system calls.
+///
+/// # Requirements
+/// The architecture-specific code calling this function MUST check if the
+/// current thread is terminating before returning to userspace (e.g., by
+/// calling `kernel::interrupt_controller::handle_thread_termination`).
+/// Since in-kernel thread termination is advisory, this ensures that
+/// terminating threads actually exit instead of returning to userspace.
 pub fn handle_syscall<'a, K: Kernel>(
     kernel: K,
     id: u16,
@@ -465,11 +500,11 @@ pub fn handle_syscall<'a, K: Kernel>(
             SysCallId::ChannelRespond => handle_channel_respond(kernel, args).into(),
             SysCallId::InterruptAck => handle_interrupt_ack(kernel, args).into(),
             SysCallId::ThreadStart => handle_thread_start(kernel, args).into(),
-            SysCallId::ThreadTerminate => handle_thread_terminate(kernel, args).into(),
-            SysCallId::ThreadJoin => handle_thread_join(kernel, args).into(),
+            SysCallId::TaskTerminate => handle_task_terminate(kernel, args).into(),
+            SysCallId::TaskJoin => handle_task_join(kernel, args).into(),
+            SysCallId::ThreadExit => handle_thread_exit(kernel, args),
             SysCallId::ProcessStart => handle_process_start(kernel, args).into(),
-            SysCallId::ProcessTerminate => handle_process_terminate(kernel, args).into(),
-            SysCallId::ProcessJoin => handle_process_join(kernel, args).into(),
+            SysCallId::ProcessExit => handle_process_exit(kernel, args),
             SysCallId::RaisePeerUserSignal => handle_set_peer_user_signal(kernel, args).into(),
             SysCallId::DebugPutc => handle_debug_putc(kernel, args).into(),
             SysCallId::DebugShutdown => handle_debug_shutdown(kernel, args).into(),
@@ -484,17 +519,6 @@ pub fn handle_syscall<'a, K: Kernel>(
         }
     };
     log_if::debug_if!(SYSCALL_DEBUG, "syscall: {:#06x} returning", id as usize);
-
-    // Since in-kernel thread termination is advisory, check if the thread is
-    // terminating before returning to user space and exit it instead.
-    if kernel
-        .get_scheduler()
-        .lock(kernel)
-        .current_thread()
-        .is_terminating()
-    {
-        crate::scheduler::exit_thread(kernel);
-    }
 
     res
 }

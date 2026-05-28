@@ -96,7 +96,9 @@
 //! - `Signals::ERROR` indicates pending transaction has an error.  Cleared
 //!   when the initiator is waited on.
 //! - `Signals::USER` indicates the handler calls [`object_set_peer_user_signal()`].
-//!   Cleared when the handler calls [`object_set_peer_user_signal()`] with `set=false`.
+//!   Cleared when the handler calls [`object_set_peer_user_signal()`] with `set=false`,
+//!   or automatically by the kernel if the initiator handler terminates. Preserved on
+//!   initiator process termination.
 //!
 //! #### Handler Signals
 //! - `Signals::READABLE` indicates there is a pending transaction.  Cleared when
@@ -107,7 +109,9 @@
 //!   are defined at the moment.  In the future an error may be raised when
 //!   the remote peer closes.
 //! - `Signals::USER` indicates the initiator calls [`object_set_peer_user_signal()`].
-//!   Cleared when the initiator calls [`object_set_peer_user_signal()`] with `set=false`.
+//!   Cleared when the initiator calls [`object_set_peer_user_signal()`] with `set=false`,
+//!   or automatically by the kernel if the initiator process terminates. Preserved on
+//!   handler process termination.
 //!
 //! ### Wait Group
 //! Wait groups provide a mechanism for waiting on multiple handles at once.
@@ -191,6 +195,12 @@ pub struct SysCallReturnValue {
     pub value: [usize; 2],
 }
 
+// Errors are encoded as negative values in the first return value of syscalls.
+// This requires that:
+// 1) Error variants values are no greater than isize::MAX (satisfied by inspection)
+// 2) Error fits in a single usize. (satisfied by the assertion below)
+const _: () = assert!(core::mem::size_of::<Error>() <= core::mem::size_of::<usize>());
+
 impl From<SysCallReturnValue> for Result<()> {
     fn from(ret_value: SysCallReturnValue) -> Result<()> {
         let val = ret_value.value[0].cast_signed();
@@ -269,6 +279,15 @@ impl From<Result<u64>> for SysCallReturnValue {
     }
 }
 
+impl From<Result<()>> for SysCallReturnValue {
+    fn from(value: Result<()>) -> Self {
+        match value {
+            Ok(()) => Self { value: [0, 0] },
+            Err(error) => Self::from(-(error as i64)),
+        }
+    }
+}
+
 impl From<SysCallReturnValue> for Result<WaitReturn> {
     fn from(ret: SysCallReturnValue) -> Result<WaitReturn> {
         // TODO(421404517): Avoid the lossy cast
@@ -305,28 +324,41 @@ impl From<Result<WaitReturn>> for SysCallReturnValue {
     }
 }
 
+impl From<Result<ExitStatus>> for SysCallReturnValue {
+    fn from(value: Result<ExitStatus>) -> Self {
+        match value {
+            Ok(status) => Self {
+                // SAFETY: ExitStatus is repr(C, usize) and fits exactly in [usize; 2]
+                // with no padding, as verified by the static assert.
+                value: unsafe { core::mem::transmute::<ExitStatus, [usize; 2]>(status) },
+            },
+            Err(error) => Self::from(-(error as i64)),
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 #[repr(u16)]
 #[non_exhaustive]
 pub enum SysCallId {
     // IDs are not ABI stable yet and are subject to change.
-    ObjectWait = 0x0000,
-    WaitGroupAdd = 0x0001,
-    WaitGroupRemove = 0x0002,
-    ChannelTransact = 0x0003,
-    ChannelAsyncTransact = 0x0004,
-    ChannelAsyncTransactComplete = 0x0005,
-    ChannelAsyncCancel = 0x0006,
-    ChannelRead = 0x0007,
-    ChannelRespond = 0x0008,
-    InterruptAck = 0x0009,
-    ThreadStart = 0x000a,
-    ThreadTerminate = 0x000b,
-    ThreadJoin = 0x000c,
-    ProcessStart = 0x000d,
-    ProcessTerminate = 0x000e,
-    ProcessJoin = 0x000f,
-    RaisePeerUserSignal = 0x0010,
+    ChannelAsyncCancel = 0x0000,
+    ChannelAsyncTransact = 0x0001,
+    ChannelAsyncTransactComplete = 0x0002,
+    ChannelRead = 0x0003,
+    ChannelRespond = 0x0004,
+    ChannelTransact = 0x0005,
+    InterruptAck = 0x0006,
+    ObjectWait = 0x0007,
+    ProcessExit = 0x0008,
+    ProcessStart = 0x0009,
+    RaisePeerUserSignal = 0x000a,
+    TaskJoin = 0x000b,
+    TaskTerminate = 0x000c,
+    ThreadExit = 0x000d,
+    ThreadStart = 0x000e,
+    WaitGroupAdd = 0x000f,
+    WaitGroupRemove = 0x0010,
 
     // System calls prefixed with 0xF000 are reserved development/debugging use.
     DebugPutc = 0xf000,
@@ -393,7 +425,7 @@ bitflags! {
 
 impl Signals {
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn no_active() -> Self {
         Self(0)
     }
 }
@@ -407,6 +439,61 @@ pub struct WaitReturn {
 
     /// Signals pending on the object.
     pub pending_signals: Signals,
+}
+
+/// Exit status of a process or thread.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C, usize)]
+#[non_exhaustive]
+pub enum ExitStatus {
+    //
+    // 0 is left out as a niche for Option<ExitStatus>.
+    //
+    /// The process or thread exited successfully with the given status code.
+    Success(u32) = 1,
+    /// The process or thread was terminated due to an unhandled exception.
+    UnhandledException(usize) = 2,
+    /// The process or thread was forcibly terminated by another entity via a syscall.
+    TerminatedBySyscall = 3,
+    /// The process or thread was directly terminated by the kernel.
+    TerminatedByKernel = 4,
+    /// The thread was terminated because its containing process was terminated.
+    ProcessTerminated = 5,
+    //
+    // Discriminant values must be within the range of positive isize values.
+    //
+}
+
+// Enforce that ExitStatus can cleanly fit into the two register sized
+// SysCallReturnValue.
+const _: () = assert!(core::mem::size_of::<ExitStatus>() == 2 * core::mem::size_of::<usize>());
+
+impl ExitStatus {
+    /// Converts a `SysCallReturnValue` to a `Result<ExitStatus>`.
+    ///
+    /// # Safety
+    /// The caller must guarantee that if the `SysCallReturnValue` does not represent
+    /// a system error (i.e., `value[0]` interpreted as signed is positive), then
+    /// `value` contains a valid bit pattern for `ExitStatus` (the tag in
+    /// `value[0]` corresponds to a valid variant of `ExitStatus`).  If the value
+    /// does represent a system error, the caller guarantees that it is a valid
+    /// value of `Error`
+    ///
+    /// These preconditions are satisfied the return values of the `thread_terminate()`
+    /// and `process_terminate()` system calls.
+    pub unsafe fn from_raw(ret: SysCallReturnValue) -> Result<ExitStatus> {
+        let val = ret.value[0].cast_signed();
+        if val < 0 {
+            let val = (-val).cast_unsigned();
+            // SAFETY: Caller guarantees a valid `Error` value.
+            #[allow(clippy::cast_possible_truncation)]
+            Err(unsafe { core::mem::transmute::<u32, Error>(val as u32) })
+        } else {
+            // SAFETY: The caller guarantees that if it is not an error, the value
+            // corresponds to a valid variant of `ExitStatus`.
+            Ok(unsafe { core::mem::transmute::<[usize; 2], ExitStatus>(ret.value) })
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -543,6 +630,12 @@ unsafe extern "C" {
     /// on the peer; `set == 0` lowers USER on the peer. The receiver does
     /// not clear the signal — only the sender does.
     ///
+    /// If the signaler process terminates or is reset, the kernel automatically
+    /// lowers `Signals::USER` on the peer object to prevent signal leaks.
+    /// Symmetrically, if the receiver process terminates and restarts, its own
+    /// `Signals::USER` is preserved as long as the signaler remains alive and
+    /// has not lowered it.
+    ///
     /// # Returns
     /// - `0`: On success.
     /// - [`Error::Unimplemented`]: `object_handle` does not support peer signaling.
@@ -663,14 +756,20 @@ pub trait SysCallInterface {
     fn interrupt_ack(object_handle: u32, signal_mask: Signals) -> Result<()>;
 
     fn thread_start(object_handle: u32, initial_pc: usize, initial_sp: usize) -> Result<()>;
-    fn thread_terminate(object_handle: u32) -> Result<()>;
-    fn thread_join(object_handle: u32) -> Result<()>;
+    fn task_terminate(object_handle: u32) -> Result<()>;
+    fn task_join(object_handle: u32) -> Result<ExitStatus>;
+    fn thread_exit(exit_code: u32) -> !;
 
     fn process_start(object_handle: u32) -> Result<()>;
-    fn process_terminate(object_handle: u32) -> Result<()>;
-    fn process_join(object_handle: u32) -> Result<()>;
+    fn process_exit(exit_code: u32) -> !;
 
     /// Set or clear `Signals::USER` on the paired peer (level-triggered model).
+    ///
+    /// If the signaler process terminates or is reset, the kernel automatically
+    /// lowers `Signals::USER` on the peer object to prevent signal leaks.
+    /// Symmetrically, if the receiver process terminates and restarts, its own
+    /// `Signals::USER` is preserved as long as the signaler remains alive and
+    /// has not lowered it.
     fn object_set_peer_user_signal(object_handle: u32, set: bool) -> Result<()>;
 
     fn debug_putc(a: u32) -> Result<u32>;

@@ -27,6 +27,7 @@ use memory_config::{MemoryConfig as _, MemoryRegionType};
 use pw_atomic::{AtomicAdd, AtomicSub, AtomicZero};
 use pw_log::info;
 use pw_status::Result;
+use syscall_defs::ExitStatus;
 use time::Instant;
 
 use crate::Kernel;
@@ -221,22 +222,28 @@ pub(super) fn to_string(s: State) -> &'static str {
     }
 }
 
+/// Runtime state of a Process.
 #[derive(Copy, Clone, PartialEq)]
 pub enum ProcessState {
-    New,
-    Ready,
+    /// Process is registered with the scheduled because it is either new or has been joined.
+    Inactive,
+
+    /// Process is registered with the scheduler and participates in execution.
+    Active,
+
+    /// Process termination has been requested; threads are being terminated.
     Terminating,
+
+    /// Process has no active threads and is terminated, waiting to be joined.
     Terminated,
-    Joined,
 }
 
 pub(super) fn process_state_to_string(s: ProcessState) -> &'static str {
     match s {
-        ProcessState::New => "New",
-        ProcessState::Ready => "Ready",
+        ProcessState::Inactive => "Inactive",
+        ProcessState::Active => "Active",
         ProcessState::Terminating => "Terminating",
         ProcessState::Terminated => "Terminated",
-        ProcessState::Joined => "Joined",
     }
 }
 
@@ -315,6 +322,7 @@ pub struct Process<K: Kernel> {
     pub(super) ref_count: K::AtomicUsize,
     pub(super) state: ProcessState,
     pub(super) join_event: Option<EventSignaler<K>>,
+    pub(super) exit_status: Option<ExitStatus>,
 }
 
 // Safety: Process internal state is protected by the scheduler lock or atomic operations.
@@ -341,8 +349,9 @@ impl<K: Kernel> Process<K> {
             object: None,
             thread_list: UnsafeList::new(),
             ref_count: K::AtomicUsize::ZERO,
-            state: ProcessState::New,
+            state: ProcessState::Inactive,
             join_event: None,
+            exit_status: None,
         }
     }
 
@@ -361,6 +370,11 @@ impl<K: Kernel> Process<K> {
         handle: u32,
     ) -> Option<ForeignRc<K::AtomicUsize, dyn KernelObject<K>>> {
         self.object_table.get_object(kernel, handle)
+    }
+
+    #[cfg(feature = "user_space")]
+    pub fn reset_objects(&self, kernel: K) -> Result<()> {
+        self.object_table.reset_all(kernel)
     }
 
     /// # Safety
@@ -436,18 +450,18 @@ impl<K: Kernel> Process<K> {
     }
 }
 
-pub struct ProcessRef<K: Kernel> {
+pub struct ProcessHandle<K: Kernel> {
     pub(crate) process: NonNull<Process<K>>,
     kernel: K,
 }
 
-// Safety: ProcessRef is a handle to a reference counted process.  All operations
+// Safety: ProcessHandle is a handle to a reference counted process.  All operations
 // on the process are protected by the scheduler lock or atomic operations.
-unsafe impl<K: Kernel> Send for ProcessRef<K> {}
-unsafe impl<K: Kernel> Sync for ProcessRef<K> {}
+unsafe impl<K: Kernel> Send for ProcessHandle<K> {}
+unsafe impl<K: Kernel> Sync for ProcessHandle<K> {}
 
-impl<K: Kernel> ProcessRef<K> {
-    // `ProcessRef`s should only be created when adding a process to the
+impl<K: Kernel> ProcessHandle<K> {
+    // `ProcessHandle`s should only be created when adding a process to the
     // scheduler.
     pub(super) fn new(process: NonNull<Process<K>>, kernel: K) -> Self {
         unsafe {
@@ -460,33 +474,47 @@ impl<K: Kernel> ProcessRef<K> {
     ///
     /// Sets the process state to Terminating and requests termination for all
     /// threads in the process.
-    pub fn terminate(&self, kernel: K) -> Result<()> {
+    ///
+    /// This is an ASYNCHRONOUS operation.
+    pub fn terminate(&self, kernel: K, status: ExitStatus) {
         kernel
             .get_scheduler()
             .lock(kernel)
-            .process_terminate(kernel, self)
+            .process_terminate(kernel, self, status);
     }
 
     /// Returns the current state of the process.
     #[must_use]
-    pub fn get_state(&self) -> ProcessState {
+    pub fn get_state_locked(
+        &self,
+        _sched: &SpinLockGuard<'_, K, SchedulerState<K>>,
+    ) -> ProcessState {
+        // SAFETY: `self.process` is guaranteed to be valid because it is reference
+        // counted.  The state is guaranteed to be coherent because the sched lock
+        // is taken.
         unsafe { self.process.as_ref().state }
     }
 
-    pub fn join(self, kernel: K) -> Result<ForeignBox<Process<K>>> {
+    pub fn join(self, kernel: K) -> Result<(ForeignBox<Process<K>>, ExitStatus)> {
         match self.join_until(kernel, Instant::<K::Clock>::MAX) {
-            crate::scheduler::ProcessJoinResult::Joined(process) => Ok(process),
+            crate::scheduler::ProcessJoinResult::Joined(process, status) => {
+                #[cfg(feature = "user_space")]
+                process.reset_objects(kernel)?;
+                Ok((process, status))
+            }
             crate::scheduler::ProcessJoinResult::Err { error, .. } => Err(error),
         }
     }
 
+    /// Attempts to join the referenced process.
+    ///
+    /// If `ProcessTryJoinResult::Joined` is returned, the caller is responsible
+    /// for resetting the process's objects using `process.reset_objects(kernel)`.
     pub fn try_join(self, kernel: K) -> crate::scheduler::ProcessTryJoinResult<K> {
-        let join_event = Event::new(kernel, EventConfig::ManualReset);
-        let (_, res) = kernel.get_scheduler().lock(kernel).process_try_join(
-            kernel,
-            self,
-            join_event.get_signaler(),
-        );
+        let (_, res) = kernel
+            .get_scheduler()
+            .lock(kernel)
+            .process_try_join(kernel, self, None);
         res
     }
 
@@ -504,22 +532,24 @@ impl<K: Kernel> ProcessRef<K> {
             let (_, res) = kernel.get_scheduler().lock(kernel).process_try_join(
                 kernel,
                 self,
-                join_event.get_signaler(),
+                Some(join_event.get_signaler()),
             );
             match res {
                 crate::scheduler::ProcessTryJoinResult::Err {
                     error: e,
-                    process: process_ref,
+                    process: process_handle,
                 } => {
                     return crate::scheduler::ProcessJoinResult::Err {
                         error: e,
-                        process: process_ref,
+                        process: process_handle,
                     };
                 }
-                crate::scheduler::ProcessTryJoinResult::Joined(process_box) => {
-                    return crate::scheduler::ProcessJoinResult::Joined(process_box);
+                crate::scheduler::ProcessTryJoinResult::Joined(process_box, status) => {
+                    return crate::scheduler::ProcessJoinResult::Joined(process_box, status);
                 }
-                crate::scheduler::ProcessTryJoinResult::Wait(process_ref) => self = process_ref,
+                crate::scheduler::ProcessTryJoinResult::Wait(process_handle) => {
+                    self = process_handle
+                }
             };
 
             if let Err(e) = join_event.wait_until(deadline) {
@@ -536,7 +566,7 @@ impl<K: Kernel> ProcessRef<K> {
         }
     }
 
-    /// Drop the `ProcessRef` while the scheduler lock is held.
+    /// Drop the `ProcessHandle` while the scheduler lock is held.
     ///
     /// This is an internal version for use by the scheduler while it is holding
     /// the scheduler lock.
@@ -565,21 +595,26 @@ impl<K: Kernel> ProcessRef<K> {
         sched
     }
 
-    pub fn add_thread(&mut self, kernel: K, thread_ref: &mut ThreadRef<K>) {
-        let _ = kernel
+    pub fn add_thread(&mut self, kernel: K, thread_handle: &mut ThreadHandle<K>) -> Result<()> {
+        kernel
             .get_scheduler()
             .lock(kernel)
-            .process_add_thread(self, thread_ref);
+            .process_add_thread(self, thread_handle)
     }
 
-    pub fn range_has_access(&self, region_type: MemoryRegionType, range: Range<usize>) -> bool {
-        // SAFETY: `self.process` is valid because `ProcessRef` guarantees the
+    pub fn range_has_access_locked(
+        &self,
+        _sched: &SpinLockGuard<'_, K, SchedulerState<K>>,
+        region_type: MemoryRegionType,
+        range: Range<usize>,
+    ) -> bool {
+        // SAFETY: `self.process` is valid because `ProcessHandle` guarantees the
         // lifetime of the pointed-to `Process`.
         unsafe { self.process.as_ref().range_has_access(region_type, range) }
     }
 }
 
-impl<K: Kernel> Clone for ProcessRef<K> {
+impl<K: Kernel> Clone for ProcessHandle<K> {
     fn clone(&self) -> Self {
         unsafe {
             self.process
@@ -595,7 +630,7 @@ impl<K: Kernel> Clone for ProcessRef<K> {
     }
 }
 
-impl<K: Kernel> Drop for ProcessRef<K> {
+impl<K: Kernel> Drop for ProcessHandle<K> {
     fn drop(&mut self) {
         unsafe {
             let prev_value = self
@@ -629,34 +664,34 @@ pub enum ThreadOwner<K: Kernel> {
 
 /// A reference counted reference to a [`Thread`].
 ///
-/// A `ThreadRef` can has a limited set of APIs that are safe to call without
+/// A `ThreadHandle` can has a limited set of APIs that are safe to call without
 /// holding the scheduler lock.
-pub struct ThreadRef<K: Kernel> {
+pub struct ThreadHandle<K: Kernel> {
     pub(crate) thread: NonNull<Thread<K>>,
     kernel: K,
 }
 
-// Safety: ThreadRef is a handle to a reference counted thread.  All operations
+// Safety: ThreadHandle is a handle to a reference counted thread.  All operations
 // on the thread are protected by the scheduler lock or atomic operations.
-unsafe impl<K: Kernel> Send for ThreadRef<K> {}
-unsafe impl<K: Kernel> Sync for ThreadRef<K> {}
+unsafe impl<K: Kernel> Send for ThreadHandle<K> {}
+unsafe impl<K: Kernel> Sync for ThreadHandle<K> {}
 
-impl<K: Kernel> ThreadRef<K> {
+impl<K: Kernel> ThreadHandle<K> {
     /// Join the referenced thread.
     ///
     /// Waits until the all other references to the thread are dropped and the
     /// thread terminates.  Returns a `ForeignBox<Thread<K>>` which can be used
     /// to restart the thread.
-    pub fn join(self, kernel: K) -> Result<ForeignBox<Thread<K>>> {
+    pub fn join(self, kernel: K) -> Result<(ForeignBox<Thread<K>>, ExitStatus)> {
         match self.join_until(kernel, Instant::<K::Clock>::MAX) {
-            JoinResult::Joined(thread) => Ok(thread),
+            JoinResult::Joined(thread, status) => Ok((thread, status)),
             JoinResult::Err { error, .. } => Err(error),
         }
     }
 
     pub fn try_join(self, kernel: K) -> crate::scheduler::TryJoinResult<K> {
         let sched = kernel.get_scheduler().lock(kernel);
-        let (_, res) = self.try_join_locked(kernel, sched);
+        let (_sched, res) = self.try_join_locked(kernel, sched);
         res
     }
 
@@ -668,9 +703,7 @@ impl<K: Kernel> ThreadRef<K> {
         SpinLockGuard<'a, K, SchedulerState<K>>,
         crate::scheduler::TryJoinResult<K>,
     ) {
-        let join_event =
-            crate::sync::event::Event::new(kernel, crate::sync::event::EventConfig::ManualReset);
-        sched.thread_try_join(kernel, self, join_event.get_signaler())
+        sched.thread_try_join(kernel, self, None)
     }
 
     /// Join the referenced thread with a deadline
@@ -688,20 +721,22 @@ impl<K: Kernel> ThreadRef<K> {
             let (_, res) = kernel.get_scheduler().lock(kernel).thread_try_join(
                 kernel,
                 self,
-                join_event.get_signaler(),
+                Some(join_event.get_signaler()),
             );
             match res {
                 TryJoinResult::Err {
                     error: e,
-                    thread: thread_ref,
+                    thread: thread_handle,
                 } => {
                     return JoinResult::Err {
                         error: e,
-                        thread: thread_ref,
+                        thread: thread_handle,
                     };
                 }
-                TryJoinResult::Joined(thread_box) => return JoinResult::Joined(thread_box),
-                TryJoinResult::Wait(thread_ref) => self = thread_ref,
+                TryJoinResult::Joined(thread_box, status) => {
+                    return JoinResult::Joined(thread_box, status);
+                }
+                TryJoinResult::Wait(thread_handle) => self = thread_handle,
             };
 
             if let Err(e) = join_event.wait_until(deadline) {
@@ -727,10 +762,16 @@ impl<K: Kernel> ThreadRef<K> {
     /// - Any new interruptible wait will immediately return `Error::Cancelled`.
     /// - All non-interruptible waits will work as normal.
     ///
-    /// To wait for the thread to terminate, call [`ThreadRef::join()`] or
-    /// [`ThreadRef::join_until()`].
-    pub fn terminate(&mut self, kernel: K) -> Result<()> {
-        kernel.get_scheduler().lock(kernel).thread_terminate(self)
+    /// This is an ASYNCHRONOUS operation. The thread is marked as terminating,
+    /// but it may not exit immediately.
+    ///
+    /// To wait for the thread to terminate, call [`ThreadHandle::join()`] or
+    /// [`ThreadHandle::join_until()`].
+    pub fn terminate(&mut self, kernel: K, status: ExitStatus) -> Result<()> {
+        kernel
+            .get_scheduler()
+            .lock(kernel)
+            .thread_terminate(self, status)
     }
 
     /// Returns the current state of the thread.
@@ -740,7 +781,7 @@ impl<K: Kernel> ThreadRef<K> {
 
     /// Returns true if the thread is in the terminating state.
     ///
-    /// Note: This is a parallel state to the state returned by [`ThreadRef::is_terminating()`].
+    /// Note: This is a parallel state to the state returned by [`ThreadHandle::is_terminating()`].
     pub fn is_terminating(&self, kernel: K) -> bool {
         kernel
             .get_scheduler()
@@ -749,7 +790,7 @@ impl<K: Kernel> ThreadRef<K> {
     }
 }
 
-impl<K: Kernel> Clone for ThreadRef<K> {
+impl<K: Kernel> Clone for ThreadHandle<K> {
     fn clone(&self) -> Self {
         unsafe {
             self.thread
@@ -765,7 +806,7 @@ impl<K: Kernel> Clone for ThreadRef<K> {
     }
 }
 
-impl<K: Kernel> Drop for ThreadRef<K> {
+impl<K: Kernel> Drop for ThreadHandle<K> {
     fn drop(&mut self) {
         unsafe {
             let prev_value = self
@@ -794,7 +835,7 @@ pub struct Thread<K: Kernel> {
     // Active state link (run queue, wait queue, etc)
     pub active_link: Link,
 
-    process: Option<ProcessRef<K>>,
+    process: Option<ProcessHandle<K>>,
 
     pub(super) state: State,
     pub(super) stack: Stack,
@@ -806,6 +847,7 @@ pub struct Thread<K: Kernel> {
     pub(super) ref_count: K::AtomicUsize,
     pub(super) terminating: bool,
     pub(super) join_event: Option<EventSignaler<K>>,
+    pub(super) exit_status: Option<ExitStatus>,
 
     // TODO - konkers: allow this to be tokenized.
     pub name: &'static str,
@@ -825,11 +867,15 @@ list::define_adapter!(pub ThreadListAdapter<K: Kernel> => Thread<K>::active_link
 list::define_adapter!(pub ProcessThreadListAdapter<K: Kernel> => Thread<K>::process_link);
 
 impl<K: Kernel> Thread<K> {
-    pub(super) fn take_process(&mut self) -> ProcessRef<K> {
+    pub(super) fn take_process(&mut self) -> ProcessHandle<K> {
         let Some(process) = self.process.take() else {
             pw_assert::panic!("Thread does not have a process");
         };
         process
+    }
+
+    pub fn get_exit_status(&self) -> Option<ExitStatus> {
+        self.exit_status
     }
 
     pub fn is_terminating(&self) -> bool {
@@ -855,6 +901,7 @@ impl<K: Kernel> Thread<K> {
             ref_count: K::AtomicUsize::ZERO,
             terminating: false,
             join_event: None,
+            exit_status: None,
             name,
             algorithm_state: SchedulerAlgorithmThreadState::new(priority),
             #[cfg(feature = "user_space")]
@@ -921,26 +968,7 @@ impl<K: Kernel> Thread<K> {
             .thread_initialize_kernel(kernel, self, entry_point, arg)
     }
 
-    /// DEPRECATED: Initialized a kernel thread in a new process
-    ///
-    /// Multiple kernel processes are not a supported features. This function
-    /// exists to test process termination.  Once userspace thread and process
-    /// control is implemented, the tests will be ported to use those and this
-    /// function will be deleted.
-    pub fn initialize_kernel_thread_for_process<A: ThreadArg>(
-        &mut self,
-        kernel: K,
-        process: ProcessRef<K>,
-        entry_point: fn(K, A),
-        arg: A,
-    ) {
-        kernel
-            .get_scheduler()
-            .lock(kernel)
-            .thread_initialize_kernel_for_process(kernel, self, process, entry_point, arg);
-    }
-
-    pub(super) fn set_process(&mut self, process: ProcessRef<K>) {
+    pub(super) fn set_process(&mut self, process: ProcessHandle<K>) {
         self.process = Some(process);
     }
 
@@ -952,7 +980,7 @@ impl<K: Kernel> Thread<K> {
     pub unsafe fn initialize_non_priv_thread(
         &mut self,
         kernel: K,
-        process: ProcessRef<K>,
+        process: ProcessHandle<K>,
         initial_pc: usize,
         initial_sp: usize,
         args: (usize, usize, usize),
@@ -976,19 +1004,19 @@ impl<K: Kernel> Thread<K> {
     }
 
     /// Returns a reference to the thread's parent process.
-    pub fn process(&self) -> ProcessRef<K> {
+    pub fn process(&self) -> ProcessHandle<K> {
         // SAFETY: The returned process references is bound to an immutable
         // borrow of the thread the `process` pointer can not change.
-        let Some(process_ref) = self.process.as_ref() else {
+        let Some(process_handle) = self.process.as_ref() else {
             pw_assert::panic!("Thread does not have a process");
         };
-        process_ref.clone()
+        process_handle.clone()
     }
 
-    /// Return a reference counted `ThreadRef` for this thread.
-    pub(super) fn get_ref(&self, kernel: K) -> ThreadRef<K> {
+    /// Return a reference counted `ThreadHandle` for this thread.
+    pub(super) fn get_ref(&self, kernel: K) -> ThreadHandle<K> {
         self.ref_count.fetch_add(1, Ordering::Acquire);
-        ThreadRef {
+        ThreadHandle {
             thread: NonNull::from_ref(self),
             kernel,
         }

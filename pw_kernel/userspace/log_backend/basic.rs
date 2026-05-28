@@ -27,10 +27,8 @@ pub mod __private {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
             // Use the direct syscall interface to avoid a circular dependency in the
             // `userspace` crate.
-            let buffer = s.as_bytes();
             unsafe {
-                syscall_user::SysCall::debug_log(buffer.as_ptr(), buffer.len())
-                    .map_err(|_| core::fmt::Error)
+                syscall_user::SysCall::debug_log(s.as_ptr(), s.len()).map_err(|_| core::fmt::Error)
             }
         }
     }
@@ -39,12 +37,12 @@ pub mod __private {
 // Implement the `pw_log` backend API.
 #[macro_export]
 macro_rules! pw_log_backend {
-  ($log_level:expr, $format_string:literal $(, $args:expr)* $(,)?) => {{
+  ($log_level:expr, $($format_string:literal)PW_FMT_CONCAT+ $(, $args:expr)* $(,)?) => {{
     use $crate::__private as __pw_log_backend_crate;
     $crate::__private::_pw_log_backend!(
       &mut __pw_log_backend_crate::SysCallWriter,
       $log_level,
-      $format_string,
+      $($format_string)PW_FMT_CONCAT+,
       $($args),*);
   }};
 }

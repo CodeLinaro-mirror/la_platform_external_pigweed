@@ -69,6 +69,32 @@ pub enum Error {
     Unauthenticated = 16,
 }
 
+impl TryFrom<u32> for Error {
+    type Error = Self;
+
+    fn try_from(val: u32) -> core::result::Result<Self, Self::Error> {
+        match val {
+            1 => Ok(Error::Cancelled),
+            2 => Ok(Error::Unknown),
+            3 => Ok(Error::InvalidArgument),
+            4 => Ok(Error::DeadlineExceeded),
+            5 => Ok(Error::NotFound),
+            6 => Ok(Error::AlreadyExists),
+            7 => Ok(Error::PermissionDenied),
+            8 => Ok(Error::ResourceExhausted),
+            9 => Ok(Error::FailedPrecondition),
+            10 => Ok(Error::Aborted),
+            11 => Ok(Error::OutOfRange),
+            12 => Ok(Error::Unimplemented),
+            13 => Ok(Error::Internal),
+            14 => Ok(Error::Unavailable),
+            15 => Ok(Error::DataLoss),
+            16 => Ok(Error::Unauthenticated),
+            _ => Err(Error::InvalidArgument),
+        }
+    }
+}
+
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// Convert a Result into an status code.
@@ -82,6 +108,23 @@ impl<T> StatusCode for Result<T> {
         match self {
             Ok(_) => OK,
             Err(e) => e as u32,
+        }
+    }
+}
+
+/// Convert a raw Pigweed status code into a Result.
+///
+/// # Returns
+/// If `status` is `OK` (0): `Ok(())`.
+/// If `status` is a valid [`Error`] code: `Err(Error)`.
+/// Otherwise: `Err(Error::Unknown)`.
+pub fn status_to_result(status: u32) -> Result<()> {
+    if status == OK {
+        Ok(())
+    } else {
+        match Error::try_from(status) {
+            Ok(e) => Err(e),
+            Err(_) => Err(Error::Unknown),
         }
     }
 }
@@ -111,5 +154,13 @@ mod tests {
         assert_eq!(Result::<()>::Err(Error::Unavailable).status_code(), 14);
         assert_eq!(Result::<()>::Err(Error::DataLoss).status_code(), 15);
         assert_eq!(Result::<()>::Err(Error::Unauthenticated).status_code(), 16);
+    }
+
+    #[test]
+    fn test_status_to_result() {
+        assert_eq!(status_to_result(0), Ok(()));
+        assert_eq!(status_to_result(1), Err(Error::Cancelled));
+        assert_eq!(status_to_result(13), Err(Error::Internal));
+        assert_eq!(status_to_result(999), Err(Error::Unknown));
     }
 }

@@ -25,7 +25,7 @@
   },
   apps: [
     {
-      name: "main",
+      name: "process_termination",
       flash_size_bytes: 261120,
       processes: [
         {
@@ -33,10 +33,39 @@
           ram_size_bytes: 65536,
           objects: [
             {
-              name: "extra_process",
+              name: "clean_exit_process",
               type: "process",
-              linked_process: "extra"
-            }
+              linked_process: "clean_exit",
+            },
+            {
+              name: "forced_exit_process",
+              type: "process",
+              linked_process: "forced_exit",
+            },
+            {
+              name: "exception_exit_process",
+              type: "process",
+              linked_process: "exception_exit",
+            },
+            {
+              name: "restart_process",
+              type: "process",
+              linked_process: "restart",
+            },
+            {
+              name: "ipc_control_initiator",
+              type: "channel_initiator",
+              handler_process: "restart",
+              handler_object_name: "ipc_control_handler",
+            },
+            {
+              name: "ipc_reset",
+              type: "channel_handler",
+            },
+            {
+              name: "wait_group",
+              type: "wait_group",
+            },
           ],
           threads: [
             {
@@ -51,19 +80,63 @@
             },
           ],
         },
-      ],
-    },
-    {
-      name: "extra",
-      flash_size_bytes: 261120,
-      processes: [
         {
-          name: "extra",
+          name: "clean_exit",
           ram_size_bytes: 65536,
           objects: [],
           threads: [
             {
-              name: "extra_thread",
+              name: "clean_exit_thread",
+              // Generous stacks size pending kernel stack size optimization.
+              kernel_stack_size_bytes: 2048,
+            },
+          ],
+        },
+        {
+          name: "forced_exit",
+          ram_size_bytes: 65536,
+          objects: [],
+          threads: [
+            {
+              name: "forced_exit_thread",
+              // Generous stacks size pending kernel stack size optimization.
+              kernel_stack_size_bytes: 2048,
+            },
+          ],
+        },
+        {
+          name: "restart",
+          ram_size_bytes: 65536,
+          objects: [
+            {
+              name: "wait_group",
+              type: "wait_group",
+            },
+            {
+              name: "ipc_control_handler",
+              type: "channel_handler",
+            },
+            {
+              name: "ipc_reset",
+              type: "channel_initiator",
+              handler_process: "main",
+              handler_object_name: "ipc_reset",
+            },
+          ],
+          threads: [
+            {
+              name: "restart_thread",
+              kernel_stack_size_bytes: 2048,
+            },
+          ],
+        },
+        {
+          name: "exception_exit",
+          ram_size_bytes: 65536,
+          objects: [],
+          threads: [
+            {
+              name: "exception_exit_thread",
               // Generous stacks size pending kernel stack size optimization.
               kernel_stack_size_bytes: 2048,
             },

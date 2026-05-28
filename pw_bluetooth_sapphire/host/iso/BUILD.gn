@@ -22,6 +22,7 @@ config("public_include_path") {
 pw_source_set("iso") {
   sources = [
     "iso_group.cc",
+    "iso_group_manager.cc",
     "iso_inbound_packet_assembler.cc",
     "iso_stream.cc",
     "iso_stream_manager.cc",
@@ -29,17 +30,20 @@ pw_source_set("iso") {
   public = [
     "public/pw_bluetooth_sapphire/internal/host/iso/iso_common.h",
     "public/pw_bluetooth_sapphire/internal/host/iso/iso_group.h",
+    "public/pw_bluetooth_sapphire/internal/host/iso/iso_group_manager.h",
     "public/pw_bluetooth_sapphire/internal/host/iso/iso_inbound_packet_assembler.h",
     "public/pw_bluetooth_sapphire/internal/host/iso/iso_stream.h",
     "public/pw_bluetooth_sapphire/internal/host/iso/iso_stream_manager.h",
   ]
   public_configs = [ ":public_include_path" ]
   public_deps = [
+    "$dir_pw_bluetooth:emboss_hci_commands",
     "$dir_pw_bluetooth:emboss_hci_data",
     "$dir_pw_bluetooth:emboss_hci_events",
     "$dir_pw_bluetooth_sapphire/host/common",
     "$dir_pw_bluetooth_sapphire/host/hci-spec",
     "$dir_pw_bluetooth_sapphire/host/transport",
+    "$dir_pw_result:expected",
     dir_pw_function,
     dir_pw_span,
   ]
@@ -48,8 +52,12 @@ pw_source_set("iso") {
 
 pw_source_set("testing") {
   testonly = pw_unit_test_TESTONLY
-  public =
-      [ "public/pw_bluetooth_sapphire/internal/host/iso/fake_iso_stream.h" ]
+  public = [
+    "public/pw_bluetooth_sapphire/internal/host/iso/fake_cig_stream_creator.h",
+    "public/pw_bluetooth_sapphire/internal/host/iso/fake_iso_group.h",
+    "public/pw_bluetooth_sapphire/internal/host/iso/fake_iso_group_manager_provider.h",
+    "public/pw_bluetooth_sapphire/internal/host/iso/fake_iso_stream.h",
+  ]
   public_configs = [ ":public_include_path" ]
   public_deps = [ ":iso" ]
 }
@@ -57,6 +65,7 @@ pw_source_set("testing") {
 pw_test("iso_test") {
   sources = [
     "iso_common_test.cc",
+    "iso_group_manager_test.cc",
     "iso_group_test.cc",
     "iso_inbound_packet_assembler_test.cc",
     "iso_stream_manager_test.cc",

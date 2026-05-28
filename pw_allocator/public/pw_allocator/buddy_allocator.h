@@ -16,7 +16,7 @@
 #include <array>
 #include <cstddef>
 
-#include "pw_allocator/allocator.h"
+#include "pw_allocator/abstract_allocator.h"
 #include "pw_allocator/block/basic.h"
 #include "pw_allocator/bucket/unordered.h"
 #include "pw_bytes/span.h"
@@ -65,7 +65,7 @@ class BuddyBlock : public BasicBlock<BuddyBlock> {
 ///
 /// Compared to `BuddyAllocator`, this implementation is size-agnostic with
 /// respect to the number of buckets.
-class GenericBuddyAllocator : public pw::Allocator {
+class GenericBuddyAllocator : public AbstractAllocator {
  public:
   static constexpr Capabilities kCapabilities =
       kImplementsGetUsableLayout | kImplementsGetAllocatedLayout |
@@ -85,11 +85,8 @@ class GenericBuddyAllocator : public pw::Allocator {
   void Init(ByteSpan region);
 
  protected:
-  /// Ensures all allocations have been freed. Crashes with a diagnostic message
-  /// If any allocations remain outstanding.
-  void CrashIfAllocated();
+  constexpr GenericBuddyAllocator() : AbstractAllocator(kCapabilities) {}
 
- private:
   /// @copydoc Allocator::Allocate
   void* DoAllocate(Layout layout) override;
 
@@ -99,6 +96,11 @@ class GenericBuddyAllocator : public pw::Allocator {
   /// @copydoc Deallocator::GetInfo
   Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) const override;
 
+  /// Ensures all allocations have been freed. Crashes with a diagnostic message
+  /// If any allocations remain outstanding.
+  void CrashIfAllocated();
+
+ private:
   span<UnorderedBucket<BuddyBlock>> buckets_;
   size_t min_outer_size_ = 0;
   ByteSpan region_;

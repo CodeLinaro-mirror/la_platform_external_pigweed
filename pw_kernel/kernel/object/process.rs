@@ -14,11 +14,12 @@
 
 use foreign_box::ForeignBox;
 use pw_status::{Error, Result};
+use syscall_defs::ExitStatus;
 
 use crate::Kernel;
 use crate::object::{KernelObject, ObjectBase, Signals};
 use crate::scheduler::SchedulerState;
-use crate::scheduler::thread::{Process, ProcessRef};
+use crate::scheduler::thread::{Process, ProcessHandle};
 use crate::sync::spinlock::{SpinLock, SpinLockGuard};
 
 #[derive(Clone)]
@@ -31,7 +32,7 @@ pub struct MainThread<K: Kernel> {
 
 enum ProcessState<K: Kernel> {
     Stopped(ForeignBox<Process<K>>),
-    Running(ProcessRef<K>),
+    Running(ProcessHandle<K>),
     Empty,
 }
 
@@ -61,7 +62,7 @@ impl<K: Kernel> ProcessObject<K> {
     #[must_use]
     pub const fn new(process: ForeignBox<Process<K>>, main_thread: Option<MainThread<K>>) -> Self {
         Self {
-            base: ObjectBase::new(),
+            base: ObjectBase::new(Signals::no_active()),
             state: SpinLock::new(State {
                 process_state: ProcessState::Stopped(process),
                 main_thread,
@@ -72,7 +73,7 @@ impl<K: Kernel> ProcessObject<K> {
     #[must_use]
     pub const fn new_empty() -> Self {
         Self {
-            base: ObjectBase::new(),
+            base: ObjectBase::new(Signals::no_active()),
             state: SpinLock::new(State {
                 process_state: ProcessState::Empty,
                 main_thread: None,
@@ -111,13 +112,13 @@ impl<K: Kernel> ProcessObject<K> {
         let self_rc = unsafe { foreign_box::ForeignRcState::create_ref_from_inner(self) };
         process.object = Some(self_rc.clone());
 
-        let process_ref = crate::scheduler::add_process(kernel, process);
-        state.process_state = ProcessState::Running(process_ref.clone());
+        let process_handle = crate::scheduler::add_process(kernel, process);
+        state.process_state = ProcessState::Running(process_handle.clone());
 
         if let Some(main_thread) = &state.main_thread {
             main_thread.thread.start(
                 kernel,
-                process_ref,
+                process_handle,
                 main_thread.initial_pc,
                 main_thread.initial_sp,
                 main_thread.args,
@@ -128,19 +129,20 @@ impl<K: Kernel> ProcessObject<K> {
     }
 
     pub fn terminate(&self, kernel: K) -> Result<()> {
-        let process_ref = {
+        let process_handle = {
             let state = self.state.lock(kernel);
             match &state.process_state {
-                ProcessState::Running(process_ref) => process_ref.clone(),
+                ProcessState::Running(process_handle) => process_handle.clone(),
                 ProcessState::Stopped(_) => return Err(Error::FailedPrecondition),
                 ProcessState::Empty => return Err(Error::Internal),
             }
         };
-        process_ref.terminate(kernel)
+        process_handle.terminate(kernel, ExitStatus::TerminatedBySyscall);
+        Ok(())
     }
 
-    pub fn join(&self, kernel: K) -> Result<()> {
-        let process_ref = {
+    pub fn join(&self, kernel: K) -> Result<ExitStatus> {
+        let process_handle = {
             let mut state = self.state.lock(kernel);
             match core::mem::replace(&mut state.process_state, ProcessState::Empty) {
                 ProcessState::Running(p) => p,
@@ -152,23 +154,25 @@ impl<K: Kernel> ProcessObject<K> {
         };
 
         use crate::scheduler::ProcessTryJoinResult;
-        match process_ref.try_join(kernel) {
-            ProcessTryJoinResult::Joined(process) => {
+        match process_handle.try_join(kernel) {
+            ProcessTryJoinResult::Joined(process, status) => {
+                #[cfg(feature = "user_space")]
+                process.reset_objects(kernel)?;
                 let mut state = self.state.lock(kernel);
                 state.process_state = ProcessState::Stopped(process);
-                Ok(())
+                Ok(status)
             }
-            ProcessTryJoinResult::Wait(process_ref) => {
+            ProcessTryJoinResult::Wait(process_handle) => {
                 let mut state = self.state.lock(kernel);
-                state.process_state = ProcessState::Running(process_ref);
+                state.process_state = ProcessState::Running(process_handle);
                 Err(Error::Unavailable)
             }
             ProcessTryJoinResult::Err {
                 error,
-                process: process_ref,
+                process: process_handle,
             } => {
                 let mut state = self.state.lock(kernel);
-                state.process_state = ProcessState::Running(process_ref);
+                state.process_state = ProcessState::Running(process_handle);
                 Err(error)
             }
         }
@@ -202,11 +206,11 @@ impl<K: Kernel> KernelObject<K> for ProcessObject<K> {
         self.start(kernel)
     }
 
-    fn process_terminate(&self, kernel: K) -> Result<()> {
+    fn task_terminate(&self, kernel: K) -> Result<()> {
         self.terminate(kernel)
     }
 
-    fn process_join(&self, kernel: K) -> Result<()> {
+    fn task_join(&self, kernel: K) -> Result<ExitStatus> {
         self.join(kernel)
     }
 }

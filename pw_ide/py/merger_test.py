@@ -82,8 +82,12 @@ class MergerTest(fake_filesystem_unittest.TestCase):
 
     def setUp(self):
         self.setUpPyfakefs()
+        # Clear caches for functions that use @functools.lru_cache to ensure
+        # test isolation, as state would otherwise leak between tests.
         # pylint: disable=protected-access
         merger._resolve_single_external_path.cache_clear()
+        merger._get_bazel_out_symlink_prefix.cache_clear()
+        merger._resolve_bazel_out_path_str.cache_clear()
         # pylint: enable=protected-access
         self.workspace_root = Path('/workspace')
         self.output_base = Path(
@@ -119,6 +123,13 @@ class MergerTest(fake_filesystem_unittest.TestCase):
                 return mock.Mock(stdout=f'{self.output_base}\n')
             if args == ['info', 'execution_root']:
                 return mock.Mock(stdout=f'{self.execution_root}\n')
+            if args == ['info', 'output_path', 'output_base', 'execution_root']:
+                stdout = (
+                    f'output_path: {self.output_path}\n'
+                    f'output_base: {self.output_base}\n'
+                    f'execution_root: {self.execution_root}\n'
+                )
+                return mock.Mock(stdout=stdout)
             raise AssertionError(f'Unhandled Bazel request: {args}')
 
         self.mock_run_bazel.side_effect = run_bazel_side_effect
@@ -344,6 +355,14 @@ class MergerTest(fake_filesystem_unittest.TestCase):
                 return mock.Mock(
                     stdout=f'{symlink_output_base}/execroot/_main\n'
                 )
+            if args == ['info', 'output_path', 'output_base', 'execution_root']:
+                stdout = (
+                    f'output_path: {symlink_output_base}'
+                    f'/execroot/_main/bazel-out\n'
+                    f'output_base: {symlink_output_base}\n'
+                    f'execution_root: {symlink_output_base}/execroot/_main\n'
+                )
+                return mock.Mock(stdout=stdout)
             raise AssertionError(f'Unhandled Bazel request: {args}')
 
         self.mock_run_bazel.side_effect = mock_run_bazel
@@ -747,6 +766,13 @@ class MergerTest(fake_filesystem_unittest.TestCase):
                 return mock.Mock(stdout=f'{self.output_base}\n')
             if args == ['info', 'execution_root']:
                 return mock.Mock(stdout=f'{self.execution_root}\n')
+            if args == ['info', 'output_path', 'output_base', 'execution_root']:
+                stdout = (
+                    f'output_path: {self.output_path}\n'
+                    f'output_base: {self.output_base}\n'
+                    f'execution_root: {self.execution_root}\n'
+                )
+                return mock.Mock(stdout=stdout)
 
             bep_path_arg = next(
                 arg
@@ -1564,6 +1590,39 @@ class MergerTest(fake_filesystem_unittest.TestCase):
         # EXPECTED BEHAVIOR: It should resolve to third_party/my_lib/foo.c
         self.assertEqual(data[0]['file'], 'third_party/my_lib/foo.c')
         self.assertEqual(data[0]['arguments'], ['-Ithird_party/my_lib/include'])
+
+
+class TestRunBazelStreaming(unittest.TestCase):
+    """Tests for _run_bazel streaming behavior."""
+
+    @mock.patch('pw_ide.merger.subprocess.Popen')
+    def test_run_bazel_streaming(self, mock_popen):
+        """Tests that _run_bazel streaming correctly filters progress lines."""
+        mock_process = mock.MagicMock()
+        mock_process.returncode = 0
+        mock_process.stdout = [
+            "INFO: Analyzed target...\n",
+            "[1 / 10] no actions running\n",
+            "INFO: Found 1 target...\n",
+            "[5 / 10] working...\n",
+            "Build completed successfully\n",
+        ]
+
+        mock_popen.return_value = mock_process
+
+        captured_output = io.StringIO()
+        with mock.patch('sys.stdout', captured_output):
+            # pylint: disable=protected-access
+            merger._run_bazel(['build', '//...'], Path('.'), stream=True)
+            # pylint: enable=protected-access
+
+        output = captured_output.getvalue()
+
+        self.assertIn('Generating compile commands', output)
+        self.assertIn('[1 / 10] no actions running', output)
+        self.assertIn('[5 / 10] working...', output)
+        self.assertNotIn('INFO: Analyzed target', output)
+        self.assertNotIn('Build completed successfully', output)
 
 
 if __name__ == '__main__':

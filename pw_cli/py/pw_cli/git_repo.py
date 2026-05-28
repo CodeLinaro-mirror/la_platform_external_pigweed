@@ -13,17 +13,22 @@
 # the License.
 """Helpful commands for working with a Git repository."""
 
+from __future__ import annotations
+
 from datetime import datetime
 import itertools
 import logging
+import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
-from typing import Collection, Iterable, Pattern
+import sys
+from typing import Collection, Iterable, NamedTuple, Pattern, Sequence
 
+from pw_cli.file_filter import FileFilter
 from pw_cli.plural import plural
-from pw_cli.tool_runner import ToolRunner
+from pw_cli.tool_runner import ToolRunner, BasicSubprocessRunner
 
 _LOG = logging.getLogger(__name__)
 
@@ -59,6 +64,11 @@ class _GitTool:
             raise GitError((str(s) for s in cmd), err, proc.returncode)
 
         return '' if not proc.stdout else proc.stdout.decode().strip()
+
+
+class RebaseInfo(NamedTuple):
+    onto: str
+    orig_head: str
 
 
 class GitRepo:
@@ -212,6 +222,35 @@ class GitRepo:
 
         return False
 
+    def is_in_rebase(self) -> bool:
+        """Returns True if the repository is in a rebase state.
+
+        This checks for the existence of `rebase-merge` or `rebase-apply`
+        directories in the Git directory.
+        """
+        git_dir = Path(self._git('rev-parse', '--absolute-git-dir'))
+
+        rebase_merge = git_dir / 'rebase-merge'
+        rebase_apply = git_dir / 'rebase-apply'
+
+        return rebase_merge.exists() or rebase_apply.exists()
+
+    def rebase_info(self) -> RebaseInfo | None:
+        """Returns information about the current rebase, or None."""
+        git_dir = Path(self._git('rev-parse', '--absolute-git-dir'))
+        rebase_merge = git_dir / 'rebase-merge'
+
+        if rebase_merge.exists():
+            onto_file = rebase_merge / 'onto'
+            orig_head_file = rebase_merge / 'orig-head'
+            if onto_file.exists() and orig_head_file.exists():
+                return RebaseInfo(
+                    onto=onto_file.read_text().strip(),
+                    orig_head=orig_head_file.read_text().strip(),
+                )
+
+        return None
+
     def root(self) -> Path:
         """The root file path of this Git repository.
 
@@ -252,7 +291,6 @@ class GitRepo:
                         module_dirs.remove(module_dir)
             else:
                 for module_dir in reversed(module_dirs):
-                    print(f'not regex: {exclude}')
                     if exclude == module_dir.relative_to(self._root).as_posix():
                         module_dirs.remove(module_dir)
 
@@ -319,6 +357,23 @@ class GitRepo:
             args += ['--short']
         args += [commit]
         return self._git(*args)
+
+    def name_rev(self, commit: str = 'HEAD') -> str:
+        """Returns a symbolic name for the commit or the hash if none."""
+        try:
+            return self._git(
+                'name-rev', '--no-undefined', '--name-only', commit
+            )
+        except GitError:
+            return self.commit_hash(commit)
+
+    def commit_count(self, commit_1: str, commit_2: str | None = None) -> int:
+        """Returns the number of commits between the specified commits.
+
+        If only one commit is specified, counts the commits reachable from it.
+        """
+        commits = commit_1 if commit_2 is None else f'{commit_1}..{commit_2}'
+        return int(self._git('rev-list', '--count', commits))
 
     def commit_change_id(self, commit: str = 'HEAD') -> str | None:
         """Returns the Gerrit Change-Id of the specified commit.
@@ -405,6 +460,52 @@ class GitRepo:
 
     def show(self, *args) -> str:
         return self._git('show', *args)
+
+    def modify(self) -> _MutableGitRepo:
+        """Returns a mutable view for performing modifying operations."""
+        return _MutableGitRepo(self._root, self._git)
+
+
+class _MutableGitRepo:
+    """Represents a Git repository that can be modified.
+
+    This class contains methods that modify the repository state, such as
+    rebasing or amending commits. It is created via `GitRepo.modify()`.
+    """
+
+    def __init__(self, root: Path, git: _GitTool) -> None:
+        self._root = root
+        self._git = git
+
+    def rebase_interactive(self, base: str) -> None:
+        """Starts an interactive rebase that edits all commits.
+
+        Args:
+            base: The commit or branch to rebase onto.
+        """
+        env = dict(os.environ)
+        script = "; ".join(
+            [
+                "import sys",
+                "import re",
+                "path = sys.argv[1]",
+                "c = open(path).read()",
+                'open(path, "w").write('
+                're.sub(r"^pick ", "edit ", c, flags=re.MULTILINE))',
+            ]
+        )
+        env['GIT_SEQUENCE_EDITOR'] = f"{sys.executable} -c '{script}'"
+
+        self._git('rebase', '-i', base, env=env)
+
+    def rebase_continue(self) -> None:
+        """Continues a rebase."""
+        self._git('rebase', '--continue')
+
+    def amend_commit_with_updated_files(self) -> None:
+        """Amends the HEAD commit with any pending changes."""
+        self._git('add', '-u')
+        self._git('commit', '--amend', '--no-edit')
 
 
 class GitRepoFinder:
@@ -646,3 +747,133 @@ def describe_git_pattern(
         return f'{msg} {constraints[0]}'
 
     return msg + ''.join(f'\n    - {line}' for line in constraints)
+
+
+class RepoFiles(NamedTuple):
+    paths: Sequence[Path]
+    modified_paths: Sequence[Path]
+
+
+def _process_pathspecs(
+    repos: Iterable[Path], pathspecs: Iterable[str], tool_runner: ToolRunner
+) -> dict[Path, list[str]]:
+    pathspecs_by_repo: dict[Path, list[str]] = {repo: [] for repo in repos}
+    repos_with_paths: set[Path] = set()
+
+    for pathspec in pathspecs:
+        if os.path.exists(pathspec):
+            try:
+                repo = find_git_repo(Path(pathspec), tool_runner).root()
+            except GitError:
+                repo = None
+
+            if repo not in pathspecs_by_repo:
+                raise ValueError(
+                    f'{pathspec} is not in a Git repository in this presubmit'
+                )
+
+            pathspecs_by_repo[repo].append(os.path.relpath(pathspec, repo))
+            repos_with_paths.add(repo)
+        else:
+            for patterns in pathspecs_by_repo.values():
+                patterns.append(pathspec)
+
+    if repos_with_paths:
+        for repo in set(pathspecs_by_repo) - repos_with_paths:
+            del pathspecs_by_repo[repo]
+
+    return pathspecs_by_repo
+
+
+def fetch_file_lists(
+    root: Path,
+    repo: Path,
+    pathspecs: Collection[str],
+    *,
+    file_filter: FileFilter = FileFilter(),
+    base: str | None = None,
+    tool_runner: ToolRunner = BasicSubprocessRunner(),
+) -> tuple[list[Path], list[Path]]:
+    """Returns lists of all files and modified files for the given repo.
+
+    Arguments:
+        root: The root directory of the project. Used to relativize paths
+            before applying the file_filter.
+        repo: The path to the Git repository to fetch files from.
+        pathspecs: Git pathspecs to limit the files returned.
+        file_filter: A filter to apply to the paths after they are fetched.
+        base: The Git commit or branch to compare against for modified files.
+        tool_runner: The runner used to execute Git commands.
+
+    Returns:
+        A tuple containing:
+            - A list of all files matching the pathspecs and filter.
+            - A list of modified files matching the pathspecs and filter.
+    """
+    git_repo = GitRepo(repo, tool_runner)
+
+    all_files_repo = git_repo.list_files(None, pathspecs)
+    all_files = [
+        p
+        for p in all_files_repo
+        if file_filter.matches(str(p.relative_to(root.resolve())))
+    ]
+
+    if base is None:
+        modified_files = all_files
+    else:
+        modified_files_repo = git_repo.list_files(base, pathspecs)
+        modified_files = [
+            p
+            for p in modified_files_repo
+            if file_filter.matches(str(p.relative_to(root.resolve())))
+        ]
+
+    return all_files, modified_files
+
+
+def collect_files(
+    repos: Iterable[Path],
+    pathspecs: Iterable[str],
+    *,
+    base: str | None = None,
+    file_filter: FileFilter = FileFilter(),
+    root: Path | None = None,
+    tool_runner: ToolRunner = BasicSubprocessRunner(),
+) -> RepoFiles:
+    """Collects files and modified files from multiple git repos.
+
+    Arguments:
+        repos: An iterable of paths to Git repositories to collect files from.
+        pathspecs: Git pathspecs to apply.
+        base: The Git commit or branch to compare against for modified files.
+        file_filter: A filter to apply to the collected files.
+        root: The root directory of the project. Defaults to Path.cwd() if
+            None. Used to relativize paths for the file_filter.
+        tool_runner: The runner used to execute Git commands.
+
+    Returns:
+        A RepoFiles named tuple containing the list of all paths and modified
+        paths.
+    """
+    if root is None:
+        root = Path.cwd()
+
+    pathspecs_by_repo = _process_pathspecs(repos, pathspecs, tool_runner)
+
+    all_files: list[Path] = []
+    modified_files: list[Path] = []
+
+    for repo, specs in pathspecs_by_repo.items():
+        repo_all, repo_modified = fetch_file_lists(
+            root,
+            repo,
+            specs,
+            file_filter=file_filter,
+            base=base,
+            tool_runner=tool_runner,
+        )
+        all_files.extend(repo_all)
+        modified_files.extend(repo_modified)
+
+    return RepoFiles(paths=all_files, modified_paths=modified_files)

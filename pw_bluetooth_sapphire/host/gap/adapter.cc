@@ -221,6 +221,18 @@ class AdapterImpl final : public Adapter {
       return adapter_->le_address_manager_->current_address();
     }
 
+    void DoCreateCig(iso::CigParams cig_params,
+                     std::vector<iso::CigCisParams> cis_params,
+                     iso::IsoGroupManager::CreateCigCompleteCallback callback,
+                     iso::IsoGroup::OnClosedCallback on_closed_callback,
+                     std::vector<PeerId> expected_peers) override {
+      adapter_->le_connection_manager_->CreateCig(std::move(cig_params),
+                                                  std::move(cis_params),
+                                                  std::move(callback),
+                                                  std::move(on_closed_callback),
+                                                  std::move(expected_peers));
+    }
+
     void register_address_changed_callback(fit::closure callback) override {
       auto cb = [addr_changed_cb = std::move(callback)](auto) {
         addr_changed_cb();
@@ -1630,9 +1642,8 @@ void AdapterImpl::InitializeStep4() {
   // Initialize the LE manager objects
   le_discovery_manager_ = std::make_unique<LowEnergyDiscoveryManager>(
       hci_le_scanner_.get(), &peer_cache_, packet_filter_config, dispatcher_);
-  le_discovery_manager_->set_active_scan_interval(
-      config_.le_active_scan_interval);
-  le_discovery_manager_->set_active_scan_window(config_.le_active_scan_window);
+  le_discovery_manager_->set_active_scan_parameters(
+      config_.le_active_scan_interval, config_.le_active_scan_window);
   le_discovery_manager_->AttachInspect(
       adapter_node_, kInspectLowEnergyDiscoveryManagerNodeName);
   le_discovery_manager_->set_peer_connectable_callback(
@@ -1929,6 +1940,14 @@ void AdapterImpl::OnLeAutoConnectRequest(Peer* peer) {
   PW_DCHECK(peer->le());
 
   PeerId peer_id = peer->identifier();
+
+  if (peer->le()->connected()) {
+    bt_log(DEBUG,
+           "gap",
+           "ignoring auto-connection (peer is already connected) (peer: %s)",
+           bt_str(peer_id));
+    return;
+  }
 
   if (!peer->le()->should_auto_connect()) {
     bt_log(DEBUG,

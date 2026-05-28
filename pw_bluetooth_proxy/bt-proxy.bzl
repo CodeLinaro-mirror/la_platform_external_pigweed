@@ -108,7 +108,6 @@ def pw_bluetooth_proxy_library(name, **kwargs):
             "public/pw_bluetooth_proxy/channel_proxy.h",
             "public/pw_bluetooth_proxy/l2cap_channel_manager_interface.h",
         ],
-        features = ["-conversion_warnings"],
         # LINT.ThenChange(BUILD.gn, CMakeLists.txt)
         # LINT.IfChange
         implementation_deps = [
@@ -138,10 +137,11 @@ def pw_bluetooth_proxy_library(name, **kwargs):
             "//pw_bluetooth:emboss_hci_h4",
             "//pw_bluetooth:emboss_l2cap_frames",
             "//pw_bytes",
+            "//pw_containers:dynamic_map",
+            "//pw_containers:dynamic_queue",
             "//pw_containers:flat_map",
             "//pw_containers:inline_queue",
             "//pw_containers:vector",
-            "//pw_containers:intrusive_map",
             "//pw_function",
             "//pw_multibuf:allocator",
             "//pw_multibuf:simple_allocator",
@@ -178,6 +178,7 @@ def pw_bluetooth_proxy_test(name, versioned_deps, **kwargs):
             "credit_based_flow_control_channel_proxy_test.cc",
             "credit_based_flow_control_tx_engine_test.cc",
             "credit_based_flow_control_rx_engine_test.cc",
+            "dynamic_credit_sharing_test.cc",
             "gatt_notify_test.cc",
             "gatt_notify_tx_engine_test.cc",
             "h4_packet_test.cc",
@@ -186,7 +187,6 @@ def pw_bluetooth_proxy_test(name, versioned_deps, **kwargs):
             "recombiner_test.cc",
             "utils_test.cc",
         ],
-        features = ["-conversion_warnings"],
         deps = [
             "//pw_allocator:testing",
             "//pw_assert:check",
@@ -194,6 +194,7 @@ def pw_bluetooth_proxy_test(name, versioned_deps, **kwargs):
             "//pw_bluetooth:emboss_hci_commands",
             "//pw_multibuf:from_span",
             "//pw_span:cast",
+            "//pw_thread:sleep",
         ] + versioned_deps,
         # LINT.ThenChange(BUILD.gn, CMakeLists.txt)
         **kwargs
@@ -220,7 +221,6 @@ def pw_bluetooth_proxy_test_utils(name, versioned_deps, **kwargs):
             "private/pw_bluetooth_proxy_private/test_utils.h",
         ],
         strip_include_prefix = "private",
-        features = ["-conversion_warnings"],
         deps = [
             "//pw_allocator:libc_allocator",
             "//pw_allocator:null_allocator",

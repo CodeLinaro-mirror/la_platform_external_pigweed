@@ -16,7 +16,7 @@
 
 use core::mem::size_of;
 
-use pw_status::{Error, Result, StatusCode};
+use pw_status::{Error, Result};
 use test_interrupts_codegen::{constants, handle};
 use userspace::syscall::Signals;
 use userspace::time::Instant;
@@ -38,7 +38,7 @@ fn read_expected_value(expected_value: u32) -> Result<()> {
 
     let received_value = u32::from_le_bytes(buffer);
     if received_value != expected_value {
-        pw_log::error!(
+        test_logger::step_failed!(
             "Interrupt count wrong value {} (expected {})",
             received_value as u32,
             expected_value as u32
@@ -66,20 +66,18 @@ fn test_interrupts() -> Result<()> {
 }
 
 #[entry]
-fn entry() -> ! {
-    pw_log::info!("🔄 RUNNING");
-    let ret = test_interrupts();
-
-    // Log that an error occurred so that the app that caused the shutdown is logged.
-    if ret.is_err() {
-        pw_log::error!("❌ FAILED: {}", ret.status_code() as u32);
-    } else {
-        pw_log::info!("✅ PASSED");
-    }
+fn entry() -> Result<()> {
+    test_logger::start("User Interrupts Test");
+    let ret = test_interrupts()
+        .inspect(|_| test_logger::passed("User Interrupts Test"))
+        .inspect_err(|e| {
+            test_logger::failed("User Interrupts Test");
+            test_logger::step_failed!("status code: {}", *e as u32);
+        });
 
     // Since this is written as a test, shut down with the return status from `main()`.
     let _ = syscall::debug_shutdown(ret);
-    loop {}
+    ret
 }
 
 #[panic_handler]

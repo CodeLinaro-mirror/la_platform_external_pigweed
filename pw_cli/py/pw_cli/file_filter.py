@@ -18,7 +18,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-from typing import Pattern, Iterable, Sequence
+from typing import Pattern, Iterable, Sequence, Collection
+
+
+def _str_as_value(val) -> Iterable:
+    yield from [val] if isinstance(val, str) else val
 
 
 class FileFilter:
@@ -31,44 +35,56 @@ class FileFilter:
     def __init__(
         self,
         *,
-        exclude: Iterable[Pattern | str] = (),
+        exclude: Iterable[Pattern[str] | str] = (),
         endswith: Iterable[str] = (),
-        name: Iterable[Pattern | str] = (),
+        name: Iterable[Pattern[str] | str] = (),
         suffix: Iterable[str] = (),
     ) -> None:
         """Creates a FileFilter with the provided filters.
 
+        If a string is passed to any of the filter arguments instead of an
+        iterable, it is treated as a single item.
+
         Args:
             endswith: True if the end of the path is equal to any of the passed
                       strings
-            exclude: If any of the passed regular expresion match return False.
+            exclude: If any of the passed regular expression match return False.
                      This overrides and other matches.
             name: Regexes to match with file names(pathlib.Path.name). True if
                   the resulting regex matches the entire file name.
             suffix: True if final suffix (as determined by pathlib.Path) is
                     matched by any of the passed str.
         """
-        self._exclude = tuple(re.compile(i) for i in exclude)
+        self._exclude = frozenset(re.compile(i) for i in _str_as_value(exclude))
+        self._endswith = frozenset(_str_as_value(endswith))
+        self._name = frozenset(re.compile(i) for i in _str_as_value(name))
+        self._suffix = frozenset(_str_as_value(suffix))
 
-        self._endswith = tuple(endswith)
-        self._name = tuple(re.compile(i) for i in name)
-        self._suffix = tuple(suffix)
+        self._key = (self._exclude, self._endswith, self._name, self._suffix)
 
     @property
-    def exclude(self) -> Sequence[Pattern[str]]:
+    def exclude(self) -> Collection[Pattern[str]]:
         return self._exclude
 
     @property
-    def endswith(self) -> Sequence[str]:
+    def endswith(self) -> Collection[str]:
         return self._endswith
 
     @property
-    def name(self) -> Sequence[Pattern[str]]:
+    def name(self) -> Collection[Pattern[str]]:
         return self._name
 
     @property
-    def suffix(self) -> Sequence[str]:
+    def suffix(self) -> Collection[str]:
         return self._suffix
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, FileFilter):
+            return NotImplemented
+        return self._key == other._key
+
+    def __hash__(self) -> int:
+        return hash(self._key)
 
     def matches(self, path: str | Path) -> bool:
         """Returns true if the path matches any filter but not an exclude.
@@ -77,22 +93,22 @@ class FileFilter:
         negative filter are considered to match.
 
         If 'path' is a Path object it is rendered as a posix path (i.e.
-        using "/" as the path seperator) before testing with 'exclude' and
+        using "/" as the path separator) before testing with 'exclude' and
         'endswith'.
         """
 
-        posix_path = Path(path).as_posix()
+        path = Path(path)
+        posix_path = path.as_posix()
         if any(exp.search(posix_path) for exp in self.exclude):
             return False
 
         # If there are no positive filters set, accept all paths.
         no_filters = not self.endswith and not self.name and not self.suffix
 
-        path_obj = Path(path)
         return (
             no_filters
-            or path_obj.suffix in self.suffix
-            or any(regex.fullmatch(path_obj.name) for regex in self.name)
+            or path.suffix in self.suffix
+            or any(regex.fullmatch(path.name) for regex in self.name)
             or any(posix_path.endswith(end) for end in self.endswith)
         )
 
@@ -108,23 +124,32 @@ class FileFilter:
         name: Iterable[Pattern | str] = (),
         suffix: Iterable[str] = (),
     ) -> FileFilter:
-        """Returns a new filter with the combined properties of its args."""
-        combined_exclude = [re.compile(i) for i in exclude]
-        combined_endswith = list(endswith)
-        combined_name = [re.compile(i) for i in name]
-        combined_suffix = list(suffix)
+        """Returns a new filter with the combined properties of its args.
 
-        for ff in [self] if file_filter is None else [self, file_filter]:
-            combined_exclude.extend(ff.exclude)
-            combined_endswith.extend(ff.endswith)
-            combined_name.extend(ff.name)
-            combined_suffix.extend(ff.suffix)
-
-        return FileFilter(
-            exclude=combined_exclude,
-            endswith=combined_endswith,
-            name=combined_name,
-            suffix=combined_suffix,
+        If a string is passed to any of the filter arguments instead of an
+        iterable, it is treated as a single item.
+        """
+        return type(self)(
+            exclude=[
+                *_str_as_value(exclude),
+                *self.exclude,
+                *(file_filter.exclude if file_filter else ()),
+            ],
+            endswith=[
+                *_str_as_value(endswith),
+                *self.endswith,
+                *(file_filter.endswith if file_filter else ()),
+            ],
+            name=[
+                *_str_as_value(name),
+                *self.name,
+                *(file_filter.name if file_filter else ()),
+            ],
+            suffix=[
+                *_str_as_value(suffix),
+                *self.suffix,
+                *(file_filter.suffix if file_filter else ()),
+            ],
         )
 
 

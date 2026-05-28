@@ -353,6 +353,12 @@
 /// [Home](../../pw_elf/docs.html)
 /// @endmaindocs
 
+/// @defgroup pw_enum pw_enum
+/// @brief Automatic versioned tokenized enum support.
+/// @maindocs
+/// [Home](../../pw_enum/docs.html)
+/// @endmaindocs
+
 /// @defgroup pw_function pw_function
 /// @brief Embedded-friendly `std::function`.
 /// @maindocs
@@ -400,6 +406,10 @@
 /// @maindocs
 /// [Home](../../pw_json/docs.html)
 /// @endmaindocs
+
+/// @defgroup pw_json_builder_api Builder API
+/// @ingroup pw_json
+/// @brief Serialize JSON into fixed-size buffers.
 
 /// @defgroup pw_kvs pw_kvs
 /// @brief Lightweight, persistent key-value store.
@@ -543,6 +553,14 @@
 /// @maindocs
 /// [Home](../../pw_preprocessor/docs.html)
 /// @endmaindocs
+
+/// @defgroup pw_preprocessor_compiler Compiler
+/// @ingroup pw_preprocessor_internal
+/// @brief Public compiler attributes and macros.
+
+/// @defgroup pw_preprocessor_internal Internal
+/// @ingroup pw_preprocessor
+/// @brief Internal implementation details.
 
 /// @defgroup pw_protobuf pw_protobuf
 /// @brief Expressive interface for encoding and decoding protocol buffers

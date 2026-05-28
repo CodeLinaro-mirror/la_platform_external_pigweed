@@ -14,25 +14,4 @@
 #pragma once
 
 #include "pw_multibuf/allocator.h"
-#include "pw_multibuf/config.h"
-
-#if PW_MULTIBUF_VERSION == 1
-
-#include "pw_multibuf/v1/allocator_async.h"
-
-namespace pw::multibuf {
-
-using v1::MultiBufAllocationFuture;
-using v1::MultiBufAllocatorAsync;
-
-}  // namespace pw::multibuf
-
-#elif PW_MULTIBUF_VERSION == 2
-
-// Not supported in v2.
-
-#else
-
-#error "Unsupported PW_MULTIBUF_VERSION"
-
-#endif  // PW_MULTIBUF_VERSION
+#include "pw_multibuf_backend/allocator_async.h"  // nogncheck

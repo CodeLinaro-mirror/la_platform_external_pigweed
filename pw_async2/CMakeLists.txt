@@ -77,7 +77,7 @@ pw_add_library(pw_async2 STATIC
     pw_sync.interrupt_spin_lock
     pw_sync.lock_annotations
     pw_tokenizer
-    pw_toolchain.no_destructor
+    pw_memory.no_destructor
     pw_third_party.fuchsia.stdcompat
   PRIVATE_DEPS
     pw_assert.check
@@ -268,6 +268,7 @@ pw_add_test(pw_async2.value_future_thread_test
     pw_thread.sleep
     pw_thread.test_thread_context
     pw_thread.thread
+    pw_thread.yield
 )
 
 pw_add_library(pw_async2.box INTERFACE
@@ -286,10 +287,34 @@ pw_add_test(pw_async2.box_test
   PRIVATE_DEPS
     pw_async2
     pw_async2.box
+    pw_async2.channel
     pw_async2.select
     pw_async2.testing
+    pw_async2.transform
     pw_async2.value_future
     pw_allocator.testing
+)
+
+pw_add_library(pw_async2.transform INTERFACE
+  HEADERS
+    public/pw_async2/transform.h
+  PUBLIC_DEPS
+    pw_async2
+    pw_async2.value_future
+  PUBLIC_INCLUDES
+    public
+)
+
+pw_add_test(pw_async2.transform_test
+  SOURCES
+    transform_test.cc
+  PRIVATE_DEPS
+    pw_async2.channel
+    pw_async2
+    pw_async2.select
+    pw_async2.testing
+    pw_async2.transform
+    pw_async2.value_future
 )
 
 # TODO: b/481069684 - Remove deprecated alias.
@@ -444,7 +469,7 @@ pw_add_library(pw_async2.time_provider STATIC
     pw_function
     pw_memory
     pw_sync.interrupt_spin_lock
-    pw_toolchain.no_destructor
+    pw_memory.no_destructor
   PUBLIC_INCLUDES
     public
 )
@@ -459,7 +484,7 @@ pw_add_library(pw_async2.system_time_provider STATIC
     pw_async2.time_provider
   PRIVATE_DEPS
     pw_chrono.system_timer
-    pw_toolchain.no_destructor
+    pw_memory.no_destructor
   PUBLIC_INCLUDES
     public
 )
@@ -584,6 +609,7 @@ pw_add_library(pw_async2.channel STATIC
     pw_numeric.checked_arithmetic
     pw_sync.interrupt_spin_lock
     pw_sync.timed_thread_notification
+    pw_third_party.fuchsia.stdcompat
   PUBLIC_INCLUDES
     public
 )

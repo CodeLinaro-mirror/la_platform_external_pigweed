@@ -31,7 +31,7 @@ impl TargetInterface for Target {
     const NAME: &'static str = "MPS2-AN505 Kernel Interrupts";
 
     fn main() -> ! {
-        let exit_status = match test_interrupts::main::<Arch>(TEST_IRQ) {
+        let exit_status = match test_interrupts::main::<Arch>(Arch, TEST_IRQ) {
             Ok(()) => EXIT_SUCCESS,
             Err(_e) => EXIT_FAILURE,
         };

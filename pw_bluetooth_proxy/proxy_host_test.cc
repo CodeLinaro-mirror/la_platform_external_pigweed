@@ -42,6 +42,7 @@
 #include "pw_log/log.h"
 #include "pw_multibuf/from_span.h"
 #include "pw_multibuf/multibuf.h"
+#include "pw_span/cast.h"
 #include "pw_span/span.h"
 #include "pw_status/status.h"
 #include "pw_sync/mutex.h"
@@ -1380,7 +1381,7 @@ TEST_F(NumberOfCompletedPacketsTest, HandlesUnusualEvents) {
                   emboss::EventCode::NUMBER_OF_COMPLETED_PACKETS);
 
         // Event should be unmodified.
-        for (int i = 0; i < 5; ++i) {
+        for (size_t i = 0; i < 5; ++i) {
           EXPECT_EQ(view.nocp_data()[i].connection_handle().Read(),
                     capture.connection_handles[i]);
           EXPECT_EQ(view.nocp_data()[i].num_completed_packets().Read(), 0);
@@ -2057,7 +2058,7 @@ TEST_F(ResetTest, HandleHciReset) {
 class MultiSendTest : public ProxyHostTest {};
 
 TEST_F(MultiSendTest, CanOccupyAllThenReuseEachBuffer) {
-  constexpr uint8_t kAclCredits = 255;
+  constexpr uint8_t kAclCredits = 20;
   struct {
     size_t sends_called = 0;
     // These are packets that have been sent towards controller, but not
@@ -2956,6 +2957,12 @@ TEST_F(BasicL2capChannelTest, MultithreadedWrite) {
       });
 
   allocator::test::AllocatorForTest<65536> allocator;
+  // Use libc allocators so msan can detect use after frees.
+  std::array<std::byte, 200 * 1024> packet_buffer{};
+  pw::multibuf::SimpleAllocator multibuf_allocator{
+      /*data_area=*/packet_buffer,
+      /*metadata_alloc=*/allocator::GetLibCAllocator()};
+
   ProxyHost proxy =
       ProxyHost(std::move(send_to_host_fn),
                 std::move(send_to_controller_fn),
@@ -2971,12 +2978,6 @@ TEST_F(BasicL2capChannelTest, MultithreadedWrite) {
   PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
       proxy, capture.kTestHandle, emboss::StatusCode::SUCCESS));
 
-  // Use libc allocators so msan can detect use after frees.
-  std::array<std::byte, 200 * 1024> packet_buffer{};
-  pw::multibuf::SimpleAllocator multibuf_allocator{
-      /*data_area=*/packet_buffer,
-      /*metadata_alloc=*/allocator::GetLibCAllocator()};
-
   struct ThreadCapture {
     BasicL2capChannel channel;
     multibuf::MultiBufAllocator& packet_allocator;
@@ -2987,10 +2988,10 @@ TEST_F(BasicL2capChannelTest, MultithreadedWrite) {
   pw::Vector<pw::Thread, kNumThreads> threads;
 
   for (unsigned int i = 0; i < kNumThreads; ++i) {
-    uint16_t local_cid = kBaseLocalCid + i;
+    uint16_t local_cid = static_cast<uint16_t>(kBaseLocalCid + i);
     // Each channel's remote cid has the thread index as its LSB. That is
     // used to track packet ordering per channel.
-    uint16_t remote_cid = kBaseRemoteCid + i;
+    uint16_t remote_cid = static_cast<uint16_t>(kBaseRemoteCid + i);
     // TODO: https://pwbug.dev/422222575 -  Move channel creation, close, and
     // destruction inside each thread once we have proper channel lifecycle
     // locking.
@@ -4176,28 +4177,30 @@ TEST_F(ProxyHostConnectionEventTest, HciDisconnectionAlertsListeners) {
   };
 
   for (size_t i = 0; i < 3; ++i) {
-    PW_TEST_EXPECT_OK(SendL2capConnectionReq(proxy,
-                                             Direction::kFromController,
-                                             i == 1 ? Handle2 : Handle1,
-                                             kStartSourceCid + i,
-                                             kPsm));
+    PW_TEST_EXPECT_OK(
+        SendL2capConnectionReq(proxy,
+                               Direction::kFromController,
+                               i == 1 ? Handle2 : Handle1,
+                               static_cast<uint16_t>(kStartSourceCid + i),
+                               kPsm));
     PW_TEST_EXPECT_OK(SendL2capConnectionRsp(
         proxy,
         Direction::kFromHost,
         i == 1 ? Handle2 : Handle1,
-        kStartSourceCid + i,
-        kStartDestinationCid + i,
+        static_cast<uint16_t>(kStartSourceCid + i),
+        static_cast<uint16_t>(kStartDestinationCid + i),
         emboss::L2capConnectionRspResultCode::SUCCESSFUL));
-    PW_TEST_EXPECT_OK(SendL2capConfigureReq(proxy,
-                                            Direction::kFromController,
-                                            i == 1 ? Handle2 : Handle1,
-                                            kStartDestinationCid + i,
-                                            l2cap_options));
+    PW_TEST_EXPECT_OK(
+        SendL2capConfigureReq(proxy,
+                              Direction::kFromController,
+                              i == 1 ? Handle2 : Handle1,
+                              static_cast<uint16_t>(kStartDestinationCid + i),
+                              l2cap_options));
     PW_TEST_EXPECT_OK(
         SendL2capConfigureRsp(proxy,
                               Direction::kFromHost,
                               i == 1 ? Handle2 : Handle1,
-                              kStartSourceCid + i,
+                              static_cast<uint16_t>(kStartSourceCid + i),
                               emboss::L2capConfigurationResult::SUCCESS));
   }
 
@@ -4684,7 +4687,7 @@ TEST_F(AclFragTest, ChannelHasNoRxAllocator) {
       hci_cont{};
 
   struct {
-    int to_host_called = 0;
+    size_t to_host_called = 0;
     std::array<H4PacketWithHci, 2> h4s;
   } capture{.h4s = {H4PacketWithHci{emboss::H4PacketType::ACL_DATA, hci_first},
                     H4PacketWithHci{emboss::H4PacketType::ACL_DATA, hci_cont}}};
@@ -4748,7 +4751,7 @@ TEST_F(AclFragTest, ChannelHasNoRxAllocator) {
     // ACL fragment should be delivered to host since channel can't
     // recombine. An error should be logged also, but we don't have way in
     // Pigweed to test that here.
-    EXPECT_EQ(capture.to_host_called, 1);
+    EXPECT_EQ(capture.to_host_called, 1u);
     ExpectClientReceivedPayloadsAndClear({});
   }
 
@@ -4778,7 +4781,7 @@ TEST_F(AclFragTest, ChannelHasNoRxAllocator) {
     // ACL fragment should be delivered to host since channel can't recombine.
     // The fact there were two fragments also verifies that recombination didn't
     // happen.
-    EXPECT_EQ(capture.to_host_called, 2);
+    EXPECT_EQ(capture.to_host_called, 2u);
     ExpectClientReceivedPayloadsAndClear({});
   }
 }
@@ -4950,6 +4953,251 @@ TEST_F(AclFragTest, UnhandledRecombinedPdu) {
     // Channel received the PDU, but rejected it.
     EXPECT_EQ(capture.channel_pdus_received, 1);
   }
+}
+
+TEST_F(AclFragTest, RecombineMaxValidSizePdu) {
+  // L2CAP Basic Header is 4 bytes.
+  // We want total L2CAP frame to be 2048 bytes (the proxy limit).
+  // So L2CAP payload is 2044 bytes.
+  constexpr uint32_t kL2capPayloadSize = 2044;
+  constexpr uint32_t kFirstFragmentPayloadSize = 100;
+  constexpr uint32_t kSecondFragmentPayloadSize =
+      kL2capPayloadSize - kFirstFragmentPayloadSize;
+
+  // Create a custom allocator with enough memory for the 2048-byte recombined
+  // buffer. Needs to hold at least kH4AclHeaderSize (5) + 2048 = 2053 bytes.
+  // We'll allocate 16384 bytes to be safe.
+  std::array<std::byte, 16384> recombine_buffer_storage;
+  pw::multibuf::SimpleAllocator recombine_allocator{
+      recombine_buffer_storage, allocator::GetLibCAllocator()};
+
+  // Pre-allocate the expected H4 packet that the proxy will output.
+  // Size will be 1 (H4 indicator) + 4 (ACL header) + 4 (L2CAP header) +
+  // kL2capPayloadSize = 2053 bytes.
+  constexpr size_t kExpectedH4Size =
+      1 + emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+      emboss::BasicL2capHeader::IntrinsicSizeInBytes() + kL2capPayloadSize;
+  std::array<uint8_t, kExpectedH4Size> expected_h4;
+  {
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(
+            pw::span(expected_h4).subspan(1));
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::FIRST_FLUSHABLE);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() + kL2capPayloadSize);
+
+    emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+        acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+    bframe.pdu_length().Write(kL2capPayloadSize);
+    bframe.channel_id().Write(kLocalCid);
+    // Fill payload with some recognizable pattern, e.g., 0xA5.
+    std::fill(bframe.payload().BackingStorage().begin(),
+              bframe.payload().BackingStorage().end(),
+              0xA5);
+  }
+
+  struct {
+    int channel_pdus_received = 0;
+    int to_host_acls = 0;
+    pw::span<const uint8_t> expected_h4;
+  } capture;
+  capture.expected_h4 = expected_h4;
+
+  pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
+      [&capture](H4PacketWithHci&& packet) {
+        if (packet.GetH4Type() == emboss::H4PacketType::EVENT) {
+          return;
+        }
+        ++capture.to_host_acls;
+        EXPECT_EQ(packet.GetH4Type(), emboss::H4PacketType::ACL_DATA);
+
+        // Verify size.
+        ASSERT_EQ(packet.GetHciSpan().size() + 1, capture.expected_h4.size());
+
+        // Verify contents.
+        auto expected_hci = capture.expected_h4.subspan(1);
+        EXPECT_TRUE(std::equal(packet.GetHciSpan().begin(),
+                               packet.GetHciSpan().end(),
+                               expected_hci.begin(),
+                               expected_hci.end()));
+      });
+  pw::Function<void(H4PacketWithH4 && packet)>&& send_to_controller_fn(
+      [](H4PacketWithH4&&) {});
+  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
+                              std::move(send_to_controller_fn),
+                              /*le_acl_credits_to_reserve=*/0,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+
+  PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(
+      proxy, /*num_credits_to_reserve=*/0));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(capture.to_host_acls, 0);
+
+  BasicL2capChannel channel = BuildBasicL2capChannel(
+      proxy,
+      BasicL2capParameters{
+          .rx_multibuf_allocator = &recombine_allocator,
+          .handle = kHandle,
+          .local_cid = kLocalCid,
+          .payload_from_controller_fn =
+              [&capture](multibuf::MultiBuf&& buffer) {
+                capture.channel_pdus_received++;
+                // Return unhandled to trigger forwarding
+                return multibuf::MultiBuf(std::move(buffer));
+              },
+      });
+
+  // Construct and send fragment 1.
+  {
+    constexpr size_t kFirstFragmentHciSize =
+        emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kFirstFragmentPayloadSize;
+    std::array<uint8_t, kFirstFragmentHciSize> hci_first;
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_first);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::FIRST_NON_FLUSHABLE);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kFirstFragmentPayloadSize);
+
+    emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+        acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+    bframe.pdu_length().Write(
+        kL2capPayloadSize);  // The TOTAL payload size is 2044.
+    bframe.channel_id().Write(kLocalCid);
+    std::fill(bframe.payload().BackingStorage().begin(),
+              bframe.payload().BackingStorage().end(),
+              0xA5);
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_first};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    EXPECT_EQ(capture.to_host_acls, 0);
+    EXPECT_EQ(capture.channel_pdus_received, 0);
+  }
+
+  // Construct and send fragment 2 (continuing fragment).
+  {
+    constexpr size_t kSecondFragmentHciSize =
+        emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+        kSecondFragmentPayloadSize;
+    std::array<uint8_t, kSecondFragmentHciSize> hci_cont;
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_cont);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::CONTINUING_FRAGMENT);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(kSecondFragmentPayloadSize);
+
+    std::fill(acl->payload().BackingStorage().begin(),
+              acl->payload().BackingStorage().end(),
+              0xA5);
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_cont};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    // Recombined ACL packet should be delivered to host since channel rejected
+    // it.
+    EXPECT_EQ(capture.to_host_acls, 1);
+    // Channel received the PDU, but rejected it.
+    EXPECT_EQ(capture.channel_pdus_received, 1);
+  }
+}
+
+TEST_F(AclFragTest, PassThroughLargePdu) {
+  // L2CAP Basic Header is 4 bytes.
+  // We want total L2CAP frame to be 2049 bytes (which exceeds the 2048-byte
+  // proxy limit). So L2CAP payload is 2045 bytes.
+  constexpr uint32_t kL2capPayloadSize = 2045;
+  constexpr uint32_t kFirstFragmentPayloadSize = 100;
+  constexpr uint32_t kSecondFragmentPayloadSize =
+      kL2capPayloadSize - kFirstFragmentPayloadSize;
+
+  ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
+
+  BasicL2capChannel channel = GetL2capChannel(proxy);
+
+  // Construct and send fragment 1.
+  {
+    constexpr size_t kFirstFragmentHciSize =
+        emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kFirstFragmentPayloadSize;
+    std::array<uint8_t, kFirstFragmentHciSize> hci_first;
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_first);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::FIRST_NON_FLUSHABLE);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kFirstFragmentPayloadSize);
+
+    emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+        acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+    bframe.pdu_length().Write(
+        kL2capPayloadSize);  // The TOTAL payload size is 2045.
+    bframe.channel_id().Write(kLocalCid);
+    std::fill(bframe.payload().BackingStorage().begin(),
+              bframe.payload().BackingStorage().end(),
+              0xA5);
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_first};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    // First fragment should be passed through to host.
+    EXPECT_EQ(packets_sent_to_host_, 2);
+  }
+
+  // Construct and send fragment 2 (continuing fragment).
+  {
+    constexpr size_t kSecondFragmentHciSize =
+        emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+        kSecondFragmentPayloadSize;
+    std::array<uint8_t, kSecondFragmentHciSize> hci_cont;
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_cont);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::CONTINUING_FRAGMENT);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(kSecondFragmentPayloadSize);
+
+    std::fill(acl->payload().BackingStorage().begin(),
+              acl->payload().BackingStorage().end(),
+              0xA5);
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_cont};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    // Second fragment should also be passed through to host.
+    EXPECT_EQ(packets_sent_to_host_, 3);
+  }
+
+  // Channel should NOT have received anything.
+  ExpectClientReceivedPayloadsAndClear({});
 }
 
 TEST_F(AclFragTest, RecombinationWorksWithSplitPayloads) {

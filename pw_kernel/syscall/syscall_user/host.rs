@@ -12,7 +12,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 use pw_status::Result;
-use syscall_defs::{Signals, SysCallInterface, WaitReturn};
+use syscall_defs::{ExitStatus, Signals, SysCallInterface, WaitReturn};
 
 pub struct SysCall {}
 
@@ -96,13 +96,19 @@ impl SysCallInterface for SysCall {
     }
 
     #[inline(always)]
-    fn thread_terminate(_handle: u32) -> Result<()> {
+    fn task_terminate(_handle: u32) -> Result<()> {
         Err(pw_status::Error::Unimplemented)
     }
 
     #[inline(always)]
-    fn thread_join(_handle: u32) -> Result<()> {
+    fn task_join(_handle: u32) -> Result<ExitStatus> {
         Err(pw_status::Error::Unimplemented)
+    }
+
+    #[inline(always)]
+    #[expect(clippy::unimplemented)]
+    fn thread_exit(_exit_code: u32) -> ! {
+        unimplemented!();
     }
 
     #[inline(always)]
@@ -111,13 +117,9 @@ impl SysCallInterface for SysCall {
     }
 
     #[inline(always)]
-    fn process_terminate(_handle: u32) -> Result<()> {
-        Err(pw_status::Error::Unimplemented)
-    }
-
-    #[inline(always)]
-    fn process_join(_handle: u32) -> Result<()> {
-        Err(pw_status::Error::Unimplemented)
+    #[allow(clippy::unimplemented)]
+    fn process_exit(_exit_code: u32) -> ! {
+        unimplemented!()
     }
 
     #[inline(always)]

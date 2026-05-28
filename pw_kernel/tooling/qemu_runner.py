@@ -93,6 +93,11 @@ def _parse_args():
         nargs='*',
         help='Extra arguments to pass to qemu',
     )
+    parser.add_argument(
+        '--uart-tcp-port',
+        type=int,
+        help='Expose serial port over local TCP socket on this port',
+    )
     return parser.parse_args()
 
 
@@ -155,7 +160,11 @@ def _main(args) -> int:
         "none",
         "-nographic",
         "-serial",
-        "mon:stdio",
+        (
+            f"tcp:127.0.0.1:{args.uart_tcp_port},server,wait"
+            if args.uart_tcp_port
+            else "mon:stdio"
+        ),
         "-kernel",
         args.image,
     ]

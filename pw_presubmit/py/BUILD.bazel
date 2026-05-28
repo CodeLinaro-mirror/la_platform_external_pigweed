@@ -30,14 +30,13 @@ pw_py_library(
         "pw_presubmit/private/check.py",
         "pw_presubmit/private/events.py",
         "pw_presubmit/private/result.py",
+        "pw_presubmit/private/step.py",
         "pw_presubmit/private/tools.py",
     ],
     imports = ["."],
     visibility = ["//visibility:private"],
     deps = [
-        "//pw_cli/py:color",
-        "//pw_cli/py:file_filter",
-        "//pw_cli/py:plural",
+        "//pw_cli/py",
     ],
 )
 
@@ -63,10 +62,11 @@ pw_py_library(
         "pw_presubmit/ninja_parser.py",
         "pw_presubmit/npm_presubmit.py",
         "pw_presubmit/owners_checks.py",
-        "pw_presubmit/pigweed_local_presubmit.py",
-        "pw_presubmit/pigweed_presubmit.py",
         "pw_presubmit/presubmit.py",
         "pw_presubmit/presubmit_context.py",
+        "pw_presubmit/private/build_common.py",
+        "pw_presubmit/private/orchestrator.py",
+        "pw_presubmit/private/v2_cli.py",
         "pw_presubmit/pw_internal_namespace.py",
         "pw_presubmit/python_checks.py",
         "pw_presubmit/repo.py",
@@ -75,22 +75,57 @@ pw_py_library(
         "pw_presubmit/todo_check.py",
         "pw_presubmit/tools.py",
         "pw_presubmit/upstream_checks.py",
+        "pw_presubmit/v2.py",
     ],
     imports = ["."],
-    # TODO: b/433321728 - Imports private parts of pw_env_setup.
-    tags = [
-        "nomypy",
-        "nopylint",
-    ],
     deps = [
         ":core",
         ":format_core",
         "//pw_build/py:pw_build",
-        "//pw_cli/py:pw_cli",
+        "//pw_build/py:pw_project_builder",
+        "//pw_cli/py",
         "//pw_config_loader/py:pw_config_loader",
         "//pw_env_setup/py:pw_env_setup",
-        "//pw_package/py:pw_package",
         "@rules_python//python/runfiles",
+    ],
+)
+
+# Use a separate library to isolate the pw_package and transitive
+# pw_env_setup_private deps, which are not supported in the Bazel build.
+pw_py_library(
+    name = "build_with_pw_package",
+    srcs = ["pw_presubmit/build_with_pw_package.py"],
+    imports = ["."],
+    deps = [
+        ":pw_presubmit",
+        "//pw_package/py:pw_package",
+    ],
+)
+
+pw_py_library(
+    name = "pigweed_presubmit",
+    srcs = ["pw_presubmit/pigweed_presubmit.py"],
+    imports = ["."],
+    visibility = ["//pw_build/py:__pkg__"],
+    deps = [
+        ":build_with_pw_package",
+        ":core",
+        ":pw_presubmit",
+        ":upstream_programs",
+        "//pw_cli/py",
+        "//pw_env_setup/py:pw_env_setup_private",
+        "//pw_package/py:pw_package",
+    ],
+)
+
+pw_py_library(
+    name = "upstream_programs",
+    srcs = ["pw_presubmit/private/upstream_programs.py"],
+    imports = ["."],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":formatters",
+        ":pw_presubmit",
     ],
 )
 
@@ -125,7 +160,7 @@ pw_py_library(
     imports = ["."],
     visibility = ["//visibility:private"],
     deps = [
-        "//pw_cli/py:pw_cli",
+        "//pw_cli/py",
         "//pw_config_loader/py:pw_config_loader",
     ],
 )
@@ -426,11 +461,15 @@ write_file(
 
 pw_py_library(
     name = "formatters",
-    srcs = ["pw_presubmit/format/formatters.py"],
+    srcs = [
+        "pw_presubmit/format/formatters.py",
+        "pw_presubmit/format/step.py",
+    ],
     data = [
         ":disabled_formatters",
     ],
     deps = [
+        ":core",
         ":format_core",
         "//pw_build/py:pw_build",
     ] + select({
@@ -474,9 +513,12 @@ pw_py_binary(
 
 pw_py_binary(
     name = "local_presubmit",
-    srcs = ["pw_presubmit/pigweed_local_presubmit.py"],
-    main = "pw_presubmit/pigweed_local_presubmit.py",
-    deps = [":pw_presubmit"],
+    srcs = ["pigweed_local_presubmit.py"],
+    main = "pigweed_local_presubmit.py",
+    deps = [
+        ":pw_presubmit",
+        ":upstream_programs",
+    ],
 )
 
 pw_py_binary(
@@ -569,6 +611,16 @@ pw_py_test(
 )
 
 pw_py_test(
+    name = "format_step_test",
+    srcs = ["format_step_test.py"],
+    deps = [
+        ":formatters",
+        ":pw_presubmit",
+        ":upstream_programs",
+    ],
+)
+
+pw_py_test(
     name = "gitmodules_test",
     srcs = ["gitmodules_test.py"],
     # TODO: b/314139942 - Requires git on the path.
@@ -621,6 +673,39 @@ pw_py_test(
 pw_py_test(
     name = "presubmit_test",
     srcs = ["presubmit_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
+    name = "step_test",
+    srcs = ["step_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
+    name = "orchestrator_test",
+    srcs = ["orchestrator_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
+    name = "v2_cli_test",
+    srcs = ["v2_cli_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
+    name = "examples_test",
+    srcs = ["examples.py"],
+    main = "examples.py",
     deps = [
         ":pw_presubmit",
     ],
@@ -714,6 +799,14 @@ pw_py_test(
 )
 
 pw_py_test(
+    name = "upstream_checks_test",
+    srcs = ["upstream_checks_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
     name = "tools_test",
     srcs = ["tools_test.py"],
     deps = [
@@ -728,4 +821,10 @@ native_binary(
     src = ":format",
     args = ["--check"],
     tags = ["manual"],
+)
+
+filegroup(
+    name = "examples",
+    srcs = ["examples.py"],
+    visibility = ["//pw_presubmit:__subpackages__"],
 )

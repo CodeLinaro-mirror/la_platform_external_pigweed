@@ -40,10 +40,10 @@ namespace pw::protobuf {
 
 using internal::VarintType;
 
-Status StreamEncoder::DoWriteNestedMessage(
+Status StreamEncoder::WriteNestedMessage(
     uint32_t field_number,
-    AnyMessageWriter const& write_message,
-    bool write_when_empty) {
+    FunctionRef<Status(StreamEncoder&)> write_message,
+    EmptyEncoderBehavior empty_encoder_behavior) {
   PW_CHECK(!nested_encoder_open());
   PW_TRY(status_);
 
@@ -69,7 +69,18 @@ Status StreamEncoder::DoWriteNestedMessage(
   // Now we know the exact size of the submessage.
   const size_t num_bytes = count_stream.bytes_written();
 
-  if (num_bytes > 0 || write_when_empty) {
+  if (num_bytes > 0 ||
+      empty_encoder_behavior == EmptyEncoderBehavior::kWriteFieldNumber) {
+    const Result<size_t> field_size =
+        SizeOfField(field_number, WireType::kDelimited, num_bytes);
+    status_.Update(field_size.status());
+    PW_TRY(status_);
+
+    if (field_size.value() > writer_.ConservativeWriteLimit()) {
+      status_ = Status::ResourceExhausted();
+      return status_;
+    }
+
     // With the field size known, we can write the header.
     status_ = WriteLengthDelimitedKeyAndLengthPrefix(
         field_number, num_bytes, writer_);
@@ -210,7 +221,7 @@ Status StreamEncoder::WriteLengthDelimitedField(uint32_t field_number,
 Status StreamEncoder::WriteLengthDelimitedFieldFromCallback(
     uint32_t field_number,
     size_t num_bytes,
-    const Function<Status(stream::Writer&)>& write_func) {
+    FunctionRef<Status(stream::Writer&)> write_func) {
   if (num_bytes == 0) {
     return OkStatus();
   }
@@ -298,7 +309,7 @@ Status StreamEncoder::WritePackedFixed(uint32_t field_number,
     // Allocates 8 bytes so both 4-byte and 8-byte types can be encoded as
     // little-endian for serialization.
     std::array<std::byte, sizeof(uint64_t)> data;
-    if (endian::native == endian::little) {
+    if constexpr (endian::native == endian::little) {
       std::copy(val_start, val_start + element_size, std::begin(data));
     } else {
       std::reverse_copy(val_start, val_start + element_size, std::begin(data));

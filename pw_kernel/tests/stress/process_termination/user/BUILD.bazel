@@ -25,27 +25,27 @@ rust_app(
     visibility = ["//visibility:public"],
     deps = [
         "//pw_kernel/lib/time",
+        "//pw_kernel/lib/unittest:test_logger",
         "//pw_kernel/syscall:syscall_user",
         "//pw_kernel/userspace",
-        "//pw_log/rust:pw_log",
         "//pw_status/rust:pw_status",
     ],
 )
 
 rust_app(
-    name = "extra",
+    name = "forced_exit",
     srcs = [
-        "extra.rs",
+        "forced_exit.rs",
     ],
-    codegen_crate_name = "extra_codegen",
+    codegen_crate_name = "forced_exit_codegen",
     edition = "2024",
     system_config = "//pw_kernel/target:system_config_file",
     tags = ["kernel"],
     visibility = ["//visibility:public"],
     deps = [
+        "//pw_kernel/lib/unittest:test_logger",
         "//pw_kernel/syscall:syscall_user",
         "//pw_kernel/userspace",
-        "//pw_log/rust:pw_log",
         "//pw_status/rust:pw_status",
     ],
 )

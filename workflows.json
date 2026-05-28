@@ -26,6 +26,19 @@
         "--config=k_host"
       ],
       "env": {}
+    },
+    {
+      "name": "k_adventure_config",
+      "description": "Kernel adventure example config",
+      "build_type": "bazel",
+      "args": [
+        "--config=host"
+      ],
+      "env": {},
+      "driver_options": {
+        "@type": "pw.build.proto.BazelDriverOptions",
+        "project_working_subdir": "pw_kernel/examples/adventure"
+      }
     }
   ],
   "output_specs": [],
@@ -278,6 +291,20 @@
       ]
     },
     {
+      "name": "rpc_dynamic_allocation",
+      "build_config": {
+        "name": "rpc_dynamic_allocation_config",
+        "description": "RPC dynamic allocation enabled",
+        "build_type": "bazel",
+        "args": [
+          "--//pw_rpc:config_override=//pw_rpc:dynamic_allocation_config"
+        ]
+      },
+      "targets": [
+        "//pw_rpc/..."
+      ]
+    },
+    {
       "name": "grpc",
       "build_config": {
         "name": "grpc_config",
@@ -443,6 +470,13 @@
       ]
     },
     {
+      "name": "k_adventure",
+      "use_config": "k_adventure_config",
+      "targets": [
+        "//..."
+      ]
+    },
+    {
       "name": "clang_tidy",
       "build_config": {
         "name": "clang_tidy_config",
@@ -585,8 +619,8 @@
       "target": "//pw_module/py:module"
     },
     {
-      "name": "pw_presubmit_checks",
-      "description": "Run checks that use the pw_presubmit framework",
+      "name": "presubmit",
+      "description": "Quick presubmit for validating code changes locally",
       "use_config": "bazel_default",
       "target": "@pigweed//:presubmit",
       "type": "ANALYZER"
@@ -639,14 +673,6 @@
   ],
   "groups": [
     {
-      "name": "presubmit",
-      "description": "Quick presubmit for validating code changes locally",
-      "analyzers": [
-        "format",
-        "pw_presubmit_checks"
-      ]
-    },
-    {
       "name": "default",
       "description": "Common builds/configurations",
       "groups": [
@@ -668,6 +694,7 @@
       "description": "RPC-specific tests",
       "builds": [
         "rpc_callback",
+        "rpc_dynamic_allocation",
         "grpc"
       ]
     },
@@ -743,6 +770,7 @@
         "k_doctest",
         "k_qemu_mps2_an505",
         "k_qemu_virt_riscv32",
+        "k_adventure",
         "k_rp2350",
         "k_host_lint",
         "k_qemu_mps2_an505_lint",
@@ -815,6 +843,11 @@
       "builds": [
         "ubsan_googletest"
       ]
+    },
+    {
+      "name": "sandbox",
+      "description": "Place for sandbox steps",
+      "builds": []
     }
   ]
 }

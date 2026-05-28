@@ -15,7 +15,9 @@
 use core::arch::naked_asm;
 
 use pw_status::Result;
-use syscall_defs::{Signals, SysCallId, SysCallInterface, SysCallReturnValue, WaitReturn};
+use syscall_defs::{
+    ExitStatus, Signals, SysCallId, SysCallInterface, SysCallReturnValue, WaitReturn,
+};
 
 pub struct SysCall {}
 
@@ -207,11 +209,11 @@ syscall_veneer!(DebugTriggerInterrupt, 1, debug_trigger_interrupt(irq: u32));
 syscall_veneer!(DebugClockNow, 0, debug_clock_now());
 
 syscall_veneer!(ThreadStart, 3, thread_start(handle: u32, initial_pc: usize, initial_sp: usize));
-syscall_veneer!(ThreadTerminate, 1, thread_terminate(handle: u32));
-syscall_veneer!(ThreadJoin, 1, thread_join(handle: u32));
+syscall_veneer!(TaskTerminate, 1, task_terminate(handle: u32));
+syscall_veneer!(TaskJoin, 1, task_join(handle: u32));
+syscall_veneer!(ThreadExit, 1, thread_exit(exit_code: u32));
 syscall_veneer!(ProcessStart, 1, process_start(handle: u32));
-syscall_veneer!(ProcessTerminate, 1, process_terminate(handle: u32));
-syscall_veneer!(ProcessJoin, 1, process_join(handle: u32));
+syscall_veneer!(ProcessExit, 1, process_exit(exit_code: u32));
 
 impl SysCallInterface for SysCall {
     #[inline(always)]
@@ -302,13 +304,23 @@ impl SysCallInterface for SysCall {
     }
 
     #[inline(always)]
-    fn thread_terminate(handle: u32) -> Result<()> {
-        SysCallReturnValue::from(unsafe { thread_terminate(handle) }).into()
+    fn task_terminate(handle: u32) -> Result<()> {
+        SysCallReturnValue::from(unsafe { task_terminate(handle) }).into()
     }
 
     #[inline(always)]
-    fn thread_join(handle: u32) -> Result<()> {
-        SysCallReturnValue::from(unsafe { thread_join(handle) }).into()
+    fn task_join(handle: u32) -> Result<ExitStatus> {
+        let ret = SysCallReturnValue::from(unsafe { task_join(handle) });
+        // SAFETY: The kernel guarantees that if the syscall succeeds, the return value
+        // corresponds to either a valid ExitStatus or a valid Error.
+        unsafe { ExitStatus::from_raw(ret) }
+    }
+
+    #[inline(always)]
+    fn thread_exit(exit_code: u32) -> ! {
+        let _ = unsafe { thread_exit(exit_code) };
+        // SAFETY: `thread_exit` will never return per the contract of the syscall.
+        unsafe { core::hint::unreachable_unchecked() }
     }
 
     #[inline(always)]
@@ -317,13 +329,10 @@ impl SysCallInterface for SysCall {
     }
 
     #[inline(always)]
-    fn process_terminate(handle: u32) -> Result<()> {
-        SysCallReturnValue::from(unsafe { process_terminate(handle) }).into()
-    }
-
-    #[inline(always)]
-    fn process_join(handle: u32) -> Result<()> {
-        SysCallReturnValue::from(unsafe { process_join(handle) }).into()
+    fn process_exit(exit_code: u32) -> ! {
+        let _ = unsafe { process_exit(exit_code) };
+        // SAFETY: `process_exit` will never return per the contract of the syscall.
+        unsafe { core::hint::unreachable_unchecked() }
     }
 
     #[inline(always)]

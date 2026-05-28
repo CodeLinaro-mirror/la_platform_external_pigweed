@@ -14,6 +14,9 @@
     ],
     "size": "400 to 1800 bytes"
   },
+  "pw_allocator_zephyr": {
+    "status": "stable"
+  },
   "pw_analog": {
     "tagline": "Analog-to-digital converter libraries and utilities",
     "status": "stable",
@@ -386,6 +389,13 @@
   "pw_elf": {
     "tagline": "ELF file support",
     "status": "experimental",
+    "languages": [
+      "C++"
+    ]
+  },
+  "pw_enum": {
+    "tagline": "Rich enum support",
+    "status": "unstable",
     "languages": [
       "C++"
     ]

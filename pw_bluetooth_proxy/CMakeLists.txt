@@ -15,6 +15,7 @@
 include($ENV{PW_ROOT}/pw_build/pigweed.cmake)
 include($ENV{PW_ROOT}/pw_thread/backend.cmake)
 include($ENV{PW_ROOT}/third_party/emboss/emboss.cmake)
+include($ENV{PW_ROOT}/pw_bluetooth_proxy/backend.cmake)
 
 add_subdirectory(hci)
 
@@ -41,6 +42,27 @@ pw_add_library(pw_bluetooth_proxy.config INTERFACE
     public
   PUBLIC_DEPS
     ${pw_bluetooth_proxy_CONFIG}
+)
+
+pw_add_library(pw_bluetooth_proxy.system_clock_backend INTERFACE
+  HEADERS
+    public_overrides/system_clock_backend/pw_bluetooth_proxy_backend/clock.h
+  PUBLIC_INCLUDES
+    public_overrides/system_clock_backend
+  PUBLIC_DEPS
+    pw_chrono.system_clock
+    pw_async2.system_time_provider
+)
+
+pw_add_facade(pw_bluetooth_proxy.clock INTERFACE
+  BACKEND
+    pw_bluetooth_proxy.clock_BACKEND
+  HEADERS
+    public/pw_bluetooth_proxy/clock.h
+  PUBLIC_INCLUDES
+    public
+  PUBLIC_DEPS
+    pw_bluetooth_proxy.config
 )
 
 # LINT.IfChange
@@ -106,9 +128,10 @@ set(PW_BLUETOOTH_PROXY_PUBLIC_DEPS
   pw_bluetooth.emboss_l2cap_frames
   pw_bluetooth_proxy.config
   pw_bytes
+  pw_containers.dynamic_map
+  pw_containers.dynamic_queue
   pw_containers.flat_map
   pw_containers.inline_queue
-  pw_containers.intrusive_map
   pw_containers.vector
   pw_function
   pw_multibuf
@@ -124,7 +147,7 @@ set(PW_BLUETOOTH_PROXY_PUBLIC_DEPS
 )
 
 set(PW_BLUETOOTH_PROXY_PRIVATE_DEPS
-  pw_containers.intrusive_map
+  pw_containers.dynamic_map
   pw_allocator.best_fit
   pw_allocator.synchronized_allocator
   pw_bluetooth.emboss_att
@@ -237,6 +260,7 @@ set(PW_BLUETOOTH_PROXY_TEST_PRIVATE_DEPS
   pw_bluetooth.emboss_hci_commands
   pw_multibuf.from_span
   pw_span.cast
+  pw_thread.sleep
 )
 
 set(PW_BLUETOOTH_PROXY_TEST_SOURCES
@@ -247,6 +271,7 @@ set(PW_BLUETOOTH_PROXY_TEST_SOURCES
   credit_based_flow_control_channel_proxy_test.cc
   credit_based_flow_control_tx_engine_test.cc
   credit_based_flow_control_rx_engine_test.cc
+  dynamic_credit_sharing_test.cc
   gatt_notify_test.cc
   gatt_notify_tx_engine_test.cc
   h4_packet_test.cc

@@ -45,7 +45,7 @@ pub struct ChannelHandlerObject<K: Kernel> {
 impl<K: Kernel> ChannelHandlerObject<K> {
     pub fn new(kernel: K) -> Self {
         Self {
-            base: ObjectBase::new(),
+            base: ObjectBase::new(Signals::no_active()),
             initiator: SpinLock::new(None),
             active_transaction: Mutex::new(kernel, None),
         }
@@ -109,7 +109,7 @@ impl<K: Kernel> KernelObject<K> for ChannelHandlerObject<K> {
         transaction
             .initiator
             .base
-            .signal(kernel, |_| Signals::READABLE);
+            .signal(kernel, |signals| signals | Signals::READABLE);
         Ok(())
     }
 
@@ -126,6 +126,27 @@ impl<K: Kernel> KernelObject<K> for ChannelHandlerObject<K> {
         });
         Ok(())
     }
+
+    /// Reset the handler object. If there is a mid-flight transaction, cancel it.
+    fn reset(&self, kernel: K) -> Result<()> {
+        // Clear peer USER signal on initiator.
+        if let Some(initiator) = self.initiator.lock(kernel).clone() {
+            initiator
+                .base
+                .signal(kernel, |signals| signals - Signals::USER);
+        }
+
+        let mut active_transaction = self.active_transaction.lock();
+        if let Some(transaction) = active_transaction.take() {
+            drop(active_transaction);
+
+            transaction
+                .initiator
+                .base
+                .signal(kernel, |signals| signals | Signals::ERROR);
+        }
+        Ok(())
+    }
 }
 
 pub struct ChannelInitiatorObject<K: Kernel> {
@@ -137,7 +158,7 @@ impl<K: Kernel> ChannelInitiatorObject<K> {
     #[must_use]
     pub fn new(handler: ForeignRc<K::AtomicUsize, ChannelHandlerObject<K>>) -> Self {
         Self {
-            base: ObjectBase::new(),
+            base: ObjectBase::new(Signals::WRITEABLE),
             handler,
         }
     }
@@ -146,6 +167,31 @@ impl<K: Kernel> ChannelInitiatorObject<K> {
 impl<K: Kernel> KernelObject<K> for ChannelInitiatorObject<K> {
     fn base(&self) -> Option<&ObjectBase<K>> {
         Some(&self.base)
+    }
+
+    /// Reset the initiator object. Clear any active transaction, and
+    /// restore the initial signals.
+    fn reset(&self, kernel: K) -> Result<()> {
+        // Clear peer USER signal on handler.
+        self.handler
+            .base
+            .signal(kernel, |signals| signals - Signals::USER);
+
+        // Cancel the active transaction.
+        if self.handler.active_transaction.lock().take().is_some() {
+            self.handler
+                .base
+                .signal(kernel, |signals| signals | Signals::ERROR);
+        }
+
+        // Restore objects initial signals.
+        if let Some(base) = self.base() {
+            base.signal(kernel, |signals| {
+                (signals | Signals::WRITEABLE) - (Signals::READABLE | Signals::ERROR)
+            });
+        }
+
+        Ok(())
     }
 
     fn object_wait(
@@ -242,10 +288,10 @@ impl<K: Kernel> ChannelInitiatorObject<K> {
 
         drop(active_transaction);
 
-        // Clear Readable and Writable signals on our side before
+        // Clear Readable and Writable & Error signals on our side before
         // signaling the handler.
         self.base.signal(kernel, |signals| {
-            signals - (Signals::READABLE | Signals::WRITEABLE)
+            signals - (Signals::READABLE | Signals::WRITEABLE | Signals::ERROR)
         });
 
         self.handler.base.signal(kernel, |signals| {

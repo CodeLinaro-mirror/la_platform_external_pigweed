@@ -27,14 +27,18 @@ namespace pw::bluetooth::proxy::rfcomm {
 
 RfcommManager::ConnectionState::ConnectionState(ConnectionHandle handle,
                                                 uint16_t local_cid_arg,
-                                                uint16_t remote_cid_arg)
+                                                uint16_t remote_cid_arg,
+                                                Allocator& allocator)
     : connection_handle(handle),
       local_cid(local_cid_arg),
-      remote_cid(remote_cid_arg) {}
+      remote_cid(remote_cid_arg),
+      channels(allocator) {}
 
 RfcommManager::RfcommManager(
     L2capChannelManagerInterface& l2cap_channel_manager, Allocator& allocator)
-    : l2cap_channel_manager_(l2cap_channel_manager), allocator_(allocator) {
+    : l2cap_channel_manager_(l2cap_channel_manager),
+      allocator_(allocator),
+      connections_(allocator) {
   PW_LOG_INFO("RFCOMM manager created");
 }
 
@@ -82,20 +86,22 @@ Result<RfcommChannel> RfcommManager::DoAcquireRfcommChannel(
       return proxy_result.status();
     }
 
-    auto new_conn_state = allocator_.MakeUnique<ConnectionState>(
-        connection_handle, rx_config.cid, tx_config.cid);
-    if (new_conn_state == nullptr) {
+    auto emplace_result = connections_.try_emplace(connection_handle,
+                                                   connection_handle,
+                                                   rx_config.cid,
+                                                   tx_config.cid,
+                                                   allocator_);
+    if (!emplace_result.has_value()) {
       return Status::ResourceExhausted();
     }
-    new_conn_state->l2cap_channel_proxy = std::move(proxy_result).value();
-    connections_.insert(*new_conn_state);
-    new_conn_state.Release();  // The intrusive map now manages the lifetime.
+    it = emplace_result.value().first;
+    it->second.l2cap_channel_proxy = std::move(proxy_result).value();
     PW_LOG_INFO("New RFCOMM connection state created for connection handle %hu",
                 static_cast<uint16_t>(connection_handle));
-    it = connections_.find(connection_handle);
   } else {
     // If the connection already exists, verify that the CIDs match.
-    if (it->local_cid != rx_config.cid || it->remote_cid != tx_config.cid) {
+    if (it->second.local_cid != rx_config.cid ||
+        it->second.remote_cid != tx_config.cid) {
       PW_LOG_ERROR(
           "RFCOMM CIDs do not match existing connection for handle %hu",
           static_cast<uint16_t>(connection_handle));
@@ -103,7 +109,7 @@ Result<RfcommChannel> RfcommManager::DoAcquireRfcommChannel(
     }
   }
 
-  auto& conn_state = *it;
+  auto& conn_state = it->second;
   auto channel_it =
       conn_state.channels.find(MakeDlci(channel_number, direction));
   // If the channel already exists, return an error.
@@ -111,27 +117,25 @@ Result<RfcommChannel> RfcommManager::DoAcquireRfcommChannel(
     return Status::AlreadyExists();
   }
 
-  // Create a new RFCOMM channel.
-  auto channel = allocator_.MakeUnique<internal::RfcommChannelInternal>(
-      rx_multibuf_allocator,
-      *conn_state.l2cap_channel_proxy,
-      connection_handle,
-      channel_number,
-      direction,
-      mux_initiator,
-      rx_config,
-      tx_config,
-      kRfcommCrc,
-      std::move(receive_fn),
-      std::move(event_fn));
-  if (channel == nullptr) {
-    PW_LOG_ERROR("Failed to allocate RFCOMM channel");
+  // Insert the new channel into the connection state.
+  auto emplace_result =
+      conn_state.channels.try_emplace(MakeDlci(channel_number, direction),
+                                      rx_multibuf_allocator,
+                                      *conn_state.l2cap_channel_proxy,
+                                      connection_handle,
+                                      channel_number,
+                                      direction,
+                                      mux_initiator,
+                                      rx_config,
+                                      tx_config,
+                                      kRfcommCrc,
+                                      std::move(receive_fn),
+                                      std::move(event_fn));
+  if (!emplace_result.has_value()) {
+    PW_LOG_ERROR("Failed to insert RFCOMM channel");
     return Status::ResourceExhausted();
   }
 
-  // Insert the new channel into the connection state.
-  conn_state.channels.insert(*channel);
-  channel.Release();  // The intrusive map now manages the lifetime.
   return RfcommChannel(connection_handle, channel_number, direction, this);
 }
 
@@ -144,36 +148,35 @@ StatusWithMultiBuf RfcommManager::DoWrite(ConnectionHandle connection_handle,
   if (it == connections_.end()) {
     return {Status::NotFound(), std::move(payload)};
   }
-  auto& conn_state = *it;
+  auto& conn_state = it->second;
   auto channel_it =
       conn_state.channels.find(MakeDlci(channel_number, direction));
   if (channel_it == conn_state.channels.end()) {
     return {Status::NotFound(), std::move(payload)};
   }
-  return channel_it->Write(std::move(payload));
+  return channel_it->second.Write(std::move(payload));
 }
 
 void RfcommManager::DeregisterAndCloseChannels(RfcommEvent event) {
   PW_LOG_INFO("Deregistering and closing RFCOMM channels with event: %d",
               static_cast<int>(event));
-  IntrusiveMap<ConnectionHandle, ConnectionState> connections_to_close;
+  ConnectionMap connections_to_close(allocator_);
   {
     std::lock_guard lock(connections_mutex_);
     connections_to_close.swap(connections_);
   }
 
   while (!connections_to_close.empty()) {
-    ConnectionState* conn_state = &*connections_to_close.begin();
-    connections_to_close.erase(connections_to_close.begin());
-    CloseConnectionState(conn_state, event);
+    CloseConnectionState(
+        connections_to_close.take(connections_to_close.begin()), event);
   }
 }
 
 Status RfcommManager::DoReleaseRfcommChannel(ConnectionHandle connection_handle,
                                              uint8_t channel_number,
                                              RfcommDirection direction) {
-  internal::RfcommChannelInternal* channel_to_close = nullptr;
-  ConnectionState* conn_state_to_delete = nullptr;
+  UniquePtr<ConnectionMap::node_type> conn_state_to_delete;
+  UniquePtr<ChannelMap::node_type> channel_to_close;
   {
     std::lock_guard lock(connections_mutex_);
     auto it = connections_.find(connection_handle);
@@ -181,13 +184,12 @@ Status RfcommManager::DoReleaseRfcommChannel(ConnectionHandle connection_handle,
       return Status::NotFound();
     }
 
-    auto& conn_state = *it;
+    auto& conn_state = it->second;
     auto channel_it =
         conn_state.channels.find(MakeDlci(channel_number, direction));
     // If the channel is found, remove it from the map.
     if (channel_it != conn_state.channels.end()) {
-      channel_to_close = &*channel_it;
-      conn_state.channels.erase(channel_it);
+      channel_to_close = conn_state.channels.take(channel_it);
     }
 
     // If this is the last RFCOMM channel for the connection, close the
@@ -197,20 +199,13 @@ Status RfcommManager::DoReleaseRfcommChannel(ConnectionHandle connection_handle,
           "Last RFCOMM channel closed for connection handle %hu. "
           "Closing connection.",
           static_cast<uint16_t>(conn_state.connection_handle));
-      conn_state_to_delete = &conn_state;
-      connections_.erase(it);
+      conn_state_to_delete = connections_.take(it);
     }
   }
 
   // Close the channel outside the lock.
-  if (channel_to_close) {
-    channel_to_close->Close(RfcommEvent::kChannelClosedByOther);
-    allocator_.Delete(channel_to_close);
-    // If this is the last RFCOMM channel for the connection, delete the
-    // connection state.
-    if (conn_state_to_delete) {
-      allocator_.Delete(conn_state_to_delete);
-    }
+  if (channel_to_close != nullptr) {
+    channel_to_close->mapped().Close(RfcommEvent::kChannelClosedByOther);
   }
 
   return OkStatus();
@@ -228,7 +223,7 @@ Status RfcommManager::DoSendAdditionalRxCredits(
                 static_cast<uint16_t>(connection_handle));
     return Status::NotFound();
   }
-  auto& conn_state = *it;
+  auto& conn_state = it->second;
   auto channel_it =
       conn_state.channels.find(MakeDlci(channel_number, direction));
   if (channel_it == conn_state.channels.end()) {
@@ -237,37 +232,35 @@ Status RfcommManager::DoSendAdditionalRxCredits(
                 static_cast<uint8_t>(direction));
     return Status::NotFound();
   }
-  return channel_it->SendAdditionalRxCredits(credits);
+  return channel_it->second.SendAdditionalRxCredits(credits);
 }
 
 void RfcommManager::CloseAllChannelsForConnection(
     ConnectionHandle connection_handle, RfcommEvent event) {
-  ConnectionState* conn_state_to_close = nullptr;
+  UniquePtr<ConnectionMap::node_type> conn_state_to_close;
   {
     std::lock_guard lock(connections_mutex_);
     auto it = connections_.find(connection_handle);
     if (it != connections_.end()) {
-      conn_state_to_close = &*it;
-      connections_.erase(it);
+      conn_state_to_close = connections_.take(it);
     }
   }
 
-  if (conn_state_to_close) {
-    CloseConnectionState(conn_state_to_close, event);
+  if (conn_state_to_close != nullptr) {
+    CloseConnectionState(std::move(conn_state_to_close), event);
   }
 }
 
-void RfcommManager::CloseConnectionState(ConnectionState* conn_state,
-                                         RfcommEvent event) {
-  IntrusiveMap<uint8_t, internal::RfcommChannelInternal> channels_to_close;
-  channels_to_close.swap(conn_state->channels);
-  while (!channels_to_close.empty()) {
-    auto* channel = &*channels_to_close.begin();
-    channels_to_close.erase(channels_to_close.begin());
-    channel->Close(event);
-    allocator_.Delete(channel);
+void RfcommManager::CloseConnectionState(
+    UniquePtr<ConnectionMap::node_type>&& conn_state_node, RfcommEvent event) {
+  if (conn_state_node == nullptr) {
+    return;
   }
-  allocator_.Delete(conn_state);
+  ChannelMap channels_to_close(allocator_);
+  channels_to_close.swap(conn_state_node->mapped().channels);
+  for (auto& [_, channel] : channels_to_close) {
+    channel.Close(event);
+  }
 }
 
 Result<emboss::RfcommFrameView> RfcommManager::ParseRfcommFrame(
@@ -311,8 +304,8 @@ std::optional<multibuf::MultiBuf> RfcommManager::HandlePduFromController(
     ConnectionHandle connection_handle,
     uint16_t local_cid,
     uint16_t remote_cid) {
-  internal::RfcommChannelInternal* channel_to_close = nullptr;
-  ConnectionState* conn_state_to_delete = nullptr;
+  UniquePtr<ConnectionMap::node_type> conn_state_to_delete;
+  UniquePtr<ChannelMap::node_type> channel_to_close;
   uint8_t uih_credits = 0;
   span<const uint8_t> uih_info_bytes;
   std::optional<internal::BorrowedRfcommChannel> borrowed_channel;
@@ -323,13 +316,14 @@ std::optional<multibuf::MultiBuf> RfcommManager::HandlePduFromController(
     if (it == connections_.end()) {
       return std::move(pdu);
     }
-    if (it->local_cid != local_cid || it->remote_cid != remote_cid) {
+    if (it->second.local_cid != local_cid ||
+        it->second.remote_cid != remote_cid) {
       PW_LOG_ERROR("Received L2CAP PDU with mismatched CIDs for handle %hu",
                    static_cast<uint16_t>(connection_handle));
       return std::move(pdu);
     }
 
-    auto& conn_state = *it;
+    auto& conn_state = it->second;
 
     auto contiguous_span = pdu.ContiguousSpan();
     PW_CHECK(contiguous_span.has_value(),
@@ -363,7 +357,7 @@ std::optional<multibuf::MultiBuf> RfcommManager::HandlePduFromController(
       return std::move(pdu);
     }
 
-    internal::RfcommChannelInternal* channel = &*channel_it;
+    internal::RfcommChannelInternal* channel = &channel_it->second;
 
     // Handle the RFCOMM frame type.
     emboss::RfcommFrameType frame_type = parsed_frame.control().Read();
@@ -382,15 +376,13 @@ std::optional<multibuf::MultiBuf> RfcommManager::HandlePduFromController(
                frame_type ==
                    emboss::RfcommFrameType::DISCONNECT_AND_POLL_FINAL) {
       PW_LOG_INFO("Channel number %u closed by remote", channel_number);
-      channel_to_close = channel;
-      conn_state.channels.erase(channel_it);
+      channel_to_close = conn_state.channels.take(channel_it);
       if (conn_state.channels.empty()) {
         PW_LOG_INFO(
             "Last RFCOMM channel closed for connection handle %hu. "
             "Closing connection.",
             static_cast<uint16_t>(conn_state.connection_handle));
-        conn_state_to_delete = &conn_state;
-        connections_.erase(it);
+        conn_state_to_delete = connections_.take(it);
       }
     }
   }
@@ -402,19 +394,15 @@ std::optional<multibuf::MultiBuf> RfcommManager::HandlePduFromController(
     }
   }
 
-  if (channel_to_close) {
-    channel_to_close->Close(RfcommEvent::kChannelClosedByRemote);
-    allocator_.Delete(channel_to_close);
-    if (conn_state_to_delete) {
-      allocator_.Delete(conn_state_to_delete);
-    }
+  if (channel_to_close != nullptr) {
+    channel_to_close->mapped().Close(RfcommEvent::kChannelClosedByRemote);
   }
   return std::move(pdu);
 }
 
 void RfcommManager::HandleL2capEvent(L2capChannelEvent event,
                                      ConnectionHandle connection_handle) {
-  ConnectionState* conn_state_to_close = nullptr;
+  UniquePtr<ConnectionMap::node_type> conn_state_to_close;
   {
     std::lock_guard lock(connections_mutex_);
     auto it = connections_.find(connection_handle);
@@ -431,16 +419,15 @@ void RfcommManager::HandleL2capEvent(L2capChannelEvent event,
     // reset, close all RFCOMM channels for the connection.
     if (event == L2capChannelEvent::kChannelClosedByOther ||
         event == L2capChannelEvent::kReset) {
-      conn_state_to_close = &*it;
-      connections_.erase(it);
+      conn_state_to_close = connections_.take(it);
     }
   }
 
-  if (conn_state_to_close) {
+  if (conn_state_to_close != nullptr) {
     RfcommEvent rfcomm_event = event == L2capChannelEvent::kReset
                                    ? RfcommEvent::kReset
                                    : RfcommEvent::kChannelClosedByOther;
-    CloseConnectionState(conn_state_to_close, rfcomm_event);
+    CloseConnectionState(std::move(conn_state_to_close), rfcomm_event);
   }
 }
 

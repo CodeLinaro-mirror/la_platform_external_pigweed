@@ -51,6 +51,22 @@ size_t FallbackAllocator::DoGetAllocated() const {
   return primary_.GetAllocated() + secondary_.GetAllocated();
 }
 
+std::optional<Fragmentation> FallbackAllocator::DoMeasureFragmentation() const {
+  auto primary = primary_.MeasureFragmentation();
+  auto secondary = secondary_.MeasureFragmentation();
+  if (!primary.has_value() && !secondary.has_value()) {
+    return std::nullopt;
+  }
+  Fragmentation fragmentation;
+  if (primary.has_value()) {
+    fragmentation += *primary;
+  }
+  if (secondary.has_value()) {
+    fragmentation += *secondary;
+  }
+  return fragmentation;
+}
+
 Result<Layout> FallbackAllocator::DoGetInfo(InfoType info_type,
                                             const void* ptr) const {
   Result<Layout> primary = GetInfo(primary_, info_type, ptr);
