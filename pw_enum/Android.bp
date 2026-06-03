@@ -16,7 +16,7 @@ package {
     default_applicable_licenses: ["external_pigweed_license"],
 }
 
-cc_library_headers {
+cc_library {
     name: "pw_enum",
     defaults: [
         "pw_android_common_target_support",

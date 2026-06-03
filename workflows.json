@@ -39,6 +39,21 @@
         "@type": "pw.build.proto.BazelDriverOptions",
         "project_working_subdir": "pw_kernel/examples/adventure"
       }
+    },
+    {
+      "name": "k_adventure_lint_config",
+      "description": "Kernel adventure example lint config",
+      "build_type": "bazel",
+      "args": [
+        "--config=host",
+        "--config=lint"
+      ],
+      "env": {},
+      "driver_options": {
+        "@type": "pw.build.proto.BazelDriverOptions",
+        "project_working_subdir": "pw_kernel/examples/adventure",
+        "no_test": true
+      }
     }
   ],
   "output_specs": [],
@@ -305,6 +320,20 @@
       ]
     },
     {
+      "name": "rpc_lockless_channel_send",
+      "build_config": {
+        "name": "rpc_lockless_channel_send_config",
+        "description": "RPC lockless channel send enabled",
+        "build_type": "bazel",
+        "args": [
+          "--//pw_rpc:config_override=//pw_rpc:lockless_channel_send_config"
+        ]
+      },
+      "targets": [
+        "//pw_rpc/..."
+      ]
+    },
+    {
       "name": "grpc",
       "build_config": {
         "name": "grpc_config",
@@ -321,21 +350,6 @@
     {
       "name": "k_host",
       "use_config": "k_host_config",
-      "targets": [
-        "//pw_kernel/..."
-      ]
-    },
-    {
-      "name": "k_doctest",
-      "build_config": {
-        "name": "k_doctest_config",
-        "description": "Kernel doc test config",
-        "build_type": "bazel",
-        "args": [
-          "--config=k_doctest"
-        ],
-        "env": {}
-      },
       "targets": [
         "//pw_kernel/..."
       ]
@@ -472,6 +486,13 @@
     {
       "name": "k_adventure",
       "use_config": "k_adventure_config",
+      "targets": [
+        "//..."
+      ]
+    },
+    {
+      "name": "k_adventure_lint",
+      "use_config": "k_adventure_lint_config",
       "targets": [
         "//..."
       ]
@@ -695,6 +716,7 @@
       "builds": [
         "rpc_callback",
         "rpc_dynamic_allocation",
+        "rpc_lockless_channel_send",
         "grpc"
       ]
     },
@@ -767,10 +789,10 @@
       "description": "Kernel-related builds/configurations",
       "builds": [
         "k_host",
-        "k_doctest",
         "k_qemu_mps2_an505",
         "k_qemu_virt_riscv32",
         "k_adventure",
+        "k_adventure_lint",
         "k_rp2350",
         "k_host_lint",
         "k_qemu_mps2_an505_lint",
@@ -847,7 +869,9 @@
     {
       "name": "sandbox",
       "description": "Place for sandbox steps",
-      "builds": []
+      "builds": [
+        "docs"
+      ]
     }
   ]
 }

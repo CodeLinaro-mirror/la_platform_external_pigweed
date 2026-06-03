@@ -54,6 +54,9 @@ boolean_constraint_value(
 cc_library(
     name = "pw_rpc_config",
     defines = PW_GRPC_PW_RPC_CONFIG_OVERRIDES,
+    deps = [
+        "//pw_rpc:lockless_channel_send_config",
+    ],
 )
 
 cc_library(
@@ -89,8 +92,7 @@ cc_library(
         "//pw_string",
         "//pw_string:string",
         "//pw_sync:inline_borrowable",
-        "//pw_thread:thread",
-        "//pw_thread:thread_core",
+        "//pw_sync:thread_notification",
     ],
 )
 
@@ -208,6 +210,7 @@ cc_binary(
     srcs = ["test_pw_rpc_server.cc"],
     deps = [
         ":connection",
+        ":default_send_queue",
         ":echo_pwpb_rpc",
         ":grpc_channel_output",
         ":pw_rpc_handler",
@@ -229,6 +232,7 @@ cc_binary(
         "//pw_string",
         "//pw_thread:test_thread_context",
         "//pw_thread:thread",
+        "//pw_thread:thread_core",
     ],
 )
 

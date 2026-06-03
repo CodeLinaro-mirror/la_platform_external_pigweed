@@ -29,8 +29,7 @@
 #include "pw_stream/stream.h"
 #include "pw_string/string.h"
 #include "pw_sync/inline_borrowable.h"
-#include "pw_thread/thread.h"
-#include "pw_thread/thread_core.h"
+#include "pw_sync/thread_notification.h"
 
 namespace pw::grpc {
 namespace internal {
@@ -76,7 +75,7 @@ inline constexpr uint32_t kMaxMethodNameSize = 127;
 //
 // One thread should be dedicated to driving reads (ProcessFrame calls), while
 // another thread (implemented by SendQueue) handles all writes. Refer to
-// the ConnectionThread class for an implementation of this.
+// test_pw_rpc_server.cc for an example implementation of this.
 //
 // By default, each gRPC message must be entirely contained within a single
 // HTTP2 DATA frame, as supporting fragmented messages requires buffering
@@ -123,12 +122,12 @@ class Connection {
   // Reads from stream and processes required connection preface frames. Should
   // be called before ProcessFrame(). Return OK if connection preface was found.
   Status ProcessConnectionPreface() {
-    return reader_.ProcessConnectionPreface();
+    return HandleReadError(reader_.ProcessConnectionPreface());
   }
 
   // Reads from stream and processes next frame on connection. Returns OK
   // as long as connection is open. Should be called from a single thread.
-  Status ProcessFrame() { return reader_.ProcessFrame(); }
+  Status ProcessFrame() { return HandleReadError(reader_.ProcessFrame()); }
 
   // Sends a response message for an RPC. The `message` will not be accessed
   // after this method returns. Thread safe.
@@ -198,11 +197,10 @@ class Connection {
   // * half-closed (local) is merged into close, because once a grpc server has
   //   sent a response, the RPC is complete
   struct Stream {
-    constexpr Stream(Allocator& allocator) : response_queue(allocator) {}
+    Stream(Allocator& allocator) : response_queue(allocator) {}
     StreamId id = 0;
     bool half_closed = false;
     bool started_response = false;
-    bool debug_logged_no_window = false;
     int32_t send_window = 0;
     int32_t recv_window = kTargetStreamWindowSize;
 
@@ -225,18 +223,28 @@ class Connection {
         uint32_t received;
       } message;
     } assembly{};
+    pw::sync::ThreadNotification window_notification;
+    bool is_waiting_for_window = false;
+
+    void SignalWindowAvailable() {
+      if (is_waiting_for_window) {
+        is_waiting_for_window = false;
+        window_notification.release();
+      }
+    }
 
     void Reset() {
       id = 0;
       half_closed = false;
       started_response = false;
-      debug_logged_no_window = false;
       send_window = 0;
       recv_window = kTargetStreamWindowSize;
       response_queue.clear();
 
       assembly_buffer = nullptr;
       assembly = {};
+
+      SignalWindowAvailable();
     }
   };
 
@@ -295,6 +303,16 @@ class Connection {
     }
 
     Allocator& send_allocator() { return send_allocator_; }
+    int32_t connection_send_window() const { return connection_send_window_; }
+
+    void Close() {
+      connection_closed_ = true;
+      for (Stream& stream : streams_) {
+        stream.Reset();
+      }
+    }
+
+    bool connection_closed() const { return connection_closed_; }
 
    private:
     // Called whenever there is new data to send or a WINDOW_UPDATE message has
@@ -311,6 +329,7 @@ class Connection {
     std::array<Stream, internal::kMaxConcurrentStreams> streams_;
     int32_t connection_send_window_ = kDefaultInitialWindowSize;
     int32_t connection_recv_window_ = kTargetConnectionWindowSize;
+    bool connection_closed_ = false;
 
     // Allocator for fragmented grpc message reassembly
     Allocator* message_assembly_allocator_;
@@ -370,6 +389,14 @@ class Connection {
     StreamId last_stream_id_ = 0;
   };
 
+  Status HandleReadError(Status status) {
+    if (!status.ok()) {
+      auto state = LockState();
+      state->Close();
+    }
+    return status;
+  }
+
   sync::BorrowedPointer<SharedState> LockState() {
     return shared_state_.acquire();
   }
@@ -384,49 +411,6 @@ class Connection {
   sync::InlineBorrowable<SharedState> shared_state_;
   Reader reader_;
   Writer writer_;
-};
-
-class ConnectionThread : public Connection, public thread::ThreadCore {
- public:
-  // The ConnectionCloseCallback will be called when this thread is shutting
-  // down and all data has finished sending. It will be called from this
-  // ConnectionThread.
-  using ConnectionCloseCallback = Function<void()>;
-
-  ConnectionThread(stream::NonSeekableReaderWriter& stream,
-                   const thread::Options& send_thread_options,
-                   RequestCallbacks& callbacks,
-                   ConnectionCloseCallback&& connection_close_callback,
-                   Allocator* message_assembly_allocator,
-                   Allocator& send_allocator)
-      : Connection(stream.as_reader(),
-                   send_queue_,
-                   callbacks,
-                   message_assembly_allocator,
-                   send_allocator),
-        send_queue_thread_options_(send_thread_options),
-        connection_close_callback_(std::move(connection_close_callback)),
-        send_queue_(stream, send_allocator) {}
-
-  // Process the connection. Does not return until the connection is closed.
-  void Run() override {
-    Thread send_thread(send_queue_thread_options_,
-                       [this]() { send_queue_.Run(); });
-    Status status = ProcessConnectionPreface();
-    while (status.ok()) {
-      status = ProcessFrame();
-    }
-    send_queue_.RequestStop();
-    send_thread.join();
-    if (connection_close_callback_) {
-      connection_close_callback_();
-    }
-  }
-
- private:
-  const thread::Options& send_queue_thread_options_;
-  ConnectionCloseCallback connection_close_callback_;
-  DefaultSendQueue send_queue_;
 };
 
 }  // namespace pw::grpc

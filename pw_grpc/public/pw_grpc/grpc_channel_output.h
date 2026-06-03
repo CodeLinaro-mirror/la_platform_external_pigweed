@@ -27,8 +27,7 @@ namespace pw::grpc {
 
 class GrpcChannelOutput : public rpc::ChannelOutput {
  public:
-  GrpcChannelOutput() : pw::rpc::ChannelOutput("grpc") {}
-
+  GrpcChannelOutput() : rpc::ChannelOutput("grpc") {}
   // This interface provides an API for the channel output to notify and lookup
   // info in PwRpcHandler when handling output packets.
   class PwRpcHandlerInterface {
@@ -50,6 +49,7 @@ class GrpcChannelOutput : public rpc::ChannelOutput {
   }
 
   void set_connection(Connection& conn) { connection_ = conn; }
+  void clear_connection() { connection_ = std::nullopt; }
 
   Status Send(ConstByteSpan data) override {
     using pw::rpc::internal::pwpb::PacketType;
