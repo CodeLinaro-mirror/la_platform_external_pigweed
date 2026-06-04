@@ -168,13 +168,30 @@ pub struct ProcessConfig {
     pub ram_size_bytes: u64,
     #[serde(skip_deserializing)]
     pub ram_start_address: u64,
+    #[serde(skip_deserializing)]
+    pub main_thread_name: Option<String>,
 
     #[serde(default)]
     pub memory_mappings: Vec<MemoryMapping>,
 
     #[serde(default)]
     pub objects: Vec<ObjectConfig>,
-    pub threads: Vec<ThreadConfig>,
+}
+
+impl ProcessConfig {
+    pub fn threads(&self) -> impl Iterator<Item = &ThreadObjectConfig> {
+        self.objects.iter().filter_map(|object| match object {
+            ObjectConfig::Thread(thread) => Some(thread),
+            _ => None,
+        })
+    }
+
+    pub fn threads_mut(&mut self) -> impl Iterator<Item = &mut ThreadObjectConfig> {
+        self.objects.iter_mut().filter_map(|object| match object {
+            &mut ObjectConfig::Thread(ref mut thread) => Some(thread),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -233,6 +250,15 @@ pub struct ProcessObjectConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ThreadObjectConfig {
     pub name: String,
+    pub kernel_stack_size_bytes: Option<u64>,
+    pub priority: Option<String>,
+    #[serde(skip_deserializing)]
+    pub stack_size_expression: String,
+    /// Boolean flag to tag this thread as the main thread for the
+    /// parent process. If only one thread is defined this can be
+    /// omitted.
+    #[serde(default)]
+    pub main_thread: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -273,16 +299,6 @@ pub struct InterruptConfig {
 #[serde(deny_unknown_fields)]
 pub struct WaitGroupConfig {
     pub name: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ThreadConfig {
-    pub name: String,
-    pub kernel_stack_size_bytes: Option<u64>,
-    pub priority: Option<String>,
-    #[serde(skip_deserializing)]
-    pub stack_size_expression: String,
 }
 
 impl<A: ArchConfigInterface> SystemConfig<A> {
@@ -330,7 +346,7 @@ impl<A: ArchConfigInterface> SystemConfig<A> {
                     ));
                 }
 
-                for thread in &mut process.threads {
+                for thread in &mut process.threads_mut() {
                     if thread.priority.is_none() {
                         thread.priority = Some("DEFAULT_PRIORITY".to_string());
                     }
@@ -361,13 +377,6 @@ impl<A: ArchConfigInterface> SystemConfig<A> {
                     process.objects.iter().map(|o| o.name()),
                     &format!(
                         "objects for process {} in app {}",
-                        process.name, app_config.name
-                    ),
-                )?;
-                Self::check_unique_names(
-                    process.threads.iter().map(|t| t.name.as_str()),
-                    &format!(
-                        "threads for process {} in app {}",
                         process.name, app_config.name
                     ),
                 )?;
