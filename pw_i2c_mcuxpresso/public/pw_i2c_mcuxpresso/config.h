@@ -17,8 +17,4 @@
 
 #include <stdint.h>
 
-#ifndef PW_I2C_MCUXPRESSO_I3C_USE_DMA
-#define PW_I2C_MCUXPRESSO_I3C_USE_DMA 0
-#endif  // PW_I2C_MCUXPRESSO_I3C_USE_DMA
-
 /// @}
