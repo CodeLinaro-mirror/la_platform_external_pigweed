@@ -16,101 +16,95 @@
 
 #include <mutex>
 
-#include "pw_async2/dispatcher_base.h"
+#include "pw_async2/task.h"
 
 namespace pw::async2 {
-namespace internal {
 
-bool CloneWaker(Waker& waker_in, Waker& waker_out, log::Token wait_reason) {
-  std::lock_guard lock(impl::dispatcher_lock());
-  if (waker_out.task_ != nullptr && waker_out.task_ != waker_in.task_) {
-    return false;
-  }
-  waker_in.InternalCloneIntoLocked(waker_out, wait_reason);
-  return true;
-}
-
-bool StoreWaker(Context& cx, Waker& waker_out, log::Token wait_reason) {
-  return CloneWaker(*cx.waker_, waker_out, wait_reason);
-}
-
-}  // namespace internal
-
-Waker::Waker(Waker&& other) noexcept {
-  std::lock_guard lock(impl::dispatcher_lock());
-  if (other.task_ == nullptr) {
-    return;
-  }
-  Task& task = *other.task_;
-  task.RemoveWakerLocked(other);
-  task.AddWakerLocked(*this);
+Waker::Waker(Task& task, log::Token wait_reason) : task_(&task) {
+  set_wait_reason(wait_reason);
+  std::lock_guard lock(internal::lock());
+  task_->AddWakerLocked(*this);
 }
 
 Waker& Waker::operator=(Waker&& other) noexcept {
-  std::lock_guard lock(impl::dispatcher_lock());
-  RemoveFromTaskWakerListLocked();
+  std::lock_guard lock(internal::lock());
+  RemoveTaskIfSet();
   if (other.task_ == nullptr) {
     return *this;
   }
-  Task& task = *other.task_;
-  task.RemoveWakerLocked(other);
-  task.AddWakerLocked(*this);
+  task_ = other.task_;
+  set_wait_reason(other.wait_reason_);
+  other.RemoveTask();
+  task_->AddWakerLocked(*this);
   return *this;
 }
 
-void Waker::Wake() && {
-  std::lock_guard lock(impl::dispatcher_lock());
-  if (task_ != nullptr) {
-    task_->dispatcher_->WakeTask(*task_);
-    RemoveFromTaskWakerListLocked();
+void Waker::Wake() {
+  internal::lock().lock();
+  if (task_ == nullptr) {
+    internal::lock().unlock();
+  } else {
+    Task& task = *task_;
+    RemoveTask();
+    task.Wake();
   }
 }
 
-void Waker::InternalCloneIntoLocked(Waker& out,
-                                    [[maybe_unused]] log::Token wait_reason) & {
+bool Waker::TrySetTask(Context& context, log::Token wait_reason) {
+  Task* const new_task = static_cast<Task*>(&context);
+
+  std::lock_guard lock(internal::lock());
+  if (task_ != nullptr && task_ != new_task) {
+    return false;
+  }
+
+  set_wait_reason(wait_reason);
+
+  if (task_ != new_task) {
+    if (task_ != nullptr) {
+      task_->RemoveWakerLocked(*this);
+    }
+    task_ = new_task;
+    task_->AddWakerLocked(*this);
+  }
+  return true;
+}
+
+bool Waker::CloneInto(Waker& out, log::Token wait_reason) {
+  std::lock_guard lock(internal::lock());
+  if (out.task_ != nullptr && out.task_ != task_) {
+    return false;
+  }
   // The `out` waker already points to this task, so no work is necessary.
   if (out.task_ == task_) {
-    return;
+    return true;
   }
   // Remove the output waker from its existing task's list.
-  out.RemoveFromTaskWakerListLocked();
+  out.RemoveTaskIfSet();
   out.task_ = task_;
 
-#if PW_ASYNC2_DEBUG_WAIT_REASON
-  out.wait_reason_ = wait_reason;
-#endif  // PW_ASYNC2_DEBUG_WAIT_REASON
+  out.set_wait_reason(wait_reason);
 
-  // Only add if the waker being cloned is actually associated with a task.
   if (task_ != nullptr) {
     task_->AddWakerLocked(out);
   }
+  return true;
 }
 
 bool Waker::IsEmpty() const {
-  std::lock_guard lock(impl::dispatcher_lock());
+  std::lock_guard lock(internal::lock());
   return task_ == nullptr;
 }
 
-void Waker::InsertIntoTaskWakerList() {
-  std::lock_guard lock(impl::dispatcher_lock());
-  InsertIntoTaskWakerListLocked();
+void Waker::Clear() {
+  std::lock_guard lock(internal::lock());
+  RemoveTaskIfSet();
 }
 
-void Waker::InsertIntoTaskWakerListLocked() {
-  if (task_ != nullptr) {
-    task_->AddWakerLocked(*this);
-  }
-}
-
-void Waker::RemoveFromTaskWakerList() {
-  std::lock_guard lock(impl::dispatcher_lock());
-  RemoveFromTaskWakerListLocked();
-}
-
-void Waker::RemoveFromTaskWakerListLocked() {
-  if (task_ != nullptr) {
-    task_->RemoveWakerLocked(*this);
-  }
+void Waker::RemoveTask() {
+  task_->RemoveWakerLocked(*this);
+  task_ = nullptr;
+  set_wait_reason(log::kDefaultToken);
 }
 
 }  // namespace pw::async2

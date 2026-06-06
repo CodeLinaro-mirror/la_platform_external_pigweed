@@ -20,40 +20,54 @@ import json
 import logging
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Pattern, Sequence
 
 import pw_package.pigweed_packages
 from pw_cli.file_filter import FileFilter
+from pw_env_setup import python_packages
+from pw_presubmit.private.check import Check
+from pw_presubmit.build_with_pw_package import GnGenNinja, install_package
+from pw_presubmit.private.build_common import (
+    CoverageOptions,
+    CommonCoverageOptions,
+    CodeSearchCoverageOptions,
+    GerritCoverageOptions,
+)
 
 from pw_presubmit import (
     bazel_checks,
-    block_submission,
     build,
     cli,
     cpp_checks,
     format_code,
     gitmodules,
-    inclusive_language,
     javascript_checks,
-    json_check,
-    keep_sorted,
     module_owners,
     npm_presubmit,
-    owners_checks,
+    pw_internal_namespace,
     python_checks,
     shell_checks,
     source_in_build,
     upstream_checks,
 )
+from pw_presubmit.private import upstream_programs
 from pw_presubmit.install_hook import install_git_hook
-from pw_presubmit.presubmit import Programs, call, filter_paths
-from pw_presubmit.presubmit_context import PresubmitContext, PresubmitFailure
+from pw_presubmit.presubmit import call, filter_paths
+from pw_presubmit import Programs, PresubmitFailure
+from pw_presubmit.presubmit_context import PresubmitContext
 from pw_presubmit.tools import log_run
+
+# Keep this import separate for now to avoid breaking downstream users.
+# pylint: disable=unused-import
+from pw_presubmit.upstream_checks import owners_lint_checks
+
+# pylint: enable=unused-import
 
 _LOG = logging.getLogger(__name__)
 
@@ -67,7 +81,7 @@ def _at_all_optimization_levels(target):
         yield f'{target}_{level}'
 
 
-class PigweedGnGenNinja(build.GnGenNinja):
+class PigweedGnGenNinja(GnGenNinja):  # pylint: disable=abstract-method
     """Add Pigweed-specific defaults to GnGenNinja."""
 
     def add_default_gn_args(self, args):
@@ -135,26 +149,32 @@ def gn_quick_build_check(ctx: PresubmitContext):
     build.gn_gen(ctx)
 
 
-def _gn_main_build_check_targets() -> Sequence[str]:
-    build_targets = [
-        'check_modules',
-        *_at_all_optimization_levels('stm32f429i'),
-        *_at_all_optimization_levels(f'host_{_HOST_COMPILER}'),
+def _gn_python_build_check_targets() -> Sequence[str]:
+    return [
         'python.tests',
         'python.lint',
         'pigweed_pypi_distribution',
     ]
 
-    # Since there is no mac-arm64 bloaty binary in CIPD, Arm Macs use the x86_64
-    # binary. However, Arm Macs in Pigweed CI disable Rosetta 2, so skip the
-    # 'default' build on those machines for now.
-    #
-    # TODO: b/368387791 - Add 'default' for all platforms when Arm Mac bloaty is
-    # available.
-    if platform.machine() != 'arm64' or sys.platform != 'darwin':
-        build_targets.append('default')
 
-    return build_targets
+def _gn_host_build_check_targets() -> Sequence[str]:
+    return [
+        *_at_all_optimization_levels(f'host_{_HOST_COMPILER}'),
+    ]
+
+
+def _gn_stm_build_check_targets() -> Sequence[str]:
+    return [
+        *_at_all_optimization_levels('stm32f429i'),
+    ]
+
+
+def _gn_main_build_check_targets() -> Sequence[str]:
+    return [
+        *_gn_python_build_check_targets(),
+        *_gn_host_build_check_targets(),
+        *_gn_stm_build_check_targets(),
+    ]
 
 
 def _gn_platform_build_check_targets() -> Sequence[str]:
@@ -163,11 +183,6 @@ def _gn_platform_build_check_targets() -> Sequence[str]:
     # TODO: b/315998985 - Add docs back to Mac ARM build.
     if sys.platform != 'darwin' or platform.machine() != 'arm64':
         build_targets.append('docs')
-
-    # C headers seem to be missing when building with pw_minimal_cpp_stdlib, so
-    # skip it on Windows.
-    if sys.platform != 'win32':
-        build_targets.append('build_with_pw_minimal_cpp_stdlib')
 
     # TODO: b/234645359 - Re-enable on Windows when compatibility tests build.
     if sys.platform != 'win32':
@@ -203,6 +218,39 @@ def _gn_combined_build_check_targets() -> Sequence[str]:
         *_gn_platform_build_check_targets(),
     ]
 
+
+gn_python_build_check = PigweedGnGenNinja(
+    name='gn_python_build_check',
+    doc='Run most Python checks.',
+    path_filter=upstream_checks.BUILD_FILE_FILTER,
+    gn_args=dict(
+        pw_C_OPTIMIZATION_LEVELS=_OPTIMIZATION_LEVELS,
+        pw_BUILD_BROKEN_GROUPS=True,  # Enable to fully test the GN build
+    ),
+    ninja_targets=_gn_python_build_check_targets(),
+)
+
+gn_host_build_check = PigweedGnGenNinja(
+    name='gn_host_build_check',
+    doc='Run most host checks.',
+    path_filter=upstream_checks.BUILD_FILE_FILTER,
+    gn_args=dict(
+        pw_C_OPTIMIZATION_LEVELS=_OPTIMIZATION_LEVELS,
+        pw_BUILD_BROKEN_GROUPS=True,  # Enable to fully test the GN build
+    ),
+    ninja_targets=_gn_host_build_check_targets(),
+)
+
+gn_stm_build_check = PigweedGnGenNinja(
+    name='gn_stm_build_check',
+    doc='Run most STM32F429I checks.',
+    path_filter=upstream_checks.BUILD_FILE_FILTER,
+    gn_args=dict(
+        pw_C_OPTIMIZATION_LEVELS=_OPTIMIZATION_LEVELS,
+        pw_BUILD_BROKEN_GROUPS=True,  # Enable to fully test the GN build
+    ),
+    ninja_targets=_gn_stm_build_check_targets(),
+)
 
 gn_main_build_check = PigweedGnGenNinja(
     name='gn_main_build_check',
@@ -242,9 +290,10 @@ coverage = PigweedGnGenNinja(
     name='coverage',
     doc='Run coverage for the host build.',
     path_filter=upstream_checks.BUILD_FILE_FILTER,
+    packages=('boringssl', 'emboss', 'googletest'),
     ninja_targets=('coverage',),
-    coverage_options=build.CoverageOptions(
-        common=build.CommonCoverageOptions(
+    coverage_options=CoverageOptions(
+        common=CommonCoverageOptions(
             target_bucket_project='pigweed',
             target_bucket_root='gs://ng3-metrics/ng3-pigweed-coverage',
             trace_type='LLVM',
@@ -252,7 +301,7 @@ coverage = PigweedGnGenNinja(
             bug_component='503634',
         ),
         codesearch=(
-            build.CodeSearchCoverageOptions(
+            CodeSearchCoverageOptions(
                 host='pigweed-internal',
                 project='codesearch',
                 add_prefix='pigweed',
@@ -260,9 +309,36 @@ coverage = PigweedGnGenNinja(
                 source='infra:main',
             ),
         ),
-        gerrit=build.GerritCoverageOptions(
+        gerrit=GerritCoverageOptions(
             project='pigweed/pigweed',
         ),
+    ),
+    gn_args=dict(
+        dir_pw_third_party_boringssl=lambda ctx: '"{}"'.format(
+            ctx.package_root / 'boringssl'
+        ),
+        dir_pw_third_party_emboss=lambda ctx: '"{}"'.format(
+            ctx.package_root / 'emboss'
+        ),
+        dir_pw_third_party_googletest=lambda ctx: '"{}"'.format(
+            ctx.package_root / 'googletest'
+        ),
+        pw_unit_test_MAIN=lambda ctx: '"{}"'.format(
+            ctx.root / 'third_party/googletest:gmock_main'
+        ),
+        pw_unit_test_BACKEND=lambda ctx: '"{}"'.format(
+            ctx.root / 'pw_unit_test:googletest'
+        ),
+        pw_function_CONFIG=lambda ctx: '"{}"'.format(
+            ctx.root / 'pw_function:enable_dynamic_allocation'
+        ),
+        pw_crypto_AES_BACKEND=lambda ctx: '"{}"'.format(
+            ctx.root / 'pw_crypto:aes_boringssl'
+        ),
+        pw_crypto_ECDH_BACKEND=lambda ctx: '"{}"'.format(
+            ctx.root / 'pw_crypto:ecdh_boringssl'
+        ),
+        pw_bluetooth_sapphire_ENABLED=True,
     ),
 )
 
@@ -531,16 +607,11 @@ def _env_with_zephyr_vars(ctx: PresubmitContext) -> dict:
 def zephyr_build(ctx: PresubmitContext) -> None:
     """Run Zephyr compatible tests"""
     # Install the Zephyr package
-    build.install_package(ctx, 'zephyr')
+    install_package(ctx, 'zephyr')
     # Configure the environment
     env = _env_with_zephyr_vars(ctx)
-    sysroot_dir = (
-        ctx.pw_root
-        / 'environment'
-        / 'cipd'
-        / 'packages'
-        / 'pigweed'
-        / 'clang_sysroot'
+    sysroot_dir = Path(
+        os.environ['PW_PIGWEED_CIPD_INSTALL_DIR'], 'clang_sysroot'
     )
     platform_filters = (
         ['-P', 'native_sim']
@@ -559,11 +630,11 @@ def zephyr_build(ctx: PresubmitContext) -> None:
         '--verbose',
         '--coverage',
         '--coverage-basedir',
-        str(ctx.pw_root),
+        str(ctx.root),
         *platform_filters,
         f'-x=SYSROOT_DIR={sysroot_dir}',
         '--testsuite-root',
-        str(ctx.pw_root),
+        str(ctx.root),
         env=env,
     )
     # Find all the raw profile files
@@ -626,13 +697,13 @@ def docs_build(ctx: PresubmitContext) -> None:
             'Please run with: "pw presubmit --step"'
         )
 
-    build.install_package(ctx, 'emboss')
-    build.install_package(ctx, 'boringssl')
-    build.install_package(ctx, 'freertos')
-    build.install_package(ctx, 'nanopb')
-    build.install_package(ctx, 'pico_sdk')
-    build.install_package(ctx, 'pigweed_examples_repo')
-    build.install_package(ctx, 'stm32cube_f4')
+    install_package(ctx, 'emboss')
+    install_package(ctx, 'boringssl')
+    install_package(ctx, 'freertos')
+    install_package(ctx, 'nanopb')
+    install_package(ctx, 'pico_sdk')
+    install_package(ctx, 'pigweed_examples_repo')
+    install_package(ctx, 'stm32cube_f4')
     emboss_dir = ctx.package_root / 'emboss'
     boringssl_dir = ctx.package_root / 'boringssl'
     pico_sdk_dir = ctx.package_root / 'pico_sdk'
@@ -674,7 +745,6 @@ def docs_build(ctx: PresubmitContext) -> None:
         root=examples_repo_root,
         repos=(examples_repo_root,),
         output_dir=examples_repo_out,
-        failure_summary_log=ctx.failure_summary_log,
         paths=tuple(),
         all_paths=tuple(),
         package_root=ctx.package_root,
@@ -682,7 +752,6 @@ def docs_build(ctx: PresubmitContext) -> None:
         override_gn_args={},
         num_jobs=ctx.num_jobs,
         continue_after_build_error=True,
-        _failed=False,
         format_options=ctx.format_options,
     )
 
@@ -759,9 +828,9 @@ def docs_build(ctx: PresubmitContext) -> None:
 
 
 def _run_cmake(ctx: PresubmitContext, toolchain='host_clang') -> None:
-    build.install_package(ctx, 'emboss')
-    build.install_package(ctx, 'flatbuffers')
-    build.install_package(ctx, 'nanopb')
+    install_package(ctx, 'emboss')
+    install_package(ctx, 'flatbuffers')
+    install_package(ctx, 'nanopb')
 
     env = None
     if 'clang' in toolchain:
@@ -805,7 +874,14 @@ def cmake_gcc(ctx: PresubmitContext):
     build.gn_check(ctx)
 
 
-def bthost_package(ctx: PresubmitContext) -> None:
+def bthost_package_internal(ctx: PresubmitContext) -> None:
+    bthost_package(ctx, extra_configs=("--config=internal_release",))
+
+
+def bthost_package(
+    ctx: PresubmitContext,
+    extra_configs: Sequence[str] = (),
+) -> None:
     """Builds, tests, and prepares bt_host for upload."""
     # Test that `@fuchsia_sdk` isn't fetched when building non-fuchsia targets.
     # We specifically want to disallow this behavior because `@fuchsia_sdk` is
@@ -816,6 +892,7 @@ def bthost_package(ctx: PresubmitContext) -> None:
         # TODO: https://pwbug.dev/392092401 - Use `--override_module` instead of
         # `--override_repository` here once this dep is migrated to bzlmod.
         '--override_repository=fuchsia_sdk=/disallow/fuchsia_sdk/download/',
+        *extra_configs,
         '//pw_status/...',
     ]
     try:
@@ -825,12 +902,11 @@ def bthost_package(ctx: PresubmitContext) -> None:
             "ERROR: Non-Fuchsia targets must be able to build without the "
             "Fuchsia SDK.\nRepro command: " + shlex.join(non_fuchsia_build_cmd)
         )
-        with ctx.failure_summary_log.open('w') as outs:
-            outs.write(failure_message)
+        ctx.fail(failure_message)
         raise PresubmitFailure(failure_message) from exc
 
     target = '//pw_bluetooth_sapphire/fuchsia:infra'
-    build_bazel(ctx, 'build', '--config=fuchsia', target)
+    build_bazel(ctx, 'build', '--config=fuchsia', *extra_configs, target)
 
     # Explicitly specify TEST_UNDECLARED_OUTPUTS_DIR_OVERRIDE as that will allow
     # `orchestrate`'s output (eg: ffx host + target logs, test stdout/stderr) to
@@ -841,6 +917,7 @@ def bthost_package(ctx: PresubmitContext) -> None:
         ctx,
         'run',
         '--config=fuchsia',
+        *extra_configs,
         f'{target}.test_all',
         env=dict(
             os.environ,
@@ -854,6 +931,7 @@ def bthost_package(ctx: PresubmitContext) -> None:
             ctx,
             'build',
             '--config=fuchsia',
+            *extra_configs,
             '--output_groups=builder_manifest',
             target,
             stdout=outs,
@@ -1102,14 +1180,14 @@ def build_env_setup(ctx: PresubmitContext):
 def static_analysis(ctx: PresubmitContext):
     """Runs all available static analysis tools."""
     build.gn_gen(ctx)
-    build.ninja(ctx, 'python.lint', 'static_analysis')
+    build.ninja(
+        ctx,
+        'check_modules',
+        'python.lint',
+        'static_analysis',
+        'warn_if_modules_out_of_date',
+    )
     build.gn_check(ctx)
-
-
-@filter_paths(file_filter=format_code.OWNERS_CODE_FORMAT.filter)
-def owners_lint_checks(ctx: PresubmitContext):
-    """Runs OWNERS linter."""
-    owners_checks.presubmit_check(ctx.paths)
 
 
 SOURCE_FILES_FILTER_CMAKE_EXCLUDE = FileFilter(
@@ -1129,6 +1207,7 @@ OTHER_CHECKS = (
     # keep-sorted: start
     bazel_checks.lockfile_check,
     bthost_package,
+    bthost_package_internal,
     build.gn_gen_check,
     cmake_clang,
     cmake_gcc,
@@ -1140,11 +1219,15 @@ OTHER_CHECKS = (
     gn_all,
     gn_clang_build,
     gn_combined_build_check,
+    gn_host_build_check,
     gn_main_build_check,
     gn_platform_build_check,
+    gn_python_build_check,
+    gn_stm_build_check,
     module_owners.presubmit_check(),
     npm_presubmit.npm_test,
     npm_presubmit.vscode_test,
+    pw_internal_namespace.pw_internal_namespace,
     pw_transfer_integration_test,
     python_checks.diff_upstream_python_constraints,
     python_checks.update_upstream_python_constraints,
@@ -1166,9 +1249,11 @@ ARDUINO_PICO = (
     # Skip gn_teensy_build if running on mac-arm64.
     # There are no arm specific tools packages available upstream:
     # https://www.pjrc.com/teensy/package_teensy_index.json
-    gn_teensy_build
-    if not (sys.platform == 'darwin' and platform.machine() == 'arm64')
-    else (),
+    (
+        gn_teensy_build
+        if not (sys.platform == 'darwin' and platform.machine() == 'arm64')
+        else ()
+    ),
     gn_pico_build,
     gn_pw_system_demo_build,
 )
@@ -1192,41 +1277,55 @@ SECURITY = (
 
 FUZZ = (gn_fuzz_build, oss_fuzz_build)
 
-_LINTFORMAT = (
-    upstream_checks.bazel_includes(),
-    upstream_checks.commit_message_format,
-    upstream_checks.copyright_notice,
+_LINTFORMAT = upstream_programs.QUICK_COMMON + (
     format_code.presubmit_checks(),
-    inclusive_language.presubmit_check.with_filter(
-        exclude=(
-            r'\bMODULE.bazel.lock$',
-            r'\bgo.sum$',
-            r'\bpackage-lock.json$',
-            r'\bpnpm-lock.yaml$',
-            r'\byarn.lock$',
-        )
-    ),
-    block_submission.presubmit_check,
-    cpp_checks.pragma_once,
-    build.bazel_lint,
-    owners_lint_checks,
-    upstream_checks.source_in_gn_build(),
+    build.bazel_lint,  # TODO: b/432484923 - Remove when added to Bazel checks
     source_is_in_cmake_build_warn_only,
     javascript_checks.eslint if shutil.which('npm') else (),
-    json_check.presubmit_check,
-    keep_sorted.presubmit_check,
-    upstream_checks.todo_check_with_exceptions,
 )
+
+
+@Check
+def check_python_versions(ctx: PresubmitContext):
+    """Checks that the list of installed packages is as expected."""
+
+    build.gn_gen(ctx)
+    constraint_file: str | None = None
+    requirement_file: str | None = None
+    try:
+        for arg in build.get_gn_args(ctx.output_dir):
+            if arg['name'] == 'pw_build_PIP_CONSTRAINTS':
+                constraint_file = json.loads(arg['current']['value'])[0].strip(
+                    '/'
+                )
+            if arg['name'] == 'pw_build_PIP_REQUIREMENTS':
+                requirement_file = json.loads(arg['current']['value'])[0].strip(
+                    '/'
+                )
+    except json.JSONDecodeError:
+        _LOG.warning('failed to parse GN args json')
+        return
+
+    if not constraint_file:
+        _LOG.warning('could not find pw_build_PIP_CONSTRAINTS GN arg')
+        return
+    ignored_requirements_arg = None
+    if requirement_file:
+        ignored_requirements_arg = [(ctx.root / requirement_file)]
+
+    if (
+        python_packages.diff(
+            expected=(ctx.root / constraint_file),
+            ignore_requirements_file=ignored_requirements_arg,
+        )
+        != 0
+    ):
+        raise PresubmitFailure
+
 
 LINTFORMAT = (
     _LINTFORMAT,
-    # This check is excluded from _LINTFORMAT because it's not quick: it issues
-    # a bazel query that pulls in all of Pigweed's external dependencies
-    # (https://stackoverflow.com/q/71024130/1224002). These are cached, but
-    # after a roll it can be quite slow.
-    upstream_checks.source_in_bazel_build(),
-    python_checks.check_python_versions,
-    python_checks.gn_python_lint,
+    check_python_versions,
 )
 
 QUICK = (
@@ -1274,7 +1373,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run(install: bool, **presubmit_args) -> int:
+def run(install: bool, exclude: list[Pattern[str]], **presubmit_args) -> int:
     """Entry point for presubmit."""
 
     if install:
@@ -1292,7 +1391,8 @@ def run(install: bool, **presubmit_args) -> int:
         )
         return 0
 
-    return cli.run(**presubmit_args)
+    exclude.extend(re.compile(p) for p in upstream_programs.EXCLUDES)
+    return cli.run(exclude=exclude, **presubmit_args)
 
 
 def main() -> int:

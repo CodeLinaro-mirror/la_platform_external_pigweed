@@ -18,12 +18,6 @@ Pigweed provides robust and automated solutions for running hardware-in-the-loop
    setup <showcase-sense-tutorial-hardware>` and must be
    run over a terminal.
 
-.. note::
-
-   This section requires the VS Code terminal because there's currently
-   no way to run wildcard tests from the **Bazel Targets** UI.
-   Wildcard tests will be explained more in a moment.
-
 .. _showcase-sense-tutorial-devicetests-setup:
 
 --------------------
@@ -65,6 +59,12 @@ Run on-device tests
                kayce@kayce0:~/tmp/sense$ export PATH="/home/kayce/.vscode/extensions/pigweed.pigweed-1.3.3/node_modules/@bazel/bazelisk:${PATH}"
                kayce@kayce0:~/tmp/sense$
 
+            .. note::
+
+               This section requires the VS Code terminal because there's currently
+               no way to run wildcard tests from the **Bazel Targets** UI.
+               Wildcard tests will be explained more in a moment.
+
       .. tab-item:: CLI
          :sync: cli
 
@@ -96,9 +96,12 @@ Run on-device tests
 
             The ``rp2040`` part of the previous command is not a typo.
             In :ref:`docs-glossary-upstream` there is a single hardware
-            target named ``rp2040`` that can control both RP2040 and RP2350
-            chips. Admittedly, the confusion would be avoided if this target
-            had a more general name, e.g. ``rp2xxx``.
+            target named ``//targets/rp2040`` that can control both RP2040 and
+            RP2350 chips. Admittedly, the confusion would be avoided if this
+            target had a more general name.
+
+            Bug :bug:`449742221` tracks the effort to clean this up, so that
+            the target path would become the more generic ``//targets/rp2``.
 
    You should see output like this:
 
@@ -170,6 +173,10 @@ Run on-device tests
 
 #. Go to the terminal that the test runner is running in and press
    :kbd:`Control+C` to close it.
+
+.. note::
+
+   A few tests may fail. We're working on it!
 
 .. _showcase-sense-tutorial-devicetests-flash:
 

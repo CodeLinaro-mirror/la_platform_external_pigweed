@@ -23,6 +23,8 @@
 
 namespace pw::allocator {
 
+/// @submodule{pw_allocator,concrete}
+
 /// Implementation of ``Pool`` that uses a list of free chunks.
 ///
 /// The first ``sizeof(void*)`` bytes of each free chunk is used to store a
@@ -44,7 +46,7 @@ class ChunkPool : public Pool {
   ///                     from this pool.
   ChunkPool(ByteSpan region, const Layout& layout);
 
- private:
+ protected:
   /// @copydoc Pool::Allocate
   void* DoAllocate() override;
 
@@ -54,10 +56,13 @@ class ChunkPool : public Pool {
   /// @copydoc Deallocator::GetInfo
   Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) const override;
 
+ private:
   const Layout allocated_layout_;
   uintptr_t start_;
   uintptr_t end_;
   std::byte* next_;
 };
+
+/// @}
 
 }  // namespace pw::allocator

@@ -20,6 +20,8 @@
 
 namespace pw::allocator {
 
+/// @submodule{pw_allocator,forwarding}
+
 /// Implementation of ``Pool`` that satisfies requests using an ``Allocator``.
 class AllocatorAsPool : public Pool {
  public:
@@ -28,9 +30,9 @@ class AllocatorAsPool : public Pool {
   /// @param  allocator   The allocator used to create fixed-size allocations.
   /// @param  layout      The size and alignment of the memory to be returned
   ///                     from this pool.
-  AllocatorAsPool(Allocator& allocator, const Layout& layout);
+  AllocatorAsPool(pw::Allocator& allocator, const Layout& layout);
 
- private:
+ protected:
   /// @copydoc Pool::Allocate
   void* DoAllocate() override;
 
@@ -40,7 +42,10 @@ class AllocatorAsPool : public Pool {
   /// @copydoc Deallocator::GetInfo
   Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) const override;
 
-  Allocator& allocator_;
+ private:
+  pw::Allocator& allocator_;
 };
+
+/// @}
 
 }  // namespace pw::allocator

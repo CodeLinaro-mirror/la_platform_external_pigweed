@@ -23,6 +23,33 @@ licenses(["notice"])
 # Examples
 
 pw_cc_test(
+    name = "bitset",
+    srcs = ["bitset.cc"],
+    deps = [
+        "//pw_assert:assert",
+        "//pw_containers:bitset",
+    ],
+)
+
+pw_cc_test(
+    name = "dynamic_hash_map",
+    srcs = ["dynamic_hash_map.cc"],
+    deps = [
+        "//pw_allocator:testing",
+        "//pw_containers:dynamic_hash_map",
+    ],
+)
+
+pw_cc_test(
+    name = "dynamic_map",
+    srcs = ["dynamic_map.cc"],
+    deps = [
+        "//pw_allocator:testing",
+        "//pw_containers:dynamic_map",
+    ],
+)
+
+pw_cc_test(
     name = "flat_map",
     srcs = ["flat_map.cc"],
     deps = ["//pw_containers:flat_map"],
@@ -43,41 +70,42 @@ pw_cc_test(
 pw_cc_test(
     name = "intrusive_map",
     srcs = ["intrusive_map.cc"],
-    features = ["-conversion_warnings"],
     deps = ["//pw_containers:intrusive_map"],
 )
 
 pw_cc_test(
     name = "intrusive_multimap",
     srcs = ["intrusive_multimap.cc"],
-    features = ["-conversion_warnings"],
     deps = ["//pw_containers:intrusive_multimap"],
 )
 
 pw_cc_test(
     name = "intrusive_set",
     srcs = ["intrusive_set.cc"],
-    features = ["-conversion_warnings"],
     deps = ["//pw_containers:intrusive_set"],
 )
 
 pw_cc_test(
     name = "intrusive_multiset",
     srcs = ["intrusive_multiset.cc"],
-    features = ["-conversion_warnings"],
     deps = ["//pw_containers:intrusive_multiset"],
 )
 
 pw_cc_test(
     name = "multiple_containers",
     srcs = ["multiple_containers.cc"],
-    features = ["-conversion_warnings"],
     deps = [
         "//pw_containers:intrusive_list",
         "//pw_containers:intrusive_map",
         "//pw_result",
         "//pw_status",
     ],
+)
+
+pw_cc_test(
+    name = "optional_tuple",
+    srcs = ["optional_tuple.cc"],
+    deps = ["//pw_containers:optional_tuple"],
 )
 
 pw_cc_test(
@@ -99,6 +127,9 @@ pw_cc_test(
 sphinx_docs_library(
     name = "docs",
     srcs = [
+        "bitset.cc",
+        "dynamic_hash_map.cc",
+        "dynamic_map.cc",
         "flat_map.cc",
         "intrusive_forward_list.cc",
         "intrusive_list.cc",
@@ -107,6 +138,7 @@ sphinx_docs_library(
         "intrusive_multiset.cc",
         "intrusive_set.cc",
         "multiple_containers.cc",
+        "optional_tuple.cc",
         "vector.cc",
         "wrapped_iterator.cc",
     ],

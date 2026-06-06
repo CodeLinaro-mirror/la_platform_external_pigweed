@@ -21,6 +21,9 @@
 #include "lib/stdcompat/utility.h"
 #include "pw_assert/check.h"
 #include "pw_bytes/span.h"
+#include "pw_function/scope_guard.h"
+#include "pw_i2c_mcuxpresso/i3c_common.h"
+#include "pw_i2c_mcuxpresso/i3c_driver.h"
 #include "pw_log/log.h"
 #include "pw_result/result.h"
 #include "pw_status/status.h"
@@ -30,25 +33,6 @@ using cpp23::to_underlying;
 
 namespace pw::i2c {
 namespace {
-pw::Status HalStatusToPwStatus(status_t status) {
-  switch (status) {
-    case kStatus_Success:
-      return pw::OkStatus();
-    case kStatus_I3C_Timeout:
-      return pw::Status::DeadlineExceeded();
-    case kStatus_I3C_Nak:
-    case kStatus_I3C_Busy:
-    case kStatus_I3C_IBIWon:
-    case kStatus_I3C_WriteAbort:
-      return pw::Status::Unavailable();
-    case kStatus_I3C_HdrParityError:
-    case kStatus_I3C_CrcError:
-    case kStatus_I3C_MsgError:
-      return pw::Status::DataLoss();
-    default:
-      return pw::Status::Unknown();
-  }
-}
 
 constexpr uint32_t kI3cInitOpenDrainBaudRate = 2000000;
 constexpr uint32_t kI3cInitPushPullBaudRate = 4000000;
@@ -66,7 +50,12 @@ void I3cMcuxpressoInitiator::Enable() {
     return;
   }
 
+  // Acquire the clock_tree element. Note that this function only requires the
+  // IP clock and not the functional clock. However, ClockMcuxpressoClockIp
+  // only provides the combined element, so that's what we use here.
+  // Make sure it's released on any function exits through a scoped guard.
   PW_CHECK_OK(clock_tree_element_.Acquire());
+  pw::ScopeGuard guard([this] { clock_tree_element_.Release().IgnoreError(); });
 
   i3c_master_config_t masterConfig;
   I3C_MasterGetDefaultConfig(&masterConfig);
@@ -79,15 +68,7 @@ void I3cMcuxpressoInitiator::Enable() {
 
   I3C_MasterInit(base_, &masterConfig, CLOCK_GetI3cClkFreq());
 
-  // The I3C handle differs in that it takes a struct of three callbacks.
-  initiator_callbacks_ = {
-      .slave2Master = nullptr,
-      .ibiCallback = nullptr,
-      .transferComplete = I3cMcuxpressoInitiator::TransferCompleteCallback};
-
-  // Create the handle for the non-blocking transfer and register callback.
-  I3C_MasterTransferCreateHandle(base_, &handle_, &initiator_callbacks_, this);
-
+  driver_.Init(base_);
   enabled_ = true;
 }
 
@@ -97,37 +78,25 @@ void I3cMcuxpressoInitiator::Disable() {
     return;
   }
 
-  I3C_MasterDeinit(base_);
-  clock_tree_element_.Release().IgnoreError();
+  // Acquire the clock_tree element. Note that this function only requires the
+  // IP clock and not the functional clock. However, ClockMcuxpressoClockIp
+  // only provides the combined element, so that's what we use here.
+  // Make sure it's released on any function exits through a scoped guard.
+  PW_CHECK_OK(clock_tree_element_.Acquire());
+  pw::ScopeGuard guard([this] { clock_tree_element_.Release().IgnoreError(); });
+
+  driver_.DeInit();
   enabled_ = false;
 }
 
 I3cMcuxpressoInitiator::~I3cMcuxpressoInitiator() { Disable(); }
 
-void I3cMcuxpressoInitiator::TransferCompleteCallback(I3C_Type*,
-                                                      i3c_master_handle_t*,
-                                                      status_t status,
-                                                      void* initiator_ptr) {
-  I3cMcuxpressoInitiator& initiator =
-      *static_cast<I3cMcuxpressoInitiator*>(initiator_ptr);
-  initiator.transfer_status_ = status;
-  initiator.callback_complete_notification_.release();
-}
-
-Status I3cMcuxpressoInitiator::InitiateNonBlockingTransferUntil(
+Status I3cMcuxpressoInitiator::InitiateTransferUntil(
     chrono::SystemClock::time_point deadline, i3c_master_transfer_t* transfer) {
-  const status_t status =
-      I3C_MasterTransferNonBlocking(base_, &handle_, transfer);
-  if (status != kStatus_Success) {
-    return HalStatusToPwStatus(status);
-  }
-
-  if (!callback_complete_notification_.try_acquire_until(deadline)) {
-    I3C_MasterTransferAbort(base_, &handle_);
-    return Status::DeadlineExceeded();
-  }
-
-  return HalStatusToPwStatus(transfer_status_);
+  // Acquire the clock_tree_element. Make sure it's released on any function
+  // exits through a scoped guard.
+  PW_CHECK_OK(clock_tree_element_.Acquire());
+  return driver_.InitiateTransferUntil(deadline, transfer);
 }
 
 pw::Status I3cMcuxpressoInitiator::SetDynamicAddressList(
@@ -188,7 +157,6 @@ pw::Status I3cMcuxpressoInitiator::SetStaticAddressList(
 pw::Status I3cMcuxpressoInitiator::DoSetDasa(pw::i2c::Address static_addr) {
   std::array<std::byte, 1> dasa_buffer = {
       static_cast<std::byte>(static_addr.GetAddress() << 1)};
-  PW_LOG_INFO("  sending SETDASA 0x%02x", static_addr.GetAddress());
   PW_TRY(DoTransferCcc(
       I3cCccAction::kWrite, I3cCcc::kSetdasaDirect, static_addr, dasa_buffer));
 
@@ -230,9 +198,6 @@ pw::Status I3cMcuxpressoInitiator::AddAssignedI3cAddress(
                 i3c_assigned_addresses_.end(),
                 address) == i3c_assigned_addresses_.end()) {
     i3c_assigned_addresses_.push_back(address);
-  } else {
-    PW_LOG_WARN("Address was already in i3c_assigned_addresses_: 0x%02x",
-                address.GetAddress());
   }
   return pw::OkStatus();
 }
@@ -242,9 +207,6 @@ void I3cMcuxpressoInitiator::ForgetAssignedAddress(pw::i2c::Address address) {
       i3c_assigned_addresses_.begin(), i3c_assigned_addresses_.end(), address);
   if (to_erase != i3c_assigned_addresses_.end()) {
     i3c_assigned_addresses_.erase(to_erase);
-  } else {
-    PW_LOG_WARN("Request to forget unknown address: 0x%02x",
-                address.GetAddress());
   }
 }
 
@@ -293,6 +255,11 @@ pw::Result<uint16_t> I3cMcuxpressoInitiator::GetMaxWriteLength(
 pw::Status I3cMcuxpressoInitiator::Initialize() {
   std::lock_guard lock(mutex_);
   i3c_master_config_t masterConfig;
+
+  // Acquire the clock_tree_element. Make sure it's released on any function
+  // exits through a scoped guard.
+  PW_CHECK_OK(clock_tree_element_.Acquire());
+  pw::ScopeGuard guard([this] { clock_tree_element_.Release().IgnoreError(); });
 
   // Initialize I3C master with low I3C speed to match I3C timing requirement
   // (mipi_I3C-Basic_specification_v1-1-1 section 6.2 Table 86 I3C Open Drain
@@ -371,12 +338,25 @@ pw::Status I3cMcuxpressoInitiator::DoTransferCcc(I3cCccAction rnw,
                                                  I3cCcc ccc_id,
                                                  pw::i2c::Address address,
                                                  pw::ByteSpan buffer) {
+  // CCC commands are all small packets that should not incur any delay.
+  // Hitting a timeout is unexpected. We set a large delay here so that
+  // any timeout is noticeable.
+  constexpr auto kCccTimeout = std::chrono::seconds(1);
+
+  chrono::SystemClock::time_point kCccDeadline =
+      chrono::SystemClock::TimePointAfterAtLeast(kCccTimeout);
+
   status_t status;
   i3c_master_transfer_t transfer;
 
   if (!enabled_) {
     return pw::Status::FailedPrecondition();
   }
+
+  // Acquire the clock_tree_element. Make sure it's released on any function
+  // exits through a scoped guard.
+  PW_CHECK_OK(clock_tree_element_.Acquire());
+  pw::ScopeGuard guard([this] { clock_tree_element_.Release().IgnoreError(); });
 
   if (!(to_underlying(ccc_id) & kCccDirectBit)) {  // broadcast
     transfer.flags = kI3C_TransferDefaultFlag;
@@ -397,10 +377,8 @@ pw::Status I3cMcuxpressoInitiator::DoTransferCcc(I3cCccAction rnw,
     transfer.data = nullptr;
     transfer.dataSize = 0;
     transfer.busType = kI3C_TypeI3CSdr;
-    status = I3C_MasterTransferBlocking(base_, &transfer);
-    if (status != kStatus_Success) {
-      return HalStatusToPwStatus(status);
-    }
+
+    PW_TRY(InitiateTransferUntil(kCccDeadline, &transfer));
 
     transfer.flags = kI3C_TransferRepeatedStartFlag;
     transfer.slaveAddress = uint32_t{address.GetSevenBit()};
@@ -410,7 +388,8 @@ pw::Status I3cMcuxpressoInitiator::DoTransferCcc(I3cCccAction rnw,
     transfer.data = buffer.data();
     transfer.dataSize = buffer.size();
     transfer.busType = kI3C_TypeI3CSdr;
-    status |= I3C_MasterTransferBlocking(base_, &transfer);
+
+    return InitiateTransferUntil(kCccDeadline, &transfer);
   }
   return HalStatusToPwStatus(status);
 }
@@ -428,7 +407,12 @@ Status I3cMcuxpressoInitiator::DoTransferFor(
     return pw::Status::FailedPrecondition();
   }
 
-  pw::Status status = pw::OkStatus();
+  // Acquire the clock_tree element here so we don't acquire/release it for
+  // each message. Make sure it's released on any function exits through a
+  // scoped guard.
+  PW_CHECK_OK(clock_tree_element_.Acquire());
+  pw::ScopeGuard guard([this] { clock_tree_element_.Release().IgnoreError(); });
+
   for (unsigned int i = 0; i < messages.size(); ++i) {
     if (chrono::SystemClock::now() > deadline) {
       return pw::Status::DeadlineExceeded();
@@ -467,22 +451,13 @@ Status I3cMcuxpressoInitiator::DoTransferFor(
       // The i2c mode is not working with NonBlocking transfers.
       // TODO(b/406239331): investigate NonBlocking issue further.
       status_t sdk_status = I3C_MasterTransferBlocking(base_, &transfer);
-      status = HalStatusToPwStatus(sdk_status);
+      PW_TRY(HalStatusToPwStatus(sdk_status));
     } else {
-      status = InitiateNonBlockingTransferUntil(deadline, &transfer);
-    }
-
-    if (!status.ok()) {
-      PW_LOG_WARN("error on submessage %d of %d: status=%d %s",
-                  i,
-                  messages.size(),
-                  status.code(),
-                  status.str());
-      break;
+      PW_TRY(InitiateTransferUntil(deadline, &transfer));
     }
   }
 
-  return status;
+  return pw::OkStatus();
 }
 
 pw::Result<i3c_bus_type_t> I3cMcuxpressoInitiator::ValidateAndDetermineProtocol(

@@ -22,10 +22,7 @@
 
 #include "pw_polyfill/static_assert.h"
 
-/// @defgroup pw_preprocessor_internal
-
-/// @defgroup pw_preprocessor_compiler
-/// @{
+/// @submodule{pw_preprocessor,compiler}
 
 /// Marks a struct or class as packed.
 ///
@@ -270,33 +267,6 @@
 #define PW_ATTRIBUTE_LIFETIME_BOUND
 #endif  // PW_ATTRIBUTE_LIFETIME_BOUND
 
-/// `PW_ADD_OVERFLOW` adds two integers while checking for overflow.
-///
-/// Returns true if the result of `a + b` overflows the type of `out`; otherwise
-/// stores the result in `out` and returns false.
-///
-/// It's recommended to use @cpp_func{pw::CheckedAdd} or
-/// @cpp_func{pw::CheckedIncrement} instead.
-#define PW_ADD_OVERFLOW(a, b, out) __builtin_add_overflow(a, b, out)
-
-/// `PW_SUB_OVERFLOW` subtracts an integer from another while checking for
-/// overflow.
-///
-/// Returns true if the result of `a - b` overflows the type of `out`; otherwise
-/// stores the result in `out` and returns false.
-///
-/// It's recommended to use @cpp_func{pw::CheckedSub} or
-/// @cpp_func{pw::CheckedDecrement} instead.
-#define PW_SUB_OVERFLOW(a, b, out) __builtin_sub_overflow(a, b, out)
-
-/// `PW_MUL_OVERFLOW` multiplies two integers while checking for overflow.
-///
-/// Returns true if the result of `a * b` overflows the type of `out`; otherwise
-/// stores the result in `out` and returns false.
-///
-/// It's recommended to use @cpp_func{pw::CheckedMul} instead.
-#define PW_MUL_OVERFLOW(a, b, out) __builtin_mul_overflow(a, b, out)
-
 /// Evaluates to 1 if `__VA_OPT__` is supported, regardless of the C or C++
 /// standard in use.
 #if (defined(__clang_major__) && __clang_major__ < 9) || \
@@ -304,7 +274,6 @@
 #define PW_VA_OPT_SUPPORTED() 0  // Don't bother checking on old compilers.
 #else
 #define PW_VA_OPT_SUPPORTED() _PW_VA_OPT_SUPPORTED()
-/// @}
 
 #define _PW_VA_OPT_SUPPORTED(...) _PW_VA_OPT_SUPPORTED_##__VA_OPT__()
 #define _PW_VA_OPT_SUPPORTED_ 1
@@ -320,3 +289,5 @@
 #else
 #define PW_NO_UNIQUE_ADDRESS
 #endif  // PW_NO_UNIQUE_ADDRESS
+
+/// @endsubmodule

@@ -17,6 +17,7 @@
 #include <pw_bluetooth/hci_android.emb.h>
 #include <pw_bluetooth/hci_commands.emb.h>
 #include <pw_bytes/endian.h>
+#include <pw_result/result.h>
 
 #include "pw_bluetooth_sapphire/internal/host/common/byte_buffer.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
@@ -37,7 +38,7 @@ using bt::UpperBits;
 using EventCallbackResult = CommandChannel::EventCallbackResult;
 
 constexpr pw::chrono::SystemClock::duration kCommandTimeout =
-    std::chrono::seconds(12);
+    std::chrono::seconds(20);
 
 using TestingBase =
     bt::testing::FakeDispatcherControllerTest<bt::testing::MockController>;
@@ -105,13 +106,14 @@ TEST_F(CommandChannelTest, SingleRequestResponse) {
   auto reset =
       hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
           hci_spec::kReset);
-  CommandChannel::TransactionId id = cmd_channel()->SendCommand(
+  pw::Result<CommandChannel::TransactionId> id = cmd_channel()->SendCommand(
       std::move(reset),
       [&id, test_obj, this](CommandChannel::TransactionId callback_id,
                             const EventPacket& event) {
         auto view =
             event.view<pw::bluetooth::emboss::SimpleCommandCompleteEventView>();
-        EXPECT_EQ(id, callback_id);
+        EXPECT_TRUE(id.ok());
+        EXPECT_EQ(id.value(), callback_id);
         EXPECT_EQ(pw::bluetooth::emboss::EventCode::COMMAND_COMPLETE,
                   view.command_complete().header().event_code().Read());
         EXPECT_EQ(
@@ -154,12 +156,13 @@ TEST_F(CommandChannelTest, SingleAsynchronousRequest) {
   EXPECT_CMD_PACKET_OUT(test_device(), req, &rsp0);
 
   // Send HCI_Inquiry
-  CommandChannel::TransactionId id;
+  pw::Result<CommandChannel::TransactionId> id;
   int cb_count = 0;
   auto cb = [&cb_count, &id, this](CommandChannel::TransactionId callback_id,
                                    const EventPacket& event) {
     cb_count++;
-    EXPECT_EQ(callback_id, id);
+    EXPECT_TRUE(id.ok());
+    EXPECT_EQ(callback_id, id.value());
     if (cb_count == 1) {
       ASSERT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
       auto view = event.view<pw::bluetooth::emboss::CommandStatusEventView>();
@@ -214,10 +217,11 @@ TEST_F(CommandChannelTest, SingleRequestWithStatusResponse) {
   EXPECT_CMD_PACKET_OUT(test_device(), req, &rsp);
 
   // Send HCI_Reset
-  CommandChannel::TransactionId id;
+  pw::Result<CommandChannel::TransactionId> id;
   auto complete_cb = [&id](CommandChannel::TransactionId callback_id,
                            const EventPacket& event) {
-    EXPECT_EQ(callback_id, id);
+    EXPECT_TRUE(id.ok());
+    EXPECT_EQ(callback_id, id.value());
     EXPECT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
     auto view = event.view<pw::bluetooth::emboss::CommandStatusEventView>();
     EXPECT_EQ(pw::bluetooth::emboss::StatusCode::SUCCESS, view.status().Read());
@@ -393,14 +397,14 @@ TEST_F(CommandChannelTest, QueuedCommands) {
   auto reset =
       hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
           hci_spec::kReset);
-  cmd_channel()->SendCommand(std::move(reset), cb);
+  cmd_channel()->SendCommand(std::move(reset), cb).IgnoreError();
   auto inquiry_cancel = hci::CommandPacket::New<
       pw::bluetooth::emboss::InquiryCancelCommandWriter>(
       hci_spec::kInquiryCancel);
-  cmd_channel()->SendCommand(std::move(inquiry_cancel), cb);
+  cmd_channel()->SendCommand(std::move(inquiry_cancel), cb).IgnoreError();
   reset = hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
       hci_spec::kReset);
-  cmd_channel()->SendCommand(std::move(reset), cb);
+  cmd_channel()->SendCommand(std::move(reset), cb).IgnoreError();
 
   RunUntilIdle();
 
@@ -464,16 +468,18 @@ TEST_F(CommandChannelTest, AsynchronousCommands) {
   EXPECT_CMD_PACKET_OUT(test_device(), req_reset, &rsp_resetstatus);
   EXPECT_CMD_PACKET_OUT(test_device(), req_inqcancel, &rsp_inqstatus);
 
-  CommandChannel::TransactionId id1, id2;
+  pw::Result<CommandChannel::TransactionId> id1, id2;
   size_t cb_count = 0u;
 
   auto cb = [&id1, &id2, &cb_count, kTestEventCode0](
                 CommandChannel::TransactionId callback_id,
                 const EventPacket& event) {
     if (cb_count < 2) {
-      EXPECT_EQ(id1, callback_id);
+      EXPECT_TRUE(id1.ok());
+      EXPECT_EQ(id1.value(), callback_id);
     } else {
-      EXPECT_EQ(id2, callback_id);
+      EXPECT_TRUE(id2.ok());
+      EXPECT_EQ(id2.value(), callback_id);
     }
     if ((cb_count % 2) == 0) {
       EXPECT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
@@ -576,13 +582,14 @@ TEST_F(CommandChannelTest, AsyncQueueWhenBlocked) {
 
   RunUntilIdle();
 
-  CommandChannel::TransactionId id;
+  pw::Result<CommandChannel::TransactionId> id;
   size_t cb_count = 0;
   auto cb = [&cb_count, &id, kTestEventCode0](
                 CommandChannel::TransactionId callback_id,
                 const EventPacket& event) {
     cb_count++;
-    EXPECT_EQ(callback_id, id);
+    EXPECT_TRUE(id.ok());
+    EXPECT_EQ(callback_id, id.value());
     if (cb_count == 1) {
       ASSERT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
       auto view = event.view<pw::bluetooth::emboss::CommandStatusEventView>();
@@ -602,7 +609,7 @@ TEST_F(CommandChannelTest, AsyncQueueWhenBlocked) {
 
   RunUntilIdle();
 
-  ASSERT_NE(0u, id);
+  ASSERT_TRUE(id.ok());
   ASSERT_EQ(0u, transaction_count);
 
   // This returns invalid because an async command is registered.
@@ -675,7 +682,7 @@ TEST_F(CommandChannelTest, EventHandlerBasic) {
   auto transaction_id = cmd_channel()->SendCommand(
       std::move(reset), [](auto, const hci::EventPacket&) {}, kTestEventCode0);
 
-  EXPECT_EQ(0u, transaction_id);
+  EXPECT_FALSE(transaction_id.ok());
 
   test_device()->SendCommandChannelPacket(cmd_status);
   test_device()->SendCommandChannelPacket(cmd_complete);
@@ -780,17 +787,17 @@ TEST_F(CommandChannelTest, EventHandlerEventWhileTransactionPending) {
   auto reset =
       hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
           hci_spec::kReset);
-  CommandChannel::TransactionId id =
+  pw::Result<CommandChannel::TransactionId> id =
       cmd_channel()->SendCommand(std::move(reset),
                                  hci::CommandChannel::CommandCallback(nullptr),
                                  kTestEventCode);
-  EXPECT_EQ(0u, id);
+  EXPECT_FALSE(id.ok());
 
   reset = hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
       hci_spec::kReset);
   id = cmd_channel()->SendCommand(
       std::move(reset), hci::CommandChannel::CommandCallback(nullptr));
-  EXPECT_NE(0u, id);
+  EXPECT_TRUE(id.ok());
 
   RunUntilIdle();
 
@@ -799,8 +806,7 @@ TEST_F(CommandChannelTest, EventHandlerEventWhileTransactionPending) {
 
 // Tests:
 //  - Calling RemoveQueuedCommand on a synchronous command that has already been
-//  sent to the
-//    controller returns false.
+//    sent to the controller returns false.
 //  - The command still completes and notifies the callback.
 TEST_F(CommandChannelTest, RemoveQueuedSyncCommandPendingStatus) {
   auto req_reset =
@@ -828,12 +834,12 @@ TEST_F(CommandChannelTest, RemoveQueuedSyncCommandPendingStatus) {
     cmd_cb_count++;
   };
   auto cmd_id = cmd_channel()->SendCommand(std::move(cmd), std::move(cmd_cb));
-  EXPECT_NE(0u, cmd_id);
+  EXPECT_TRUE(cmd_id.ok());
 
   RunUntilIdle();
 
   EXPECT_EQ(1, transaction_count);
-  EXPECT_FALSE(cmd_channel()->RemoveQueuedCommand(cmd_id));
+  EXPECT_FALSE(cmd_channel()->RemoveQueuedCommand(cmd_id.value()));
   test_device()->SendCommandChannelPacket(rsp_reset);
 
   RunUntilIdle();
@@ -881,18 +887,18 @@ TEST_F(CommandChannelTest, RemoveQueuedQueuedSyncCommand) {
   int event_count0 = 0;
   auto id0 = cmd_channel()->SendCommand(
       std::move(reset), std::bind(event_cb, _1, _2, &event_count0));
-  EXPECT_NE(0u, id0);
+  EXPECT_TRUE(id0.ok());
   reset = hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
       hci_spec::kReset);
   int event_count1 = 0;
   auto id1 = cmd_channel()->SendCommand(
       std::move(reset), std::bind(event_cb, _1, _2, &event_count1));
-  EXPECT_NE(0u, id1);
+  EXPECT_TRUE(id1.ok());
 
   RunUntilIdle();
 
   EXPECT_EQ(1, transaction_count);
-  EXPECT_TRUE(cmd_channel()->RemoveQueuedCommand(id1));
+  EXPECT_TRUE(cmd_channel()->RemoveQueuedCommand(id1.value()));
 
   RunUntilIdle();
 
@@ -971,19 +977,19 @@ TEST_F(CommandChannelTest, RemoveQueuedQueuedAsyncCommand) {
       std::move(packet),
       std::bind(event_cb, _1, _2, &event_count0),
       hci_spec::kReadRemoteSupportedFeaturesCompleteEventCode);
-  EXPECT_NE(0u, id0);
+  EXPECT_TRUE(id0.ok());
   packet = MakeReadRemoteSupportedFeatures(0x0001);
   int event_count1 = 0;
   auto id1 = cmd_channel()->SendCommand(
       std::move(packet),
       std::bind(event_cb, _1, _2, &event_count1),
       hci_spec::kReadRemoteSupportedFeaturesCompleteEventCode);
-  EXPECT_NE(0u, id1);
+  EXPECT_TRUE(id1.ok());
 
   RunUntilIdle();
 
   EXPECT_EQ(1, transaction_count);
-  EXPECT_TRUE(cmd_channel()->RemoveQueuedCommand(id1));
+  EXPECT_TRUE(cmd_channel()->RemoveQueuedCommand(id1.value()));
 
   RunUntilIdle();
 
@@ -1027,12 +1033,12 @@ TEST_F(CommandChannelTest, RemoveQueuedCompletedAsyncCommand) {
       std::move(packet),
       std::move(event_cb),
       hci_spec::kReadRemoteSupportedFeaturesCompleteEventCode);
-  EXPECT_NE(0u, id);
+  EXPECT_TRUE(id.ok());
 
   RunUntilIdle();
 
   EXPECT_EQ(2, event_count);
-  EXPECT_FALSE(cmd_channel()->RemoveQueuedCommand(id));
+  EXPECT_FALSE(cmd_channel()->RemoveQueuedCommand(id.value()));
 
   RunUntilIdle();
 
@@ -1054,11 +1060,12 @@ TEST_F(CommandChannelTest, RemoveQueuedAsyncCommandPendingUpdate) {
   test_device()->SetTransactionCallback(
       [&transaction_count] { transaction_count++; });
 
-  CommandChannel::TransactionId cmd_id;
+  pw::Result<CommandChannel::TransactionId> cmd_id;
   int cmd_events = 0;
   auto cmd_cb = [&cmd_id, &cmd_events](CommandChannel::TransactionId id,
                                        const EventPacket& event) {
-    EXPECT_EQ(cmd_id, id);
+    EXPECT_TRUE(cmd_id.ok());
+    EXPECT_EQ(cmd_id.value(), id);
     if (cmd_events == 0) {
       EXPECT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
     }
@@ -1070,12 +1077,12 @@ TEST_F(CommandChannelTest, RemoveQueuedAsyncCommandPendingUpdate) {
       std::move(cmd_packet),
       std::move(cmd_cb),
       hci_spec::kReadRemoteSupportedFeaturesCompleteEventCode);
-  EXPECT_NE(0u, cmd_id);
+  EXPECT_TRUE(cmd_id.ok());
 
   RunUntilIdle();
 
   EXPECT_EQ(0, cmd_events);
-  EXPECT_FALSE(cmd_channel()->RemoveQueuedCommand(cmd_id));
+  EXPECT_FALSE(cmd_channel()->RemoveQueuedCommand(cmd_id.value()));
 
   RunUntilIdle();
 
@@ -1103,11 +1110,11 @@ TEST_F(CommandChannelTest, RemoveQueuedAsyncCommandPendingCompletion) {
   test_device()->SetTransactionCallback(
       [&transaction_count] { transaction_count++; });
 
-  CommandChannel::TransactionId cmd_id;
+  pw::Result<CommandChannel::TransactionId> cmd_id;
   int cmd_events = 0;
   auto cmd_cb = [&cmd_id, &cmd_events](CommandChannel::TransactionId id,
                                        const EventPacket& event) {
-    EXPECT_EQ(cmd_id, id);
+    EXPECT_EQ(cmd_id.value(), id);
     if (cmd_events == 0) {
       EXPECT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
     }
@@ -1119,12 +1126,12 @@ TEST_F(CommandChannelTest, RemoveQueuedAsyncCommandPendingCompletion) {
       std::move(cmd_packet),
       std::move(cmd_cb),
       hci_spec::kReadRemoteSupportedFeaturesCompleteEventCode);
-  EXPECT_NE(0u, cmd_id);
+  EXPECT_TRUE(cmd_id.ok());
 
   RunUntilIdle();
 
   EXPECT_EQ(1, cmd_events);
-  EXPECT_FALSE(cmd_channel()->RemoveQueuedCommand(cmd_id));
+  EXPECT_FALSE(cmd_channel()->RemoveQueuedCommand(cmd_id.value()));
 
   RunUntilIdle();
 
@@ -1354,8 +1361,9 @@ TEST_F(CommandChannelTest,
   auto packet = CommandPacket::New<pw::bluetooth::emboss::InquiryCommandView>(
       hci_spec::kInquiry,
       pw::bluetooth::emboss::CommandHeader::IntrinsicSizeInBytes());
-  cmd_channel()->SendCommand(
-      std::move(packet), std::move(async_cmd_cb), kTestEventCode);
+  cmd_channel()
+      ->SendCommand(std::move(packet), std::move(async_cmd_cb), kTestEventCode)
+      .IgnoreError();
 
   // clang-format off
   auto event_bytes = StaticByteBuffer(
@@ -1429,15 +1437,13 @@ TEST_F(CommandChannelTest, CommandTimeoutCallback) {
   auto packet =
       hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
           hci_spec::kReset);
-  CommandChannel::TransactionId id1 =
-      cmd_channel()->SendCommand(std::move(packet), cb);
-  ASSERT_NE(0u, id1);
+  auto id1 = cmd_channel()->SendCommand(std::move(packet), cb);
+  ASSERT_TRUE(id1.ok());
 
   packet = hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
       hci_spec::kReset);
-  CommandChannel::TransactionId id2 =
-      cmd_channel()->SendCommand(std::move(packet), cb);
-  ASSERT_NE(0u, id2);
+  auto id2 = cmd_channel()->SendCommand(std::move(packet), cb);
+  ASSERT_TRUE(id2.ok());
 
   // Run the loop until the command timeout task gets scheduled.
   RunUntilIdle();
@@ -1477,15 +1483,13 @@ TEST_F(CommandChannelTest, DestroyChannelInTimeoutCallback) {
   auto packet =
       hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
           hci_spec::kReset);
-  CommandChannel::TransactionId id1 =
-      cmd_channel()->SendCommand(std::move(packet), cb);
-  ASSERT_NE(0u, id1);
+  auto id1 = cmd_channel()->SendCommand(std::move(packet), cb);
+  ASSERT_TRUE(id1.ok());
 
   packet = hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
       hci_spec::kReset);
-  CommandChannel::TransactionId id2 =
-      cmd_channel()->SendCommand(std::move(packet), cb);
-  ASSERT_NE(0u, id2);
+  auto id2 = cmd_channel()->SendCommand(std::move(packet), cb);
+  ASSERT_TRUE(id2.ok());
 
   RunFor(kCommandTimeout);
   EXPECT_EQ(1u, timeout_cb_count);
@@ -1510,9 +1514,8 @@ TEST_F(CommandChannelTest, CommandsAndEventsIgnoredAfterCommandTimeout) {
   auto packet =
       hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
           hci_spec::kReset);
-  CommandChannel::TransactionId id1 =
-      cmd_channel()->SendCommand(std::move(packet), cb);
-  ASSERT_NE(0u, id1);
+  auto id1 = cmd_channel()->SendCommand(std::move(packet), cb);
+  ASSERT_TRUE(id1.ok());
 
   // Run the loop until the command timeout task gets scheduled.
   RunUntilIdle();
@@ -1524,9 +1527,8 @@ TEST_F(CommandChannelTest, CommandsAndEventsIgnoredAfterCommandTimeout) {
   // Additional commands should be ignored.
   packet = hci::CommandPacket::New<pw::bluetooth::emboss::ResetCommandWriter>(
       hci_spec::kReset);
-  CommandChannel::TransactionId id2 =
-      cmd_channel()->SendCommand(std::move(packet), cb);
-  EXPECT_EQ(0u, id2);
+  auto id2 = cmd_channel()->SendCommand(std::move(packet), cb);
+  EXPECT_FALSE(id2.ok());
   // No command should be sent.
   RunUntilIdle();
 
@@ -1575,7 +1577,7 @@ TEST_F(CommandChannelTest, AsynchronousCommandChaining) {
   EXPECT_CMD_PACKET_OUT(test_device(), req_reset, &rsp_resetstatus);
   EXPECT_CMD_PACKET_OUT(test_device(), req_reset, &rsp_resetstatus);
 
-  CommandChannel::TransactionId id1, id2;
+  pw::Result<CommandChannel::TransactionId> id1, id2;
   CommandChannel::CommandCallback cb;
   size_t cb_count = 0u;
 
@@ -1587,9 +1589,11 @@ TEST_F(CommandChannelTest, AsynchronousCommandChaining) {
         kTestEventCode0](CommandChannel::TransactionId callback_id,
                          const EventPacket& event) {
     if (cb_count < kExpectedCallbacksPerCommand) {
-      EXPECT_EQ(id1, callback_id);
+      EXPECT_TRUE(id1.ok());
+      EXPECT_EQ(id1.value(), callback_id);
     } else {
-      EXPECT_EQ(id2, callback_id);
+      EXPECT_TRUE(id2.ok());
+      EXPECT_EQ(id2.value(), callback_id);
     }
     if ((cb_count % 2) == 0) {
       // First event from each command - CommandStatus
@@ -1701,7 +1705,7 @@ TEST_F(CommandChannelTest, ExclusiveCommands) {
       pw::bluetooth::emboss::StatusCode::SUCCESS  // Command succeeded
   );
 
-  CommandChannel::TransactionId id1, id2, id3;
+  pw::Result<CommandChannel::TransactionId> id1, id2, id3;
   CommandChannel::CommandCallback exclusive_cb;
   size_t exclusive_cb_count = 0u;
 
@@ -1734,7 +1738,8 @@ TEST_F(CommandChannelTest, ExclusiveCommands) {
     switch (exclusive_cb_count) {
       case 0: {
         // Status for kExclusiveOne -> Send kExclusiveTwo (queued)
-        EXPECT_EQ(id1, callback_id);
+        EXPECT_TRUE(id1.ok());
+        EXPECT_EQ(id1.value(), callback_id);
         EXPECT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
         EXPECT_EQ(pw::bluetooth::emboss::StatusCode::SUCCESS,
                   event.view<pw::bluetooth::emboss::CommandStatusEventView>()
@@ -1747,12 +1752,13 @@ TEST_F(CommandChannelTest, ExclusiveCommands) {
                                                 exclusive_cb.share(),
                                                 kExclTwoCompleteEvent,
                                                 {kExclusiveOne});
-        std::cout << "queued Exclusive Two: " << id2 << std::endl;
+        std::cout << "queued Exclusive Two: " << id2.value() << std::endl;
         break;
       }
       case 1: {
         // Complete for kExclusiveOne -> Resend kExclusiveOne
-        EXPECT_EQ(id1, callback_id);
+        EXPECT_TRUE(id1.ok());
+        EXPECT_EQ(id1.value(), callback_id);
         EXPECT_EQ(kExclOneCompleteEvent, event.event_code());
         // Add the second command when the first one completes.
         auto packet =
@@ -1762,15 +1768,18 @@ TEST_F(CommandChannelTest, ExclusiveCommands) {
                                                 exclusive_cb.share(),
                                                 kExclOneCompleteEvent,
                                                 {kExclusiveTwo});
-        std::cout << "queued Second Exclusive One: " << id3 << std::endl;
+        std::cout << "queued Second Exclusive One: " << id3.value()
+                  << std::endl;
         packet = CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(
             kNonExclusive);
-        cmd_channel->SendCommand(std::move(packet), nonexclusive_cb.share());
+        cmd_channel->SendCommand(std::move(packet), nonexclusive_cb.share())
+            .IgnoreError();
 
         break;
       }
       case 2: {  // Status for kExclusiveTwo
-        EXPECT_EQ(id2, callback_id);
+        EXPECT_TRUE(id2.ok());
+        EXPECT_EQ(id2.value(), callback_id);
         EXPECT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
         EXPECT_EQ(pw::bluetooth::emboss::StatusCode::SUCCESS,
                   event.view<pw::bluetooth::emboss::CommandStatusEventView>()
@@ -1779,12 +1788,14 @@ TEST_F(CommandChannelTest, ExclusiveCommands) {
         break;
       }
       case 3: {  // Complete for kExclusiveTwo
-        EXPECT_EQ(id2, callback_id);
+        EXPECT_TRUE(id2.ok());
+        EXPECT_EQ(id2.value(), callback_id);
         EXPECT_EQ(kExclTwoCompleteEvent, event.event_code());
         break;
       }
       case 4: {  // Status for Second kExclusiveOne
-        EXPECT_EQ(id3, callback_id);
+        EXPECT_TRUE(id3.ok());
+        EXPECT_EQ(id3.value(), callback_id);
         EXPECT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
         EXPECT_EQ(pw::bluetooth::emboss::StatusCode::SUCCESS,
                   event.view<pw::bluetooth::emboss::CommandStatusEventView>()
@@ -1793,7 +1804,8 @@ TEST_F(CommandChannelTest, ExclusiveCommands) {
         break;
       }
       case 5: {  // Complete for Second kExclusiveOne
-        EXPECT_EQ(id3, callback_id);
+        EXPECT_TRUE(id3.ok());
+        EXPECT_EQ(id3.value(), callback_id);
         EXPECT_EQ(kExclOneCompleteEvent, event.event_code());
         break;
       }
@@ -1814,10 +1826,12 @@ TEST_F(CommandChannelTest, ExclusiveCommands) {
       exclusive_cb.share(),
       kExclOneCompleteEvent,
       {kExclusiveTwo});
-  cmd_channel()->SendCommand(
-      CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(
-          kNonExclusive),
-      nonexclusive_cb.share());
+  cmd_channel()
+      ->SendCommand(
+          CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(
+              kNonExclusive),
+          nonexclusive_cb.share())
+      .IgnoreError();
   RunUntilIdle();
   // Should have received the ExclusiveOne status but not the complete.
   // ExclusiveTwo should be queued.
@@ -1842,10 +1856,12 @@ TEST_F(CommandChannelTest, ExclusiveCommands) {
       test_device(), nonexclusive_cmd, &nonexclusive_complete);
   EXPECT_CMD_PACKET_OUT(test_device(), excl_one_cmd, &rsp_excl_one_status);
   test_device()->SendCommandChannelPacket(rsp_two_complete);
-  cmd_channel()->SendCommand(
-      CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(
-          kNonExclusive),
-      nonexclusive_cb.share());
+  cmd_channel()
+      ->SendCommand(
+          CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(
+              kNonExclusive),
+          nonexclusive_cb.share())
+      .IgnoreError();
   RunUntilIdle();
   EXPECT_EQ(5u,
             exclusive_cb_count);  // +2: rsp_two_complete, rsp_excl_one_status
@@ -1875,7 +1891,7 @@ TEST_F(CommandChannelTest, SendCommandFailsIfEventHandlerInstalled) {
           hci_spec::kReset);
   auto transaction_id = cmd_channel()->SendCommand(
       std::move(reset), [](auto, const hci::EventPacket&) {}, kTestEventCode0);
-  EXPECT_EQ(0u, transaction_id);
+  EXPECT_FALSE(transaction_id.ok());
 }
 
 TEST_F(CommandChannelTest, EventHandlerResults) {
@@ -1954,7 +1970,7 @@ TEST_F(CommandChannelTest, SendCommandWithLEMetaEventSubeventRsp) {
   };
   auto id = cmd_channel()->SendLeAsyncCommand(
       std::move(cmd_packet), std::move(event_cb), kSubeventCode);
-  EXPECT_NE(0u, id);
+  EXPECT_TRUE(id.ok());
 
   RunUntilIdle();
   EXPECT_EQ(1u, event_count);
@@ -1984,24 +2000,28 @@ TEST_F(
                 kSubeventCode, [](const EventPacket&) {
                   return EventCallbackResult::kContinue;
                 }));
-  EXPECT_EQ(
-      0u,
-      cmd_channel()->SendLeAsyncCommand(
-          CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(kOpCode),
-          [](auto, const EventPacket&) {},
-          kSubeventCode));
+  EXPECT_FALSE(
+      cmd_channel()
+          ->SendLeAsyncCommand(
+              CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(
+                  kOpCode),
+              [](auto, const EventPacket&) {},
+              kSubeventCode)
+          .ok());
 
   auto cmd = StaticByteBuffer(LowerBits(kOpCode),
                               UpperBits(kOpCode),
                               // parameter total size (0 byte payload)
                               0x00);
   EXPECT_CMD_PACKET_OUT(test_device(), std::move(cmd), );
-  EXPECT_NE(
-      0u,
-      cmd_channel()->SendLeAsyncCommand(
-          CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(kOpCode),
-          [](auto, const EventPacket&) {},
-          kSubeventCode + 1));
+  EXPECT_TRUE(
+      cmd_channel()
+          ->SendLeAsyncCommand(
+              CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(
+                  kOpCode),
+              [](auto, const EventPacket&) {},
+              kSubeventCode + 1)
+          .ok());
   RunUntilIdle();
 }
 
@@ -2072,7 +2092,7 @@ TEST_F(CommandChannelTest,
       CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(kOpCode0),
       std::move(event_cb_0),
       kSubeventCode);
-  EXPECT_NE(0u, id_0);
+  EXPECT_TRUE(id_0.ok());
 
   RunUntilIdle();
   EXPECT_EQ(1u, event_count_0);
@@ -2100,7 +2120,7 @@ TEST_F(CommandChannelTest,
       CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(kOpCode1),
       std::move(event_cb_1),
       kSubeventCode);
-  EXPECT_NE(0u, id_1);
+  EXPECT_TRUE(id_1.ok());
   RunUntilIdle();
   EXPECT_EQ(0u, event_count_1);
 
@@ -2150,26 +2170,26 @@ TEST_F(
     EXPECT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
     event_count++;
   };
-  auto id = cmd_channel()->SendLeAsyncCommand(
+  auto id1 = cmd_channel()->SendLeAsyncCommand(
       CommandPacket::New<pw::bluetooth::emboss::CommandHeaderView>(kOpCode),
       std::move(event_cb),
       kSubeventCode);
-  EXPECT_NE(0u, id);
+  EXPECT_TRUE(id1.ok());
   RunUntilIdle();
   EXPECT_EQ(1u, event_count);
 
   // Async LE command for subevent is already pending, so registering event
   // handler should fail by returning 0.
-  id = cmd_channel()->AddLEMetaEventHandler(
+  CommandChannel::EventHandlerId id2 = cmd_channel()->AddLEMetaEventHandler(
       kSubeventCode,
       [](const EventPacket&) { return EventCallbackResult::kContinue; });
-  EXPECT_EQ(0u, id);
+  EXPECT_EQ(0u, id2);
 
   // Registering event handler for different subevent code should succeed.
-  id = cmd_channel()->AddLEMetaEventHandler(
+  CommandChannel::EventHandlerId id3 = cmd_channel()->AddLEMetaEventHandler(
       static_cast<hci_spec::EventCode>(kSubeventCode + 1),
       [](const EventPacket&) { return EventCallbackResult::kContinue; });
-  EXPECT_NE(0u, id);
+  EXPECT_NE(0u, id3);
 }
 
 #ifndef NINSPECT
@@ -2179,12 +2199,20 @@ TEST_F(CommandChannelTest, InspectHierarchy) {
   auto transactions_matcher =
       AllOf(NodeMatches(AllOf(NameMatches("transactions"))));
 
-  auto command_channel_matcher =
-      AllOf(NodeMatches(AllOf(NameMatches("command_channel"),
-                              PropertyList(UnorderedElementsAre(
-                                  UintIs("allowed_command_packets", 1),
-                                  UintIs("next_event_handler_id", 1))))),
-            ChildrenMatch(UnorderedElementsAre(transactions_matcher)));
+  auto stats_matcher = AllOf(NodeMatches(
+      AllOf(NameMatches("command_response_stats"),
+            PropertyList(UnorderedElementsAre(UintIs("avg_ms", 0),
+                                              UintIs("p95_ms", 0),
+                                              UintIs("p99_ms", 0),
+                                              UintIs("variance_ms_sq", 0),
+                                              StringIs("outliers", ""))))));
+
+  auto command_channel_matcher = AllOf(
+      NodeMatches(AllOf(NameMatches("command_channel"),
+                        PropertyList(UnorderedElementsAre(
+                            UintIs("allowed_command_packets", 1),
+                            UintIs("next_event_handler_id", 1))))),
+      ChildrenMatch(UnorderedElementsAre(transactions_matcher, stats_matcher)));
 
   EXPECT_THAT(inspect::ReadFromVmo(inspector_.DuplicateVmo()).value(),
               ChildrenMatch(ElementsAre(command_channel_matcher)));
@@ -2200,8 +2228,9 @@ TEST_F(CommandChannelTest, InspectHierarchy) {
   EXPECT_CMD_PACKET_OUT(test_device(), req, &rsp0, &rsp1);
 
   int cb_count = 0;
-  auto cb = [&cb_count, this](CommandChannel::TransactionId callback_id,
-                              const EventPacket& event) {
+  auto cb = [&cb_count, &stats_matcher, this](
+                CommandChannel::TransactionId callback_id,
+                const EventPacket& event) {
     cb_count++;
     if (cb_count == 1) {
       ASSERT_EQ(hci_spec::kCommandStatusEventCode, event.event_code());
@@ -2218,7 +2247,8 @@ TEST_F(CommandChannelTest, InspectHierarchy) {
                                   PropertyList(UnorderedElementsAre(
                                       UintIs("allowed_command_packets", 1),
                                       UintIs("next_event_handler_id", 2))))),
-                ChildrenMatch(ElementsAre(transactions_matcher_complete)));
+                ChildrenMatch(UnorderedElementsAre(
+                    transactions_matcher_complete, stats_matcher)));
 
       EXPECT_THAT(inspect::ReadFromVmo(inspector_.DuplicateVmo()).value(),
                   ChildrenMatch(ElementsAre(command_channel_matcher_complete)));
@@ -2232,7 +2262,8 @@ TEST_F(CommandChannelTest, InspectHierarchy) {
                                   PropertyList(UnorderedElementsAre(
                                       UintIs("allowed_command_packets", 1),
                                       UintIs("next_event_handler_id", 2))))),
-                ChildrenMatch(ElementsAre(transactions_matcher_empty)));
+                ChildrenMatch(
+                    ElementsAre(transactions_matcher_empty, stats_matcher)));
     }
   };
 
@@ -2243,8 +2274,9 @@ TEST_F(CommandChannelTest, InspectHierarchy) {
   view.lap().Write(pw::bluetooth::emboss::InquiryAccessCode::GIAC);
   view.inquiry_length().Write(1);
   view.num_responses().Write(0);
-  cmd_channel()->SendCommand(
-      std::move(packet), cb, hci_spec::kInquiryCompleteEventCode);
+  cmd_channel()
+      ->SendCommand(std::move(packet), cb, hci_spec::kInquiryCompleteEventCode)
+      .IgnoreError();
 
   auto inquiry_matcher = AllOf(NodeMatches(
       AllOf(NameMatches("transaction_1"),
@@ -2259,13 +2291,89 @@ TEST_F(CommandChannelTest, InspectHierarchy) {
                               PropertyList(UnorderedElementsAre(
                                   UintIs("allowed_command_packets", 0),
                                   UintIs("next_event_handler_id", 2))))),
-            ChildrenMatch(ElementsAre(transactions_matcher_after_send)));
+            ChildrenMatch(UnorderedElementsAre(transactions_matcher_after_send,
+                                               stats_matcher)));
 
   EXPECT_THAT(inspect::ReadFromVmo(inspector_.DuplicateVmo()).value(),
               ChildrenMatch(ElementsAre(command_channel_matcher_after_send)));
 
   RunUntilIdle();
   EXPECT_EQ(2, cb_count);
+}
+
+TEST_F(CommandChannelTest, ResponseTimeMetrics) {
+  cmd_channel()->AttachInspect(inspector_.GetRoot(), "command_channel");
+
+  auto send_cmd_with_delay = [&](int delay_seconds) {
+    const auto req = testing::InquiryCommandPacket(0x01);
+    const auto rsp_status = StaticByteBuffer(
+        hci_spec::kCommandStatusEventCode,
+        0x04,  // parameter_total_size (3 byte payload)
+        pw::bluetooth::emboss::StatusCode::SUCCESS,
+        0x01,  // status, num_hci_command_packets (1 can be sent)
+        LowerBits(hci_spec::kInquiry),
+        UpperBits(hci_spec::kInquiry));
+    auto rsp_complete =
+        StaticByteBuffer(hci_spec::kInquiryCompleteEventCode,
+                         0x01,  // parameter_total_size (1 byte payload)
+                         pw::bluetooth::emboss::StatusCode::SUCCESS);
+
+    EXPECT_CMD_PACKET_OUT(test_device(), req, );
+    auto packet =
+        hci::CommandPacket::New<pw::bluetooth::emboss::InquiryCommandWriter>(
+            hci_spec::kInquiry);
+    auto view = packet.view_t();
+    view.lap().Write(pw::bluetooth::emboss::InquiryAccessCode::GIAC);
+    view.inquiry_length().Write(1);
+    view.num_responses().Write(0);
+
+    EXPECT_TRUE(cmd_channel()
+                    ->SendCommand(
+                        std::move(packet),
+                        [](auto, const auto&) {},
+                        hci_spec::kInquiryCompleteEventCode)
+                    .ok());
+
+    RunFor(std::chrono::seconds(delay_seconds));
+    // for async commands, the measurement should be from initiate -> status
+    // not initiate -> finish
+    test_device()->SendCommandChannelPacket(rsp_status);
+    // Inquiry should run for 1 secoond
+    RunFor(std::chrono::seconds(1));
+    test_device()->SendCommandChannelPacket(rsp_complete);
+    RunUntilIdle();
+  };
+
+  send_cmd_with_delay(1);
+  send_cmd_with_delay(2);
+  send_cmd_with_delay(3);
+  send_cmd_with_delay(4);
+  send_cmd_with_delay(6);  // Outlier!
+
+  // Verify that metrics are updated in Inspect.
+  // Average should be (1000 + 2000 + 3000 + 4000 + 6000) / 5 = 3200 ms.
+  // Samples: [1000, 2000, 3000, 4000, 6000]
+  // Given the avg (3200ms) and variance, the p95 and p99 were calculated
+  // manually to verify.
+  auto stats_after_send_matcher = AllOf(NodeMatches(AllOf(
+      NameMatches("command_response_stats"),
+      PropertyList(UnorderedElementsAre(UintIs("avg_ms", 3200),
+                                        UintIs("p95_ms", 6030),
+                                        UintIs("p99_ms", 7201),
+                                        UintIs("variance_ms_sq", 2960000),
+                                        StringIs("outliers", "[6000]"))))));
+  auto transactions_matcher =
+      AllOf(NodeMatches(AllOf(NameMatches("transactions"))));
+  auto command_channel_matcher =
+      AllOf(NodeMatches(AllOf(NameMatches("command_channel"),
+                              PropertyList(UnorderedElementsAre(
+                                  UintIs("allowed_command_packets", 1),
+                                  UintIs("next_event_handler_id", 6))))),
+            ChildrenMatch(UnorderedElementsAre(transactions_matcher,
+                                               stats_after_send_matcher)));
+
+  EXPECT_THAT(inspect::ReadFromVmo(inspector_.DuplicateVmo()).value(),
+              ChildrenMatch(ElementsAre(command_channel_matcher)));
 }
 #endif  // NINSPECT
 

@@ -57,6 +57,7 @@ Modules
    pw_doctor/docs
    pw_elf/docs
    pw_emu/docs
+   pw_enum/docs
    pw_env_setup/docs
    pw_env_setup_zephyr/docs
    pw_file/docs
@@ -78,8 +79,8 @@ Modules
    pw_libcxx/docs
    pw_log/docs
    pw_malloc/docs
+   pw_memory/docs
    pw_metric/docs
-   pw_minimal_cpp_stdlib/docs
    pw_module/docs
    pw_multibuf/docs
    pw_multisink/docs

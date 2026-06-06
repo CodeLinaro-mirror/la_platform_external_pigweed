@@ -13,16 +13,44 @@
 # the License.
 
 include($ENV{PW_ROOT}/pw_build/pigweed.cmake)
+include($ENV{PW_ROOT}/pw_multibuf/backend.cmake)
 
-pw_add_library(pw_multibuf INTERFACE
+# LINT.IfChange
+pw_add_facade(pw_multibuf INTERFACE
+  BACKEND
+    pw_multibuf_BACKEND
   HEADERS
+    public/pw_multibuf/allocator.h
+    public/pw_multibuf/chunk.h
+    public/pw_multibuf/from_span.h
+    public/pw_multibuf/header_chunk_region_tracker.h
     public/pw_multibuf/multibuf.h
+    public/pw_multibuf/observer.h
+    public/pw_multibuf/simple_allocator.h
+    public/pw_multibuf/single_chunk_region_tracker.h
   PUBLIC_INCLUDES
     public
   PUBLIC_DEPS
-    pw_multibuf.chunk
-    pw_multibuf.multibuf_v1
+    pw_multibuf.config
 )
+
+# allocator_async is kept as a separate facade to keep its dep on pw_thread via
+# pw_async2 from propagating to incompatible target platforms, e.g. fuchsia,
+# stm32xx, etc.
+pw_add_facade(pw_multibuf.allocator_async INTERFACE
+  BACKEND
+    pw_multibuf_allocator_async_BACKEND
+  HEADERS
+    public/pw_multibuf/allocator_async.h
+  PUBLIC_INCLUDES
+    public
+  PUBLIC_DEPS
+    pw_multibuf.allocator
+    pw_multibuf.config
+)
+# LINT.ThenChange(BUILD.bazel, BUILD.gn)
+
+### Module configuration
 
 pw_add_module_config(pw_multibuf_CONFIG)
 
@@ -35,357 +63,71 @@ pw_add_library(pw_multibuf.config INTERFACE
     ${pw_multibuf_CONFIG}
 )
 
-pw_add_library(pw_multibuf.v1_config INTERFACE
-  PUBLIC_DEFINES
-    PW_MULTIBUF_VERSION=PW_MULTIBUF_V1
+### V1 Libraries
+
+pw_add_library(pw_multibuf.allocator INTERFACE
+  PUBLIC_DEPS
+    pw_multibuf
 )
 
-pw_add_library(pw_multibuf.chunk STATIC
-  HEADERS
-    public/pw_multibuf/chunk.h
-  PUBLIC_INCLUDES
-    public
+pw_add_library(pw_multibuf.chunk INTERFACE
   PUBLIC_DEPS
-    pw_assert
-    pw_bytes
-    pw_multibuf.config
-    pw_preprocessor
-    pw_span
-    pw_sync.mutex
-  PRIVATE_DEPS
-    pw_assert.check
-  SOURCES
-    chunk.cc
+    pw_multibuf
+)
+
+pw_add_library(pw_multibuf.from_span INTERFACE
+  PUBLIC_DEPS
+    pw_multibuf
 )
 
 pw_add_library(pw_multibuf.header_chunk_region_tracker INTERFACE
-  HEADERS
-    public/pw_multibuf/header_chunk_region_tracker.h
-  PUBLIC_INCLUDES
-    public
   PUBLIC_DEPS
-    pw_allocator.allocator
-    pw_bytes
-    pw_multibuf.chunk
-    pw_multibuf.config
+    pw_multibuf
+)
+
+pw_add_library(pw_multibuf.simple_allocator INTERFACE
+  PUBLIC_DEPS
+    pw_multibuf
 )
 
 pw_add_library(pw_multibuf.single_chunk_region_tracker INTERFACE
-  HEADERS
-    public/pw_multibuf/single_chunk_region_tracker.h
-  PUBLIC_INCLUDES
-    public
   PUBLIC_DEPS
-    pw_assert
-    pw_bytes
-    pw_multibuf.chunk
-    pw_multibuf.config
-)
-
-pw_add_test(pw_multibuf.chunk_test
-  SOURCES
-    chunk_test.cc
-  PRIVATE_DEPS
-    pw_allocator.testing
-    pw_multibuf.chunk
-    pw_multibuf.header_chunk_region_tracker
-    pw_multibuf.v1_config
-  GROUPS
-    modules
     pw_multibuf
 )
 
-pw_add_test(pw_multibuf.header_chunk_region_tracker_test
-  SOURCES
-    header_chunk_region_tracker_test.cc
-  PRIVATE_DEPS
-    pw_allocator.testing
-    pw_multibuf.chunk
-    pw_multibuf.header_chunk_region_tracker
-    pw_multibuf.v1_config
-    pw_status
-  GROUPS
-    modules
-    pw_multibuf
-)
-
-pw_add_test(pw_multibuf.single_chunk_region_tracker_test
-  SOURCES
-    single_chunk_region_tracker_test.cc
-  PRIVATE_DEPS
-    pw_multibuf.chunk
-    pw_multibuf.single_chunk_region_tracker
-    pw_multibuf.v1_config
-  GROUPS
-    modules
-    pw_multibuf
-)
-
-pw_add_library(pw_multibuf.multibuf_v1 STATIC
-  HEADERS
-    public/pw_multibuf/multibuf.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_multibuf.chunk
-    pw_multibuf.config
-    pw_preprocessor
-  SOURCES
-    multibuf_v1.cc
-)
-
-pw_add_test(pw_multibuf.multibuf_v1_test
-  SOURCES
-    multibuf_v1_test.cc
-  PRIVATE_DEPS
-    pw_bytes
-    pw_multibuf._internal_test_utils
-    pw_multibuf.multibuf_v1
-    pw_multibuf.v1_config
-  GROUPS
-    modules
-    pw_multibuf
-)
-
-pw_add_library(pw_multibuf.allocator STATIC
-  HEADERS
-    public/pw_multibuf/allocator.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_containers.intrusive_forward_list
-    pw_multibuf.config
-    pw_multibuf.multibuf_v1
-    pw_result
-    pw_sync.interrupt_spin_lock
-  SOURCES
-    allocator.cc
-)
-
-pw_add_library(pw_multibuf.allocator_async STATIC
-  HEADERS
-    public/pw_multibuf/allocator_async.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_async2.dispatcher
-    pw_async2.poll
-    pw_multibuf.allocator
-    pw_multibuf.config
-  SOURCES
-    allocator_async.cc
-)
-
-# TODO: https://pwbug.dev/384583239 - Split async into its own test.
-pw_add_test(pw_multibuf.allocator_test
-  SOURCES
-    allocator_test.cc
-  PRIVATE_DEPS
-    pw_async2.dispatcher
-    pw_async2.poll
-    pw_multibuf.allocator
-    pw_multibuf.allocator_async
-    pw_multibuf.v1_config
-  GROUPS
-    modules
-    pw_multibuf
-)
-
-pw_add_library(pw_multibuf.simple_allocator STATIC
-  HEADERS
-    public/pw_multibuf/simple_allocator.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.allocator
-    pw_containers.intrusive_list
-    pw_multibuf.allocator
-    pw_multibuf.config
-    pw_multibuf.multibuf_v1
-  SOURCES
-    simple_allocator.cc
-)
-
-pw_add_test(pw_multibuf.simple_allocator_test
-  SOURCES
-    simple_allocator_test.cc
-  PRIVATE_DEPS
-    pw_allocator.testing
-    pw_allocator.null_allocator
-    pw_multibuf.simple_allocator
-    pw_multibuf.v1_config
-  GROUPS
-    modules
-    pw_multibuf
-)
-
-pw_add_library(pw_multibuf.stream STATIC
-  HEADERS
-    public/pw_multibuf/stream.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_multibuf.config
-    pw_multibuf.multibuf_v1
-    pw_stream
-  SOURCES
-    stream.cc
-)
-
-pw_add_test(pw_multibuf.stream_test
-  SOURCES
-    stream_test.cc
-  PRIVATE_DEPS
-    pw_allocator.testing
-    pw_bytes
-    pw_multibuf._internal_test_utils
-    pw_multibuf.stream
-    pw_multibuf.v1_config
-  GROUPS
-    modules
-    pw_multibuf
-)
-
-pw_add_library(pw_multibuf.from_span STATIC
-  HEADERS
-    public/pw_multibuf/from_span.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.allocator
-    pw_multibuf.multibuf_v1
-    pw_function
-  SOURCES
-    from_span.cc
-)
-
-pw_add_test(pw_multibuf.from_span_test
-  SOURCES
-    from_span_test.cc
-  PRIVATE_DEPS
-    pw_allocator.testing
-    pw_multibuf.from_span
-    pw_multibuf.v1_config
-  SOURCES
-    from_span_test.cc
-  GROUPS
-    modules
-    pw_multibuf
-)
-
+# LINT.IfChange
 pw_add_library(pw_multibuf.testing INTERFACE
   HEADERS
     public/pw_multibuf/simple_allocator_for_test.h
   PUBLIC_INCLUDES
     public
   PUBLIC_DEPS
-    pw_assert
     pw_allocator.synchronized_allocator
     pw_allocator.testing
+    pw_assert.assert
     pw_multibuf.config
     pw_multibuf.simple_allocator
     pw_sync.mutex
 )
 
-pw_add_library(pw_multibuf._internal_test_utils INTERFACE
+pw_add_library(pw_multibuf._chunk_testing INTERFACE
   HEADERS
-    pw_multibuf_private/test_utils.h
-  PUBLIC_DEPS
-    pw_assert
-    pw_allocator.testing
-    pw_bytes
-    pw_multibuf.chunk
-    pw_multibuf.config
-    pw_multibuf.header_chunk_region_tracker
-)
-
-## MultiBuf v2
-
-pw_add_library(pw_multibuf.v2_config INTERFACE
-  PUBLIC_DEFINES
-    PW_MULTIBUF_VERSION=PW_MULTIBUF_V2
-)
-
-pw_add_library(pw_multibuf._iterators INTERFACE
-  HEADERS
-    public/pw_multibuf/internal/byte_iterator.h
-    public/pw_multibuf/internal/chunk_iterator.h
-    public/pw_multibuf/internal/entry.h
+    private/pw_multibuf_private/chunk_test_base.h
   PUBLIC_INCLUDES
-    public
+    private
   PUBLIC_DEPS
-    pw_assert.assert
-    pw_bytes
-    pw_containers.dynamic_deque
-    pw_preprocessor
-)
-
-pw_add_test(pw_multibuf.chunk_iterator_test
-  SOURCES
-    chunk_iterator_test.cc
-  PRIVATE_DEPS
-    pw_multibuf._iterators
-    pw_multibuf.iterator_testing
-  GROUPS
-    modules
-    pw_multibuf
-)
-
-pw_add_test(pw_multibuf.byte_iterator_test
-  SOURCES
-    byte_iterator_test.cc
-  PRIVATE_DEPS
-    pw_multibuf._iterators
-    pw_multibuf.iterator_testing
-  GROUPS
-    modules
-    pw_multibuf
-)
-
-pw_add_library(pw_multibuf.iterator_testing INTERFACE
-  HEADERS
-    public/pw_multibuf/internal/iterator_testing.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.bump_allocator
-    pw_multibuf._iterators
     pw_unit_test
 )
 
-pw_add_library(pw_multibuf.multibuf_v2 STATIC
+pw_add_library(pw_multibuf._test_utils INTERFACE
   HEADERS
-    public/pw_multibuf/multibuf_v2.h
-    public/pw_multibuf/observer.h
-    public/pw_multibuf/properties.h
+    private/pw_multibuf_private/test_utils.h
   PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator
-    pw_bytes
-    pw_containers.dynamic_deque
-    pw_multibuf._iterators
-  SOURCES
-    multibuf_v2.cc
-  PRIVATE_DEPS
-    pw_assert.check
+    private
 )
 
-pw_add_test(pw_multibuf.multibuf_v2_test
-  SOURCES
-    multibuf_v2_test.cc
-  PRIVATE_DEPS
-    pw_allocator.chunk_pool
-    pw_allocator.testing
-    pw_assert.check
-    pw_bytes
-    pw_compilation_testing._pigweed_only_negative_compilation
-    pw_multibuf._iterators
-    pw_multibuf.chunk
-    pw_multibuf.multibuf_v2
-    pw_result
-    pw_status
-  GROUPS
-    modules
-    pw_multibuf
-)
+# LINT.ThenChange(BUILD.bazel, BUILD.gn)
+
+add_subdirectory(v1)
+add_subdirectory(v1_adapter)
+add_subdirectory(v2)

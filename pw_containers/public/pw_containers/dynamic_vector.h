@@ -22,6 +22,11 @@
 
 namespace pw {
 
+/// @module{pw_containers}
+
+/// @defgroup pw_containers_vectors Vectors
+/// @{
+
 /// Array-backed list similar to `std::vector`, but optimized for embedded.
 ///
 /// Key features of `pw::DynamicVector`.
@@ -38,6 +43,16 @@ namespace pw {
 /// - Never allocates in the constructor. `constexpr` constructible.
 /// - Compact representation when used with a `size_type` of `uint16_t`.
 /// - Uses `pw::Allocator::Resize()` when possible to maximize efficiency.
+///
+/// @warning The container's allocator MUST outlive the container, unless one of
+/// the following steps is taken:
+/// - Call `reset()` to free all memory, including the underlying buffer, and
+///   make no further modifications to the container.
+/// - Assign from a container with a different allocator (e.g. `NullAllocator`)
+///   before the first allocator goes out of scope.
+///
+/// @warning Calling `clear()` is NOT sufficient; an empty container may still
+/// hold a pointer to an allocated buffer.
 ///
 /// @note `pw::DynamicVector` is currently implemented as a wrapper around
 /// `pw::DynamicDeque`. Some operations are more expensive than they need to be,
@@ -229,7 +244,6 @@ class DynamicVector {
   ///
   /// @param count The number of elements to assign.
   /// @param value The value to copy.
-  /// @return `true` if successful, `false` otherwise.
   void assign(size_type count, const value_type& value) {
     deque_.assign(count, value);
   }
@@ -241,7 +255,6 @@ class DynamicVector {
   /// Assigns new contents to the vector from an initializer list.
   ///
   /// @param init The initializer list to copy elements from.
-  /// @return `true` if successful, `false` otherwise.
   void assign(std::initializer_list<T> init) { deque_.assign(init); }
 
   [[nodiscard]] bool try_assign(std::initializer_list<T> init) {
@@ -495,10 +508,7 @@ class DynamicVector {
   ///
   /// @param pos Iterator to the element to remove.
   /// @return Iterator following the last removed element.
-  iterator erase(const_iterator pos) {
-    auto deque_it = deque_.erase(ToDequeIterator(pos));
-    return iterator(data() + deque_it.pos_);
-  }
+  iterator erase(const_iterator pos) { return erase(pos, pos + 1); }
 
   /// Erases the specified range of elements from the vector.
   ///
@@ -506,8 +516,15 @@ class DynamicVector {
   /// @param last The last element to erase.
   /// @return Iterator following the last removed element.
   iterator erase(const_iterator first, const_iterator last) {
-    auto deque_it = deque_.erase(ToDequeIterator(first), ToDequeIterator(last));
-    return iterator(data() + deque_it.pos_);
+    auto first_ptr = const_cast<pointer>(&*first);
+    if (first != last) {
+      std::move(const_cast<pointer>(&*last), data() + size(), first_ptr);
+      size_t items_to_pop = static_cast<SizeType>(last - first);
+      for (size_t i = 0; i < items_to_pop; ++i) {
+        deque_.pop_back();
+      }
+    }
+    return iterator(first_ptr);
   }
 
   /// Resizes the vector to contain `count` elements.
@@ -552,6 +569,9 @@ class DynamicVector {
 
   /// Removes all elements from the vector.
   void clear() { deque_.clear(); }
+
+  /// @copydoc DynamicDeque::reset
+  void reset() { deque_.reset(); }
 
   /// Swaps the contents with another DynamicVector.
   ///

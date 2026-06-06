@@ -38,7 +38,7 @@ cc_library(
 )
 
 cc_library(
-    name = "cortex_m",
+    name = "arch",
     hdrs = [
         "public/pw_preprocessor/arch.h",
     ],
@@ -79,6 +79,15 @@ pw_cc_test(
     name = "arguments_test",
     srcs = ["arguments_test.cc"],
     deps = [":pw_preprocessor"],
+)
+
+pw_cc_test(
+    name = "apply_test",
+    srcs = ["apply_test.cc"],
+    deps = [
+        ":pw_preprocessor",
+        "//pw_unit_test:constexpr",
+    ],
 )
 
 filegroup(

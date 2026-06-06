@@ -28,6 +28,8 @@
 
 namespace pw::allocator::test {
 
+/// @submodule{pw_allocator,impl_test}
+
 // Test fixtures.
 
 /// Thread body that repeatedly performs some action during a test.
@@ -82,7 +84,7 @@ class Background {
 class SyncAllocatorTest : public ::testing::Test {
  protected:
   /// Returns the allocator to be used in the unit tests.
-  virtual Allocator& GetAllocator() = 0;
+  virtual pw::Allocator& GetAllocator() = 0;
 
   /// Returns the thread core to be used for the background thread.
   virtual BackgroundThreadCore& GetCore() = 0;
@@ -92,6 +94,8 @@ class SyncAllocatorTest : public ::testing::Test {
   void TestResize();
   void TestReallocate();
 };
+
+/// @endsubmodule
 
 }  // namespace pw::allocator::test
 

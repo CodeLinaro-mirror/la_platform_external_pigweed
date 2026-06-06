@@ -1,4 +1,4 @@
-// Copyright 2025 The Pigweed Authors
+// Copyright 2026 The Pigweed Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not
 // use this file except in compliance with the License. You may obtain a copy of
@@ -13,10 +13,6 @@
 // the License.
 #pragma once
 
-#include "pw_multibuf/config.h"
-
-#if PW_MULTIBUF_VERSION == 1
-#include "pw_multibuf/multibuf_v1.h"
-#else
-#error "Unsupported PW_MULTIBUF_VERSION"
-#endif  // PW_MULTIBUF_VERSION
+#include "pw_multibuf/chunk.h"
+#include "pw_multibuf/observer.h"
+#include "pw_multibuf_backend/multibuf.h"

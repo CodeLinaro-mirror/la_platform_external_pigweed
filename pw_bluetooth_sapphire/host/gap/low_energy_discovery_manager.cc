@@ -28,16 +28,14 @@
 
 namespace bt::gap {
 
-constexpr uint16_t kLEActiveScanInterval = 80;  // 50ms
-constexpr uint16_t kLEActiveScanWindow = 24;    // 15ms
 constexpr uint16_t kLEPassiveScanInterval = kLEScanSlowInterval1;
 constexpr uint16_t kLEPassiveScanWindow = kLEScanSlowWindow1;
 
 const char* kInspectPausedCountPropertyName = "paused";
 const char* kInspectStatePropertyName = "state";
 const char* kInspectFailedCountPropertyName = "failed_count";
-const char* kInspectScanIntervalPropertyName = "scan_interval_ms";
-const char* kInspectScanWindowPropertyName = "scan_window_ms";
+const char* kInspectScanIntervalPropertyName = "active_scan_interval_ms";
+const char* kInspectScanWindowPropertyName = "active_scan_window_ms";
 
 LowEnergyDiscoverySession::LowEnergyDiscoverySession(
     uint16_t scan_id,
@@ -183,7 +181,7 @@ void LowEnergyDiscoveryManager::StartDiscovery(
     // ongoing scan, we need to stop the scan, update Controller filters (done
     // in AddSession(...) above), and then restart the scan (via
     // OnScanStatus() later).
-    if (scanner_->IsOffloadedFilteringEnabled()) {
+    if (scanner_->IsUsingOffloadedFiltering()) {
       bt_log(INFO,
              "gap-le",
              "offloaded filtering enabled, adding new scan session requires "
@@ -244,10 +242,87 @@ void LowEnergyDiscoveryManager::AttachInspect(inspect::Node& parent,
   state_.AttachInspect(inspect_.node, kInspectStatePropertyName);
   inspect_.failed_count =
       inspect_.node.CreateUint(kInspectFailedCountPropertyName, 0);
-  inspect_.scan_interval_ms =
+  inspect_.active_scan_interval_ms =
       inspect_.node.CreateDouble(kInspectScanIntervalPropertyName, 0);
-  inspect_.scan_window_ms =
+  inspect_.active_scan_window_ms =
       inspect_.node.CreateDouble(kInspectScanWindowPropertyName, 0);
+}
+
+void LowEnergyDiscoveryManager::set_active_scan_parameters(uint16_t interval,
+                                                           uint16_t window) {
+  if (interval == 0 && window == 0) {
+    bt_log(INFO,
+           "gap-le",
+           "ignoring request: both active scan interval and window are 0, "
+           "using current values: (interval: %#.4x, window: %#.4x)",
+           active_scan_interval_,
+           active_scan_window_);
+    return;
+  }
+
+  uint16_t new_interval = interval == 0 ? active_scan_interval_ : interval;
+  uint16_t new_window = window == 0 ? active_scan_window_ : window;
+
+  uint16_t interval_min = hci_spec::kLEScanIntervalMin;
+  uint16_t interval_max = hci_spec::kLEScanIntervalMax;
+  uint16_t window_min = hci_spec::kLEScanWindowMin;
+  uint16_t window_max = hci_spec::kLEScanWindowMax;
+
+  if (scanner_->IsExtendedScanner()) {
+    interval_min = hci_spec::kLEExtendedScanIntervalMin;
+    interval_max = hci_spec::kLEExtendedScanIntervalMax;
+    window_min = hci_spec::kLEExtendedScanWindowMin;
+    window_max = hci_spec::kLEExtendedScanWindowMax;
+  }
+
+  if (new_interval < interval_min || new_interval > interval_max) {
+    bt_log(WARN,
+           "gap-le",
+           "ignoring request: active scan interval out of range: %#.4x "
+           "(range: [%#.4x, %#.4x]) (current: %#.4x)",
+           new_interval,
+           interval_min,
+           interval_max,
+           active_scan_interval_);
+    return;
+  }
+
+  if (new_window < window_min || new_window > window_max) {
+    bt_log(WARN,
+           "gap-le",
+           "ignoring request: active scan window out of range: %#.4x "
+           "(range: [%#.4x, %#.4x]) (current: %#.4x)",
+           new_window,
+           window_min,
+           window_max,
+           active_scan_window_);
+    return;
+  }
+
+  if (new_window > new_interval) {
+    bt_log(WARN,
+           "gap-le",
+           "ignoring request: active scan window (%#.4x) must be <= interval "
+           "(%#.4x), continuing to use current values (interval: %#.4x, "
+           "window: %#.4x)",
+           new_window,
+           new_interval,
+           active_scan_interval_,
+           active_scan_window_);
+    return;
+  }
+
+  bt_log(INFO,
+         "gap-le",
+         "setting active scan parameters to interval %#.4x, window %#.4x "
+         "(previous interval: %#.4x, window: %#.4x)",
+         new_interval,
+         new_window,
+         active_scan_interval_,
+         active_scan_window_);
+
+  active_scan_interval_ = new_interval;
+  active_scan_window_ = new_window;
 }
 
 std::string LowEnergyDiscoveryManager::StateToString(State state) {
@@ -579,8 +654,8 @@ void LowEnergyDiscoveryManager::StartScan(bool active) {
 
   // See Vol 3, Part C, 9.3.11 "Connection Establishment Timing Parameters".
   if (active) {
-    options.interval = kLEActiveScanInterval;
-    options.window = kLEActiveScanWindow;
+    options.interval = active_scan_interval_;
+    options.window = active_scan_window_;
   } else {
     options.interval = kLEPassiveScanInterval;
     options.window = kLEPassiveScanWindow;
@@ -595,8 +670,8 @@ void LowEnergyDiscoveryManager::StartScan(bool active) {
   state_.Set(State::kStarting);
   scanner_->StartScan(options, std::move(cb));
 
-  inspect_.scan_interval_ms.Set(HciScanIntervalToMs(options.interval));
-  inspect_.scan_window_ms.Set(HciScanWindowToMs(options.window));
+  inspect_.active_scan_interval_ms.Set(HciScanIntervalToMs(options.interval));
+  inspect_.active_scan_window_ms.Set(HciScanWindowToMs(options.window));
 }
 
 void LowEnergyDiscoveryManager::StopScan() {

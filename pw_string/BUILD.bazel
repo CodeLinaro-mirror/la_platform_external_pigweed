@@ -160,9 +160,9 @@ pw_cc_test(
 pw_cc_test(
     name = "string_test",
     srcs = ["string_test.cc"],
+    has_nc_test = True,
     deps = [
         ":string",
-        "//pw_compilation_testing:negative_compilation_testing",
     ],
 )
 
@@ -210,6 +210,10 @@ filegroup(
     name = "doxygen",
     srcs = [
         "public/pw_string/format.h",
+        "public/pw_string/internal/config.h",
+        "public/pw_string/internal/length.h",
+        "public/pw_string/internal/string_common_functions.inc",
+        "public/pw_string/internal/string_impl.h",
         "public/pw_string/string.h",
         "public/pw_string/string_builder.h",
         "public/pw_string/utf_codecs.h",
@@ -284,7 +288,6 @@ sphinx_docs_library(
         "BUILD.bazel",
         "BUILD.gn",
         "Kconfig",
-        "api.rst",
         "code_size.rst",
         "design.rst",
         "docs.rst",

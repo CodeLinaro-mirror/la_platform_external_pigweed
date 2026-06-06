@@ -14,10 +14,13 @@
 
 #include "pw_rpc_transport/egress_ingress.h"
 
+#include <array>
 #include <cinttypes>
 
+#include "pw_allocator/testing.h"
 #include "pw_assert/check.h"
 #include "pw_bytes/span.h"
+#include "pw_containers/dynamic_vector.h"
 #include "pw_metric/metric.h"
 #include "pw_rpc/client_server.h"
 #include "pw_rpc/packet_meta.h"
@@ -54,7 +57,7 @@ class TestService final
 class TestTransport : public RpcFrameSender {
  public:
   explicit TestTransport(size_t mtu, bool is_faulty = false)
-      : mtu_(mtu), is_faulty_(is_faulty) {}
+      : mtu_(mtu), is_faulty_(is_faulty), buffer_(allocator_) {}
 
   size_t MaximumTransmissionUnit() const override { return mtu_; }
 
@@ -75,7 +78,8 @@ class TestTransport : public RpcFrameSender {
  private:
   size_t mtu_;
   bool is_faulty_ = false;
-  std::vector<std::byte> buffer_;
+  pw::allocator::test::AllocatorForTest<2048> allocator_;
+  pw::DynamicVector<std::byte> buffer_;
 };
 
 // An egress handler that passes the received RPC packet to the service
@@ -190,6 +194,8 @@ TEST(RpcEgressIngressTest, SimpleFramingRoundtrip) {
             OkStatus());
   EXPECT_EQ(ingress_a.ProcessIncomingData(transport_b_to_a.buffer()),
             OkStatus());
+  EXPECT_EQ(ingress_a.num_total_packets(), 2u);
+  EXPECT_EQ(ingress_b.num_total_packets(), 2u);
 
   receiver1.done.acquire();
   receiver2.done.acquire();
@@ -292,6 +298,8 @@ TEST(RpcEgressIngressTest, HdlcFramingRoundtrip) {
             OkStatus());
   EXPECT_EQ(ingress_a.ProcessIncomingData(transport_b_to_a.buffer()),
             OkStatus());
+  EXPECT_EQ(ingress_a.num_total_packets(), 2u);
+  EXPECT_EQ(ingress_b.num_total_packets(), 2u);
   EXPECT_EQ(tracker_a.total_packets(), 2u);
   EXPECT_EQ(tracker_b.total_packets(), 2u);
 
@@ -302,7 +310,8 @@ TEST(RpcEgressIngressTest, HdlcFramingRoundtrip) {
 TEST(RpcEgressIngressTest, MalformedRpcPacket) {
   constexpr uint32_t kTestChannel = 1;
   constexpr size_t kMtu = 33;
-  std::vector<std::byte> kMalformedPacket = {std::byte{0x42}, std::byte{0x74}};
+  constexpr std::array<std::byte, 2> kMalformedPacket = {std::byte{0x42},
+                                                         std::byte{0x74}};
 
   TestTransport transport(kMtu);
   SimpleRpcEgress<kMaxPacketSize> egress("test", transport);
@@ -318,6 +327,7 @@ TEST(RpcEgressIngressTest, MalformedRpcPacket) {
   EXPECT_EQ(egress.Send(kMalformedPacket), OkStatus());
   EXPECT_EQ(ingress.ProcessIncomingData(transport.buffer()), OkStatus());
 
+  EXPECT_EQ(ingress.num_total_packets(), 1u);
   EXPECT_EQ(tracker.total_packets(), 1u);
   EXPECT_EQ(tracker.bad_packets(), 1u);
   EXPECT_EQ(tracker.overflow_channel_ids(), 0u);
@@ -348,6 +358,7 @@ TEST(RpcEgressIngressTest, ChannelIdOverflow) {
 
   EXPECT_EQ(ingress.ProcessIncomingData(transport.buffer()), OkStatus());
 
+  EXPECT_EQ(ingress.num_total_packets(), 1u);
   EXPECT_EQ(tracker.total_packets(), 1u);
   EXPECT_EQ(tracker.bad_packets(), 0u);
   EXPECT_EQ(tracker.overflow_channel_ids(), 1u);
@@ -379,6 +390,7 @@ TEST(RpcEgressIngressTest, MissingEgressForIncomingPacket) {
 
   EXPECT_EQ(ingress.ProcessIncomingData(transport.buffer()), OkStatus());
 
+  EXPECT_EQ(ingress.num_total_packets(), 1u);
   EXPECT_EQ(tracker.total_packets(), 1u);
   EXPECT_EQ(tracker.bad_packets(), 0u);
   EXPECT_EQ(tracker.overflow_channel_ids(), 0u);
@@ -412,6 +424,7 @@ TEST(RpcEgressIngressTest, EgressSendFailureForIncomingPacket) {
 
   EXPECT_EQ(ingress.ProcessIncomingData(good_transport.buffer()), OkStatus());
 
+  EXPECT_EQ(ingress.num_total_packets(), 1u);
   EXPECT_EQ(tracker.total_packets(), 1u);
   EXPECT_EQ(tracker.bad_packets(), 0u);
   EXPECT_EQ(tracker.overflow_channel_ids(), 0u);

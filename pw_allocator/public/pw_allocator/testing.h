@@ -17,7 +17,6 @@
 #include <mutex>
 
 #include "pw_allocator/allocator.h"
-#include "pw_allocator/buffer.h"
 #include "pw_allocator/first_fit.h"
 #include "pw_allocator/hardening.h"
 #include "pw_allocator/metrics.h"
@@ -30,6 +29,8 @@
 #include "pw_unit_test/framework.h"
 
 namespace pw::allocator::test {
+
+/// @submodule{pw_allocator,impl_test}
 
 static_assert(Hardening::kIncludesDebugChecks,
               "Tests must use a config that enables strict validation");
@@ -65,10 +66,11 @@ void FreeAll(typename BlockType::Range range) {
 /// An `AllocatorForTest` that is automatically initialized on construction.
 template <size_t kBufferSize,
           typename BlockType_ = FirstFitBlock<uint32_t>,
-          typename MetricsType = internal::AllMetrics>
-class AllocatorForTest : public Allocator {
+          typename MetricsType_ = internal::AllMetrics>
+class AllocatorForTest : public pw::Allocator {
  public:
   using BlockType = BlockType_;
+  using MetricsType = MetricsType_;
   using AllocatorType = FirstFitAllocator<BlockType>;
 
   // Since the unbderlying first-fit allocator uses an intrusive free list, all
@@ -76,15 +78,16 @@ class AllocatorForTest : public Allocator {
   static constexpr size_t kMinSize = BlockType::kAlignment;
 
   AllocatorForTest()
-      : Allocator(AllocatorType::kCapabilities), tracker_(kToken, *allocator_) {
+      : Allocator(AllocatorType::kCapabilities),
+        allocator_(buffer_),
+        tracker_(kToken, allocator_) {
     ResetParameters();
-    allocator_->Init(allocator_.as_bytes());
   }
 
   ~AllocatorForTest() override { FreeAll<BlockType>(blocks()); }
 
-  typename BlockType::Range blocks() const { return allocator_->blocks(); }
-  typename BlockType::Range blocks() { return allocator_->blocks(); }
+  typename BlockType::Range blocks() const { return allocator_.blocks(); }
+  typename BlockType::Range blocks() { return allocator_.blocks(); }
 
   const metric::Group& metric_group() const { return tracker_.metric_group(); }
   metric::Group& metric_group() { return tracker_.metric_group(); }
@@ -106,11 +109,13 @@ class AllocatorForTest : public Allocator {
     resize_ptr_ = nullptr;
     resize_old_size_ = 0;
     resize_new_size_ = 0;
+    enable_measure_fragmentation_ = true;
+    fragmentation_ = std::nullopt;
   }
 
   /// Allocates all the memory from this object.
   void Exhaust() {
-    for (auto* block : allocator_->blocks()) {
+    for (auto* block : allocator_.blocks()) {
       if (block->IsFree()) {
         auto result = BlockType::AllocLast(std::move(block),
                                            Layout(block->InnerSize(), 1));
@@ -125,9 +130,33 @@ class AllocatorForTest : public Allocator {
     }
   }
 
-  /// @copydoc BlockAllocator::MeasureFragmentation
-  Fragmentation MeasureFragmentation() const {
-    return allocator_->MeasureFragmentation();
+  /// Sets whether this allocator returns fragmentation information from
+  /// ``MeasureFragmentation`` or ``std::nullopt``.
+  void SetMeasureFragmentationEnabled(bool enabled) {
+    enable_measure_fragmentation_ = enabled;
+  }
+
+  /// Sets a fake fragmentation struct to be returned by this allocator. This
+  /// can be used to test that fragmentation info is properly forwarded by
+  /// forwarding allocators regardless of the details of the underlying
+  /// allocator.
+  void SetFragmentation(const Fragmentation& fragmentation) {
+    fragmentation_ = fragmentation;
+  }
+
+ protected:
+  /// Returns the underlying tracking allocator.
+  TrackingAllocator<MetricsType>& GetTracker() { return tracker_; }
+
+  /// @copydoc Allocator::DoMeasureFragmentation
+  std::optional<Fragmentation> DoMeasureFragmentation() const override {
+    if (!enable_measure_fragmentation_) {
+      return std::nullopt;
+    }
+    if (fragmentation_.has_value()) {
+      return fragmentation_;
+    }
+    return allocator_.MeasureFragmentation();
   }
 
  private:
@@ -146,9 +175,6 @@ class AllocatorForTest : public Allocator {
     tracker_.Deallocate(ptr);
   }
 
-  /// @copydoc Allocator::Deallocate
-  void DoDeallocate(void* ptr, Layout) override { DoDeallocate(ptr); }
-
   /// @copydoc Allocator::Resize
   bool DoResize(void* ptr, size_t new_size) override {
     Result<Layout> requested = GetRequestedLayout(ptr);
@@ -166,7 +192,8 @@ class AllocatorForTest : public Allocator {
     return GetInfo(tracker_, info_type, ptr);
   }
 
-  WithBuffer<AllocatorType, kBufferSize> allocator_;
+  alignas(BlockType::kAlignment) std::array<std::byte, kBufferSize> buffer_{};
+  AllocatorType allocator_;
   TrackingAllocator<MetricsType> tracker_;
   size_t allocate_size_;
   void* deallocate_ptr_;
@@ -174,6 +201,11 @@ class AllocatorForTest : public Allocator {
   void* resize_ptr_;
   size_t resize_old_size_;
   size_t resize_new_size_;
+
+  bool enable_measure_fragmentation_;
+  std::optional<Fragmentation> fragmentation_;
 };
+
+/// @endsubmodule
 
 }  // namespace pw::allocator::test

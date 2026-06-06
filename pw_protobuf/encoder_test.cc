@@ -12,13 +12,11 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-#undef PW_FUNCTION_ENABLE_DYNAMIC_ALLOCATION
-#define PW_FUNCTION_ENABLE_DYNAMIC_ALLOCATION 0
-
 #include "pw_protobuf/encoder.h"
 
 #include "pw_bytes/array.h"
 #include "pw_bytes/span.h"
+#include "pw_protobuf/serialized_size.h"
 #include "pw_span/span.h"
 #include "pw_stream/memory_stream.h"
 #include "pw_unit_test/framework.h"
@@ -164,6 +162,89 @@ TEST(StreamEncoder, EncodeInvalidArguments) {
 
   EXPECT_EQ(encoder.WriteBool(19091, false), Status::InvalidArgument());
   ASSERT_EQ(encoder.status(), Status::InvalidArgument());
+}
+
+TEST(StreamEncoder, WriteBytesWithCallback) {
+  constexpr uint32_t kArbitraryFieldNumber = 3;
+  std::array<std::byte, 16> encode_buffer;
+  constexpr auto kData = bytes::Initialized<8>(0xaa);
+  constexpr size_t kEncodedSize =
+      SizeOfDelimitedField(kArbitraryFieldNumber, kData.size());
+
+  MemoryEncoder encoder(encode_buffer);
+  EXPECT_EQ(encoder.WriteBytes(kArbitraryFieldNumber,
+                               kData.size(),
+                               [&kData](stream::Writer& writer) -> Status {
+                                 ConstByteSpan data_span(kData);
+                                 PW_TRY(writer.Write(data_span.first(4)));
+                                 return writer.Write(data_span.subspan(4));
+                               }),
+            OkStatus());
+
+  EXPECT_EQ(encoder.status(), OkStatus());
+  EXPECT_EQ(encoder.size(), kEncodedSize);
+
+  EXPECT_EQ(encoder.status_with_size().status(), OkStatus());
+  EXPECT_EQ(encoder.status_with_size().size(), kEncodedSize);
+}
+
+TEST(StreamEncoder, WriteBytesWithCallbackZeroLength) {
+  constexpr uint32_t kArbitraryFieldNumber = 3;
+  std::array<std::byte, 16> encode_buffer;
+  MemoryEncoder encoder(encode_buffer);
+
+  bool invoked = false;
+  EXPECT_EQ(encoder.WriteBytes(kArbitraryFieldNumber,
+                               0,
+                               [&invoked](stream::Writer&) -> Status {
+                                 invoked = true;
+                                 return OkStatus();
+                               }),
+            OkStatus());
+  EXPECT_EQ(encoder.status(), OkStatus());
+  EXPECT_FALSE(invoked);
+}
+
+TEST(StreamEncoder, WriteBytesWithCallbackForwardsCallbackReturn) {
+  constexpr uint32_t kArbitraryFieldNumber = 3;
+  std::array<std::byte, 16> encode_buffer;
+  MemoryEncoder encoder(encode_buffer);
+
+  EXPECT_EQ(encoder.WriteBytes(kArbitraryFieldNumber,
+                               8,
+                               [](stream::Writer&) -> Status {
+                                 return Status::Unimplemented();
+                               }),
+            Status::Unimplemented());
+  EXPECT_EQ(encoder.status(), Status::Unimplemented());
+}
+
+TEST(StreamEncoder, WriteBytesWithCallbackFailsIfSizeMismatch) {
+  constexpr uint32_t kArbitraryFieldNumber = 3;
+  std::array<std::byte, 16> encode_buffer;
+  constexpr auto kData = bytes::Initialized<8>(0xaa);
+
+  MemoryEncoder encoder1(encode_buffer);
+
+  // Write larger than specified size.
+  EXPECT_EQ(encoder1.WriteBytes(kArbitraryFieldNumber,
+                                kData.size() - 2,
+                                [&kData](stream::Writer& writer) -> Status {
+                                  return writer.Write(kData);
+                                }),
+            Status::OutOfRange());
+  EXPECT_EQ(encoder1.status(), Status::OutOfRange());
+
+  MemoryEncoder encoder2(encode_buffer);
+
+  // Write smaller than specified size.
+  EXPECT_EQ(encoder2.WriteBytes(kArbitraryFieldNumber,
+                                kData.size() + 2,
+                                [&kData](stream::Writer& writer) -> Status {
+                                  return writer.Write(kData);
+                                }),
+            Status::DataLoss());
+  EXPECT_EQ(encoder2.status(), Status::DataLoss());
 }
 
 // clang-format off
@@ -437,6 +518,29 @@ TEST(StreamEncoder, NestedTwoPassFailsIfInconsistentShorter) {
   EXPECT_EQ(status, encoder.status());
 }
 
+TEST(StreamEncoder, NestedTwoPassFailsCleanlyWhenBufferExhausted) {
+  // Buffer sized to hold initial field (2 bytes) + 1 extra byte (total 3
+  // bytes). A nested message requiring 5 bytes (2 byte header + 3 byte payload)
+  // will not fit.
+  std::byte dest_buffer[3];
+  MemoryWriter writer(dest_buffer);
+  StreamEncoder encoder(writer, {});
+
+  EXPECT_EQ(encoder.WriteUint32(kTestProtoMagicNumberField, 42), OkStatus());
+  EXPECT_EQ(writer.bytes_written(), 2u);
+
+  auto status = encoder.WriteNestedMessage(
+      kTestProtoNestedField, [](StreamEncoder& nested_proto) {
+        PW_TRY(nested_proto.WriteUint32(kNestedProtoIdField, 999));
+        return OkStatus();
+      });
+
+  EXPECT_EQ(status, Status::ResourceExhausted());
+  EXPECT_EQ(status, encoder.status());
+  // Prove that the submessage header was NOT written to the stream.
+  EXPECT_EQ(writer.bytes_written(), 2u);
+}
+
 TEST(StreamEncoder, NestedTwoPassRespectsEmptyEncoderBehaviorWriteField) {
   std::byte dest_buffer[128];
   MemoryWriter writer(dest_buffer);
@@ -705,6 +809,55 @@ TEST(StreamEncoder, PackedZigzagVector) {
 
   constexpr uint8_t encoded_proto[] = {
       0x0a, 0x09, 0xc7, 0x01, 0x31, 0x01, 0x00, 0x02, 0x32, 0xc8, 0x01};
+
+  ASSERT_EQ(encoder.status(), OkStatus());
+  ConstByteSpan result(encoder);
+  EXPECT_EQ(result.size(), sizeof(encoded_proto));
+  EXPECT_EQ(std::memcmp(result.data(), encoded_proto, sizeof(encoded_proto)),
+            0);
+}
+
+TEST(StreamEncoder, PackedEnumEmpty) {
+  std::byte encode_buffer[32];
+  MemoryEncoder encoder(encode_buffer);
+
+  enum class TestEnum : int32_t { RED = 0, GREEN = 1 };
+  span<const TestEnum> values;
+  ASSERT_EQ(OkStatus(), encoder.WritePackedEnum(1, values));
+
+  ASSERT_EQ(encoder.status(), OkStatus());
+  ConstByteSpan result(encoder);
+  EXPECT_EQ(result.size(), 0u);
+}
+
+TEST(StreamEncoder, PackedInt32Negative) {
+  std::byte encode_buffer[32];
+  MemoryEncoder encoder(encode_buffer);
+
+  constexpr int32_t values[] = {-1, -2};
+  ASSERT_EQ(OkStatus(), encoder.WritePackedInt32(1, values));
+
+  constexpr uint8_t encoded_proto[] = {
+      0x0a, 0x14, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x01, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01};
+
+  ASSERT_EQ(encoder.status(), OkStatus());
+  ConstByteSpan result(encoder);
+  EXPECT_EQ(result.size(), sizeof(encoded_proto));
+  EXPECT_EQ(std::memcmp(result.data(), encoded_proto, sizeof(encoded_proto)),
+            0);
+}
+
+TEST(StreamEncoder, PackedInt64Negative) {
+  std::byte encode_buffer[32];
+  MemoryEncoder encoder(encode_buffer);
+
+  constexpr int64_t values[] = {-1, -2};
+  ASSERT_EQ(OkStatus(), encoder.WritePackedInt64(1, values));
+
+  constexpr uint8_t encoded_proto[] = {
+      0x0a, 0x14, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x01, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01};
 
   ASSERT_EQ(encoder.status(), OkStatus());
   ConstByteSpan result(encoder);

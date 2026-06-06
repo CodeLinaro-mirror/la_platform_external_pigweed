@@ -16,6 +16,7 @@
 
 import argparse
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -88,7 +89,17 @@ def _parse_args():
         action='store_true',
         help='image file to run',
     )
-    return parser.parse_args()
+    parser.add_argument(
+        '--qemu-args',
+        nargs='*',
+        help='Extra arguments to pass to qemu',
+    )
+    parser.add_argument(
+        '--uart-tcp-port',
+        type=int,
+        help='Expose serial port over local TCP socket on this port',
+    )
+    return parser.parse_known_args()
 
 
 def _detokenizer(
@@ -150,7 +161,11 @@ def _main(args) -> int:
         "none",
         "-nographic",
         "-serial",
-        "mon:stdio",
+        (
+            f"tcp:127.0.0.1:{args.uart_tcp_port},server,wait"
+            if args.uart_tcp_port
+            else "mon:stdio"
+        ),
         "-kernel",
         args.image,
     ]
@@ -160,6 +175,9 @@ def _main(args) -> int:
             "-semihosting-config",
             "enable=on,target=native",
         ]
+
+    if args.qemu_args:
+        qemu_args.extend(args.qemu_args)
 
     _LOG.info("Invoking QEMU: %s", qemu_args)
     with tempfile.NamedTemporaryFile() as f:
@@ -195,4 +213,10 @@ def _main(args) -> int:
 
 
 if __name__ == '__main__':
-    _main(_parse_args())
+    known_args, remaining_args = _parse_args()
+    if os.environ.get("PW_RUNNER_PASSTHROUGH") == "1":
+        _LOG.info("Bypassing QEMU: %s", known_args.image)
+        res = subprocess.run([known_args.image] + remaining_args)
+        sys.exit(res.returncode)
+
+    _main(known_args)

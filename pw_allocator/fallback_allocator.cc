@@ -19,8 +19,9 @@
 
 namespace pw::allocator {
 
-FallbackAllocator::FallbackAllocator(Allocator& primary, Allocator& secondary)
-    : Allocator(primary.capabilities() | secondary.capabilities()),
+FallbackAllocator::FallbackAllocator(pw::Allocator& primary,
+                                     pw::Allocator& secondary)
+    : pw::Allocator(primary.capabilities() | secondary.capabilities()),
       primary_(primary),
       secondary_(secondary) {
   if constexpr (Hardening::kIncludesBasicChecks) {
@@ -41,8 +42,6 @@ void FallbackAllocator::DoDeallocate(void* ptr) {
   }
 }
 
-void FallbackAllocator::DoDeallocate(void* ptr, Layout) { DoDeallocate(ptr); }
-
 bool FallbackAllocator::DoResize(void* ptr, size_t new_size) {
   return Recognizes(primary_, ptr) ? primary_.Resize(ptr, new_size)
                                    : secondary_.Resize(ptr, new_size);
@@ -52,22 +51,48 @@ size_t FallbackAllocator::DoGetAllocated() const {
   return primary_.GetAllocated() + secondary_.GetAllocated();
 }
 
+std::optional<Fragmentation> FallbackAllocator::DoMeasureFragmentation() const {
+  auto primary = primary_.MeasureFragmentation();
+  auto secondary = secondary_.MeasureFragmentation();
+  if (!primary.has_value() && !secondary.has_value()) {
+    return std::nullopt;
+  }
+  Fragmentation fragmentation;
+  if (primary.has_value()) {
+    fragmentation += *primary;
+  }
+  if (secondary.has_value()) {
+    fragmentation += *secondary;
+  }
+  return fragmentation;
+}
+
 Result<Layout> FallbackAllocator::DoGetInfo(InfoType info_type,
                                             const void* ptr) const {
   Result<Layout> primary = GetInfo(primary_, info_type, ptr);
-  if (primary.ok() == (info_type != InfoType::kCapacity)) {
+  if (info_type != InfoType::kCapacity && primary.ok()) {
     return primary;
   }
+
   Result<Layout> secondary = GetInfo(secondary_, info_type, ptr);
-  if (secondary.ok() == (info_type != InfoType::kCapacity)) {
+  if (info_type != InfoType::kCapacity && secondary.ok()) {
     return secondary;
   }
+
   if (info_type != InfoType::kCapacity) {
-    return Layout(primary->size() + secondary->size(),
-                  std::max(primary->alignment(), secondary->alignment()));
-  } else {
     return primary.status().IsUnimplemented() ? secondary : primary;
   }
+
+  if (!primary.ok()) {
+    return secondary;
+  }
+
+  if (!secondary.ok()) {
+    return primary;
+  }
+
+  return Layout(primary->size() + secondary->size(),
+                std::max(primary->alignment(), secondary->alignment()));
 }
 
 }  // namespace pw::allocator

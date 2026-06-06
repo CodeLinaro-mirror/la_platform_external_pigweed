@@ -13,13 +13,14 @@
 // the License.
 
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 
+use pw_atomic::{AtomicAdd, AtomicLoad, AtomicSub, AtomicZero};
 use pw_status::Result;
 use time::Instant;
 
-use crate::Kernel;
-use crate::scheduler::WaitQueueLock;
+use crate::scheduler::{WaitQueueLock, WaitQueueLockGuard, WaitType};
+use crate::{Kernel, SchedulerState, SpinLockGuard};
 
 /// Configuration for the behavior of an [`Event`].
 #[derive(Eq, PartialEq)]
@@ -63,7 +64,7 @@ struct EventState {
 pub struct Event<K: Kernel> {
     config: EventConfig,
     state: WaitQueueLock<K, EventState>,
-    signalers: AtomicUsize,
+    signalers: K::AtomicUsize,
 }
 
 /// An signaler for an [`Event`]
@@ -117,6 +118,27 @@ impl<K: Kernel> EventSignaler<K> {
         unsafe { self.event.as_ref().signal() };
     }
 
+    /// Sets the `Event`'s state to signaled.
+    ///
+    /// Behaves like `signal()` but allows passing in a scheduler lock.  This
+    /// exists because the scheduler uses Events to handle signaling and joining
+    /// of process and thread termination.  It is intentionally only visible
+    /// to the kernel crate as no external crates can take the scheduler lock.
+    ///
+    /// # Interrupt context
+    ///
+    /// This method *is* safe to call in an interrupt context.
+    pub(crate) fn signal_locked<'a>(
+        &self,
+        sched: SpinLockGuard<'a, K, SchedulerState<K>>,
+    ) -> SpinLockGuard<'a, K, SchedulerState<K>> {
+        // SAFETY: Event will panic if there are outstanding signalers referencing it.
+        let event = unsafe { self.event.as_ref() };
+        let state = event.state.inherit_sched_lock(sched);
+        let state = event.signal_locked(state);
+        state.into_sched()
+    }
+
     /// Sets the `Event`'s state to un-signaled.
     ///
     /// # Interrupt context
@@ -134,20 +156,22 @@ unsafe impl<K: Kernel> Send for Event<K> {}
 impl<K: Kernel> Event<K> {
     /// Constructs a new `Event` with the given configuration.
     ///
-    /// Returns the new `Event` long with an [`EventSignaler`] which can be
-    /// used to signal the event.
     #[must_use]
     pub const fn new(kernel: K, config: EventConfig) -> Self {
         Self {
             config,
             state: WaitQueueLock::new(kernel, EventState { signaled: false }),
-            signalers: AtomicUsize::new(1),
+            signalers: K::AtomicUsize::ZERO,
         }
     }
 
-    pub fn get_signaler(event: &Event<K>) -> EventSignaler<K> {
+    /// Returns an [`EventSignaler`] for signaling an `Event`.
+    ///
+    #[must_use]
+    pub fn get_signaler(&self) -> EventSignaler<K> {
+        self.signalers.fetch_add(1, Ordering::SeqCst);
         EventSignaler {
-            event: NonNull::from_ref(event),
+            event: NonNull::from_ref(self),
         }
     }
 
@@ -162,13 +186,15 @@ impl<K: Kernel> Event<K> {
     /// # Interrupt context
     ///
     /// This method is *not* safe to call in an interrupt context.
-    pub fn wait(&self) {
+    pub fn wait(&self) -> Result<()> {
         let mut state = self.state.lock();
         if !state.signaled {
-            state.wait();
+            let (_, ret) = state.wait(WaitType::Interruptible);
+            return ret;
         } else if self.config == EventConfig::AutoReset {
             state.signaled = false;
         }
+        Ok(())
     }
 
     /// Waits until the `Event` is in the signaled state or the `deadline` is
@@ -184,7 +210,7 @@ impl<K: Kernel> Event<K> {
     pub fn wait_until(&self, deadline: Instant<K::Clock>) -> Result<()> {
         let mut state = self.state.lock();
         if !state.signaled {
-            let (_state, result) = state.wait_until(deadline);
+            let (_state, result) = state.wait_until(WaitType::Interruptible, deadline);
             return result;
         } else if self.config == EventConfig::AutoReset {
             state.signaled = false;
@@ -194,21 +220,30 @@ impl<K: Kernel> Event<K> {
     }
 
     fn signal(&self) {
-        let mut state = self.state.lock();
+        self.signal_locked(self.state.lock());
+    }
+
+    fn signal_locked<'a>(
+        &self,
+        mut state: WaitQueueLockGuard<'a, K, EventState>,
+    ) -> WaitQueueLockGuard<'a, K, EventState> {
         if !state.signaled {
-            match self.config {
+            state = match self.config {
                 EventConfig::AutoReset => {
                     let (mut state, result) = state.wake_one();
                     if result == crate::scheduler::WakeResult::QueueEmpty {
                         state.signaled = true;
                     }
+                    state
                 }
                 EventConfig::ManualReset => {
                     state.signaled = true;
-                    state.wake_all();
+                    state.wake_all()
                 }
-            }
+            };
         }
+
+        state
     }
 
     fn unsignal(&self) {

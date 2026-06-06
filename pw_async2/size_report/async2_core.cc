@@ -14,90 +14,37 @@
 
 #include "public/pw_async2/size_report/size_report.h"
 #include "pw_assert/check.h"
+#include "pw_async2/basic_dispatcher.h"
 #include "pw_async2/dispatcher.h"
-#include "pw_async2/pendable.h"
+#include "pw_async2/func_task.h"
 #include "pw_async2/size_report/size_report.h"
 #include "pw_bloat/bloat_this_binary.h"
 
-#ifdef _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER
-#include "pw_async2/once_sender.h"
-#endif  // _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER
-
 #ifdef _PW_ASYNC2_SIZE_REPORT_COROUTINE
 #include "pw_async2/coro.h"
+#include "pw_async2/coro_task.h"
 #endif  // _PW_ASYNC2_SIZE_REPORT_COROUTINE
 
 namespace pw::async2::size_report {
+namespace {
 
-static Dispatcher dispatcher;
+BasicDispatcher dispatcher;
 
-#ifdef _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER
-
-OnceReceiver<uint32_t> SenderAdd(uint32_t a, uint32_t b) {
-  auto [result_sender, result_receiver] = MakeOnceSenderAndReceiver<uint32_t>();
-  result_sender.emplace(a + b);
-  return std::move(result_receiver);
-}
-
-template <typename T>
-class ReceiverTask : public Task {
- public:
-  ReceiverTask(OnceReceiver<T>&& receiver) : receiver_(std::move(receiver)) {}
-
- private:
-  Poll<> DoPend(Context& cx) override {
-    PollResult<T> result = receiver_.Pend(cx);
-    if (result.IsPending()) {
-      return Pending();
-    }
-
-    return Ready();
-  }
-
-  OnceReceiver<T> receiver_;
-};
-
-#endif  // _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER
-
-#ifdef _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER_INCREMENTAL
-
-OnceReceiver<int32_t> SenderSub(int32_t a, int32_t b) {
-  auto [result_sender, result_receiver] = MakeOnceSenderAndReceiver<int32_t>();
-  result_sender.emplace(a - b);
-  return std::move(result_receiver);
-}
-
-#endif  // _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER_INCREMENTAL
+}  // namespace
 
 #ifdef _PW_ASYNC2_SIZE_REPORT_COROUTINE
 
-class ExpectCoroTask final : public Task {
- public:
-  ExpectCoroTask(Coro<pw::Status>&& coro) : coro_(std::move(coro)) {}
+Coro<int> ImmediatelyReturnsFive(CoroContext) { co_return 5; }
 
- private:
-  Poll<> DoPend(Context& cx) final {
-    Poll<Status> result = coro_.Pend(cx);
-    if (result.IsPending()) {
-      return Pending();
-    }
-    PW_CHECK_OK(*result);
-    return Ready();
-  }
-  Coro<pw::Status> coro_;
-};
-
-Coro<Result<int>> ImmediatelyReturnsFive(CoroContext&) { co_return 5; }
-
-Coro<Status> StoresFiveThenReturns(CoroContext& coro_cx, int& out) {
-  PW_CO_TRY_ASSIGN(out, co_await ImmediatelyReturnsFive(coro_cx));
+Coro<Status> StoresFiveThenReturns(CoroContext coro_cx, int& out) {
+  out = co_await ImmediatelyReturnsFive(coro_cx);
   co_return OkStatus();
 }
 
 class ObjectWithCoroMethod {
  public:
   ObjectWithCoroMethod(int x) : x_(x) {}
-  Coro<Status> CoroMethodStoresField(CoroContext&, int& out) {
+  Coro<Status> CoroMethodStoresField(CoroContext, int& out) {
     out = x_;
     co_return OkStatus();
   }
@@ -125,49 +72,30 @@ int Measure() {
 
 #endif  // _PW_ASYNC2_SIZE_REPORT_INCREMENTAL_TASK
 
-  Poll<> result = dispatcher.RunUntilStalled();
-  PW_BLOAT_COND(result.IsReady(), mask);
+  dispatcher.RunUntilStalled();
 
-  auto pendable_value = PendableFor<&PendableInt::Get>(value);
-  dispatcher.RunPendableUntilStalled(pendable_value).IgnorePoll();
+  FuncTask task3([&](Context& cx) { return value.Get(cx).Readiness(); });
+  dispatcher.Post(task3);
+  dispatcher.RunUntilStalled();
 
   task.should_complete = true;
   // Move the waker onto the stack to call its operator= before waking the task.
   Waker waker;
   PW_BLOAT_EXPR((waker = std::move(task.last_waker)), mask);
-  std::move(waker).Wake();
+  waker.Wake();
   dispatcher.RunToCompletion();
-
-#ifdef _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER
-
-  ReceiverTask add_receiver_task(SenderAdd(1, 2));
-  dispatcher.Post(add_receiver_task);
-  result = dispatcher.RunUntilStalled();
-  PW_BLOAT_COND(result.IsReady(), mask);
-
-#endif  // _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER
-
-#ifdef _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER_INCREMENTAL
-
-  ReceiverTask sub_receiver_task(SenderSub(1, 2));
-  dispatcher.Post(sub_receiver_task);
-  result = dispatcher.RunUntilStalled();
-  PW_BLOAT_COND(result.IsReady(), mask);
-
-#endif  // _PW_ASYNC2_SIZE_REPORT_ONCE_SENDER_INCREMENTAL
 
 #ifdef _PW_ASYNC2_SIZE_REPORT_COROUTINE
 
-  CoroContext coro_cx(GetAllocator());
   int output = 0;
-  ExpectCoroTask coro_task = StoresFiveThenReturns(coro_cx, output);
+  CoroTask coro_task =
+      StoresFiveThenReturns(CoroContext(GetAllocator()), output);
   dispatcher.Post(coro_task);
-  result = dispatcher.RunUntilStalled();
-  PW_BLOAT_COND(result.IsReady(), mask);
+  PW_BLOAT_COND(dispatcher.RunUntilStalled(), mask);
 
 #endif  // _PW_ASYNC2_SIZE_REPORT_COROUTINE
 
-  return task.destroyed;
+  return task.polled;
 }
 
 }  // namespace pw::async2::size_report

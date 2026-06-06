@@ -34,11 +34,11 @@ if (current_toolchain != default_toolchain) {
       "$dir_pw_boot",
       "$dir_pw_boot_cortex_m",
       "$dir_pw_malloc",
+      "$dir_pw_memory:busy_wait_forever",
       "$dir_pw_preprocessor",
       "$dir_pw_string",
       "$dir_pw_sys_io_stm32cube",
       "$dir_pw_system",
-      "$dir_pw_toolchain:infinite_loop",
       "$pw_external_freertos",
       "$pw_external_freertos:support",
       "$pw_external_stm32cube",
@@ -95,7 +95,7 @@ common_build_args = {
     "PW_BOOT_FLASH_SIZE=2048K",
 
     # TODO: b/235348465 - Currently "pw_tokenizer/detokenize_test" requires at
-    # least 6K bytes in heap when using pw_malloc:bucket_block_allocator.
+    # least 6K bytes in heap when using pw_malloc:bucket_allocator.
     # The heap size required for tests should be investigated.
     "PW_BOOT_HEAP_SIZE=7K",
     "PW_BOOT_MIN_STACK_SIZE=1K",

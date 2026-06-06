@@ -761,20 +761,26 @@ class WriteNestedMessageMethod(ProtoMethod):
         return 'Write{}Message'.format(self._field.name())
 
     def template_id(self) -> str | None:
-        return 'template <typename WriteFunc>'
+        return None
 
     def return_type(self, from_root: bool = False) -> str:
         return '::pw::Status'
 
     def params(self) -> list[tuple[str, str]]:
-        return [('WriteFunc', 'write_message')]
+        sub_encoder = self._encoder_type()
+        return [
+            (
+                f'::pw::FunctionRef<::pw::Status({sub_encoder}&)>',
+                'write_message',
+            )
+        ]
 
     def body(self) -> list[str]:
         encoder_cast_func = _encoder_cast(self._encoder_type())
         return [
             f'return {self._base_class}::WriteNestedMessage(',
             f'    {self.field_cast()},',
-            f'    [&write_message]({_STREAM_ENCODER}& encoder) {{',
+            f'    [write_message]({_STREAM_ENCODER}& encoder) {{',
             f'      return write_message({encoder_cast_func}(encoder));',
             '    }',
             ');',
@@ -2266,6 +2272,22 @@ class BytesWriteMethod(WriteMethod):
         return 'WriteBytes'
 
 
+class BytesCallbackWriteMethod(WriteMethod):
+    """Method which writes a proto bytes value using a callback"""
+
+    def params(self) -> list[tuple[str, str]]:
+        return [
+            ('size_t', 'num_bytes'),
+            (
+                'const pw::Function<pw::Status(pw::stream::Writer&)>&',
+                'write_fn',
+            ),
+        ]
+
+    def _encoder_fn(self) -> str:
+        return 'WriteBytes'
+
+
 class BytesReadMethod(ReadMethod):
     """Method which reads a proto bytes value."""
 
@@ -2534,9 +2556,8 @@ class PackedEnumWriteMethod(PackedWriteMethod):
     def body(self) -> list[str]:
         value_param = self.params()[0][1]
         line = (
-            f'return {self._base_class}::WritePackedUint32('
-            f'{self.field_cast()}, pw::span(reinterpret_cast<const uint32_t*>('
-            f'{value_param}.data()), {value_param}.size()));'
+            f'return {self._base_class}::WritePackedEnum('
+            f'{self.field_cast()}, pw::span({value_param}));'
         )
         return [line]
 
@@ -2586,11 +2607,7 @@ class PackedEnumReadMethod(PackedReadMethod):
 
     def _decoder_body(self) -> list[str]:
         value_param = self.params()[0][1]
-        return [
-            f'return ReadPackedUint32('
-            f'pw::span(reinterpret_cast<uint32_t*>({value_param}.data()), '
-            f'{value_param}.size()));'
-        ]
+        return [f'return ReadPackedEnum({value_param});']
 
 
 class PackedEnumReadVectorMethod(PackedReadVectorMethod):
@@ -2601,10 +2618,7 @@ class PackedEnumReadVectorMethod(PackedReadVectorMethod):
 
     def _decoder_body(self) -> list[str]:
         value_param = self.params()[0][1]
-        return [
-            f'return ReadRepeatedUint32('
-            f'*reinterpret_cast<pw::Vector<uint32_t>*>(&{value_param}));'
-        ]
+        return [f'return ReadRepeatedEnum({value_param});']
 
 
 class EnumFindMethod(FindMethod):
@@ -2751,7 +2765,10 @@ PROTO_FIELD_WRITE_METHODS: dict[int, list] = {
         PackedBoolWriteMethod,
         PackedBoolWriteVectorMethod,
     ],
-    descriptor_pb2.FieldDescriptorProto.TYPE_BYTES: [BytesWriteMethod],
+    descriptor_pb2.FieldDescriptorProto.TYPE_BYTES: [
+        BytesWriteMethod,
+        BytesCallbackWriteMethod,
+    ],
     descriptor_pb2.FieldDescriptorProto.TYPE_STRING: [
         StringLenWriteMethod,
         StringWriteMethod,

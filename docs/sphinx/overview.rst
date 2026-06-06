@@ -28,7 +28,6 @@ Overview
 .. _Bazel platform: http://bazel.build/extending/platforms
 .. _//targets/rp2/BUILD.bazel: https://cs.opensource.google/pigweed/showcase/sense/+/main:targets/rp2/BUILD.bazel
 .. _pico-sdk: https://registry.bazel.build/modules/pico-sdk
-.. _//third_party/stm32cube/BUILD.bazel: https://cs.opensource.google/pigweed/pigweed/+/main:third_party/stm32cube/BUILD.bazel
 
 This overview helps you understand Pigweed and determine if Pigweed is a
 good fit for your project.
@@ -170,7 +169,7 @@ Benefits of this approach:
 * Unit tests are fast and reliable enough to run after every code iteration.
 * It becomes possible to thoroughly test your software against modern code
   analysis tools like `ASan`_, `TSan`_, `MSan`_, and
-  :ref:`fuzzers <module-pw_fuzzer>`.  These tools usually don't work correctly in
+  :ref:`fuzzers <module-pw_fuzzer>`. These tools usually don't work correctly in
   on-device embedded contexts.
 
 Product lifecycle tooling
@@ -198,7 +197,7 @@ Examples:
 ---------------------------
 Typical new project journey
 ---------------------------
-Here is the typical journey for starting a new project with Pigweed.  We'll
+Here is the typical journey for starting a new project with Pigweed. We'll
 assume that you also need to integrate a vendor SDK such as Espressif's
 ESP-IDF, STMicroelectronics's STM32Cube, or Raspberry Pi's C/C++ SDK.
 
@@ -229,18 +228,17 @@ to see if someone else has already provided a module for your dependency.
 
 3. Create Pigweed wrappers around vendor SDKs
 =============================================
-Next, create Pigweed wrappers that invoke your vendor SDK as needed.  The
-primary interfaces for most Pigweed :ref:`modules <docs-glossary-module>` are
+Next, create Pigweed wrappers that invoke your vendor SDK as needed. The primary
+interfaces for most Pigweed :ref:`modules <docs-glossary-module>` are
 hardware-agnostic. Sometimes, an implementation for a particular vendor SDK
 already exists in :ref:`docs-glossary-upstream`. If an implementation already
 exists in Upstream Pigweed, you're welcome to use that. Otherwise, you'll need
 to implement the wrapper yourself. See :ref:`module-pw_spi` for an example of a
-hardware-agnostic module and :ref:`pw_spi backends <module-pw_spi-backends>`
-for a list of implementations.  We encourage Pigweed clients to contribute
-their general-purpose implementations for popular vendor SDKs to Upstream
-Pigweed so that the whole Pigweed community can benefit from them and improve
-them. But that is totally optional. You can keep your implementations
-private, if needed.
+hardware-agnostic module and :ref:`pw_spi backends <module-pw_spi-backends>` for
+a list of implementations. We encourage Pigweed clients to contribute their
+general-purpose implementations for popular vendor SDKs to Upstream Pigweed so
+that the whole Pigweed community can benefit from them and improve them. But
+that is totally optional. You can keep your implementations private, if needed.
 
 4. Set up device builds
 =======================
@@ -287,7 +285,7 @@ Bazel-based Pigweed project depends on:
   vendor SDK is already available as a `Bazel module`_ in the
   `Bazel Central Registry`_ (BCR). If not, check if :ref:`docs-glossary-upstream`
   has a target that makes it easy to pull the vendor SDK into your project.
-  E.g. `//third_party/stm32cube/BUILD.bazel`_ provides a target to pull
+  E.g. :cs:`third_party/stm32cube/BUILD.bazel` provides a target to pull
   STM32Cube into a project. Otherwise, you'll need to set up a
   new Bazel module yourself or create a solution similar to the
   STM32Cube ``BUILD.bazel`` file.
@@ -327,9 +325,9 @@ Language support
 
 C++
 ---
-Pigweed has an extensive collection of C++ libraries. See :ref:`docs-module-guides`.
-All Pigweed code requires C++17 and is fully compatible with C++20. We expect to
-support C++ indefinitely.
+Pigweed has an extensive collection of C++ libraries. See
+:ref:`docs-module-guides`. All Pigweed code requires C++17 and is fully
+compatible with C++20 and C++23. We expect to support C++ indefinitely.
 
 Rust
 ----

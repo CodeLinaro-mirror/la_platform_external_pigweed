@@ -18,11 +18,14 @@
 #include <utility>
 
 #include "pw_allocator/config.h"
+#include "pw_allocator/deallocator.h"
 #include "pw_allocator/internal/managed_ptr.h"
 #include "pw_allocator/layout.h"
 #include "pw_preprocessor/compiler.h"
 
 namespace pw {
+
+/// @submodule{pw_allocator,core}
 
 /// A `std::unique_ptr<T>`-like type that integrates with `pw::Deallocator`.
 ///
@@ -51,11 +54,11 @@ class UniquePtr : public ::pw::allocator::internal::ManagedPtr<T> {
   ///
   /// NOTE: Instances of this type are most commonly constructed using
   /// `Allocator::MakeUnique`.
-  constexpr UniquePtr() noexcept {
-    if constexpr (std::is_array_v<T>) {
-      size_ = 0;
-    }
-  }
+  constexpr UniquePtr() noexcept;
+
+  // Not copyable.
+  UniquePtr(const UniquePtr&) = delete;
+  UniquePtr& operator=(const UniquePtr&) = delete;
 
   /// Creates an empty (`nullptr`) instance.
   ///
@@ -77,21 +80,8 @@ class UniquePtr : public ::pw::allocator::internal::ManagedPtr<T> {
   /// `MakeUnique`. Prefer that method when possible.
   ///
   /// @{
-  UniquePtr(element_type* value, Deallocator& deallocator)
-      : Base(value), deallocator_(&deallocator) {
-    static_assert(!allocator::internal::is_unbounded_array_v<T>,
-                  "UniquePtr for unbounded array type must provide size");
-    if constexpr (allocator::internal::is_bounded_array_v<T>) {
-      size_ = std::extent_v<T>;
-    }
-  }
-
-  UniquePtr(element_type* value, size_t size, Deallocator& deallocator)
-      : Base(value), size_(size), deallocator_(&deallocator) {
-    static_assert(
-        allocator::internal::is_unbounded_array_v<T>,
-        "UniquePtr must not provide size unless type is an unbounded array");
-  }
+  UniquePtr(element_type* value, Deallocator& deallocator);
+  UniquePtr(element_type* value, size_t size, Deallocator& deallocator);
   /// @}
 
   /// Move-constructs a `UniquePtr<T>` from a `UniquePtr<U>`.
@@ -99,7 +89,8 @@ class UniquePtr : public ::pw::allocator::internal::ManagedPtr<T> {
   /// This allows not only pure move construction where `T == U`, but also
   /// converting construction where `T` is a base class of `U`, like
   /// `UniquePtr<Base> base(deallocator.MakeUnique<Child>());`.
-  template <typename U>
+  template <typename U,
+            typename = std::enable_if_t<std::is_assignable_v<T*&, U*>>>
   UniquePtr(UniquePtr<U>&& other) noexcept {
     *this = std::move(other);
   }
@@ -113,7 +104,8 @@ class UniquePtr : public ::pw::allocator::internal::ManagedPtr<T> {
   ///
   /// This allows not only pure move assignment where `T == U`, but also
   /// converting assignment where `T` is a base class of `U`.
-  template <typename U>
+  template <typename U,
+            typename = std::enable_if_t<std::is_assignable_v<T*&, U*>>>
   UniquePtr& operator=(UniquePtr<U>&& other) noexcept;
 
   /// Sets this `UniquePtr` to null, freeing any currently-held value.
@@ -122,14 +114,51 @@ class UniquePtr : public ::pw::allocator::internal::ManagedPtr<T> {
   /// (`nullptr`) state until a new value is assigned.
   UniquePtr& operator=(std::nullptr_t) noexcept;
 
+  /// Explicit conversion operator for downcasting.
+  ///
+  /// If an arbitrary type `A` derives from another type `B`, a unique pointer
+  /// to `A` can be automatically upcast when moving to one of type `B`. This
+  /// operator performs the reverse operation with an explicit cast.
+  ///
+  /// @code{.cpp}
+  /// pw::UniquePtr<A> a1 = allocator.MakeUnique<A>();
+  /// pw::UniquePtr<B> b = std::move(a1);
+  /// pw::UniquePtr<A> a2 = static_cast<pw::UniquePtr<A>>(std::move(b));
+  /// @endcode
+  template <typename U,
+            std::enable_if_t<std::is_assignable_v<T*&, U*>, int> = 0>
+  constexpr explicit operator UniquePtr<U>() &&;
+
+  [[nodiscard]] friend constexpr bool operator==(const UniquePtr& lhs,
+                                                 std::nullptr_t) {
+    return lhs.Equals(nullptr);
+  }
+  [[nodiscard]] friend constexpr bool operator==(std::nullptr_t,
+                                                 const UniquePtr& rhs) {
+    return rhs.Equals(nullptr);
+  }
+  [[nodiscard]] friend constexpr bool operator==(const UniquePtr& lhs,
+                                                 const UniquePtr& rhs) {
+    return lhs.Equals(rhs) && lhs.control_block_ == rhs.control_block_;
+  }
+
+  [[nodiscard]] friend constexpr bool operator!=(const UniquePtr& lhs,
+                                                 std::nullptr_t) {
+    return !lhs.Equals(nullptr);
+  }
+  [[nodiscard]] friend constexpr bool operator!=(std::nullptr_t,
+                                                 const UniquePtr& rhs) {
+    return !rhs.Equals(nullptr);
+  }
+  [[nodiscard]] friend constexpr bool operator!=(const UniquePtr& lhs,
+                                                 const UniquePtr& rhs) {
+    return !(lhs == rhs);
+  }
+
   /// Returns the number of elements allocated.
   ///
   /// This will fail to compile if it is called on a non-array type UniquePtr.
-  size_t size() const {
-    static_assert(std::is_array_v<T>,
-                  "size() cannot be called with a non-array type");
-    return size_;
-  }
+  size_t size() const;
 
   /// Returns a pointer to the object that can destroy the value.
   Deallocator* deallocator() const { return deallocator_; }
@@ -158,7 +187,8 @@ class UniquePtr : public ::pw::allocator::internal::ManagedPtr<T> {
   friend class UniquePtr;
 
   /// Copies details from another object without releasing it.
-  template <typename U>
+  template <typename U,
+            typename = std::enable_if_t<std::is_assignable_v<T*&, U*>>>
   void CopyFrom(const UniquePtr<U>& other);
 
   /// The number of elements allocated. This will not be present in the case
@@ -172,18 +202,53 @@ class UniquePtr : public ::pw::allocator::internal::ManagedPtr<T> {
   Deallocator* deallocator_ = nullptr;
 };
 
-namespace allocator {
-
-// Alias for module consumers using the older name for the above type.
-template <typename T>
-using UniquePtr = PW_ALLOCATOR_DEPRECATED ::pw::UniquePtr<T>;
-
-}  // namespace allocator
+/// @}
 
 // Template method implementations.
 
 template <typename T>
-template <typename U>
+constexpr UniquePtr<T>::UniquePtr() noexcept {
+  if constexpr (std::is_array_v<T>) {
+    size_ = 0;
+  }
+}
+
+template <typename T>
+UniquePtr<T>::UniquePtr(element_type* value, Deallocator& deallocator)
+    : Base(value), deallocator_(&deallocator) {
+  static_assert(!is_unbounded_array_v<T>,
+                "UniquePtr for unbounded array type must provide size");
+  if constexpr (is_bounded_array_v<T>) {
+    size_ = std::extent_v<T>;
+  }
+}
+
+template <typename T>
+UniquePtr<T>::UniquePtr(element_type* value,
+                        size_t size,
+                        Deallocator& deallocator)
+    : Base(value), size_(size), deallocator_(&deallocator) {
+  static_assert(
+      is_unbounded_array_v<T>,
+      "UniquePtr must not provide size unless type is an unbounded array");
+}
+
+template <typename T>
+template <typename U, std::enable_if_t<std::is_assignable_v<T*&, U*>, int>>
+constexpr UniquePtr<T>::operator UniquePtr<U>() && {
+  Deallocator& deallocator = *deallocator_;
+  return UniquePtr<U>(static_cast<U*>(Release()), deallocator);
+}
+
+template <typename T>
+size_t UniquePtr<T>::size() const {
+  static_assert(std::is_array_v<T>,
+                "size() cannot be called with a non-array type");
+  return size_;
+}
+
+template <typename T>
+template <typename U, typename>
 UniquePtr<T>& UniquePtr<T>::operator=(UniquePtr<U>&& other) noexcept {
   Reset();
   CopyFrom(other);
@@ -201,6 +266,9 @@ template <typename T>
 typename UniquePtr<T>::element_type* UniquePtr<T>::Release() noexcept {
   element_type* value = Base::Release();
   deallocator_ = nullptr;
+  if constexpr (std::is_array_v<T>) {
+    size_ = 0;
+  }
   return value;
 }
 
@@ -209,7 +277,7 @@ void UniquePtr<T>::Reset() noexcept {
   if (*this == nullptr) {
     return;
   }
-  if (!Base::HasCapability(deallocator_, allocator::kSkipsDestroy)) {
+  if (!deallocator_->HasCapability(allocator::kSkipsDestroy)) {
     if constexpr (std::is_array_v<T>) {
       Base::Destroy(size_);
       size_ = 0;
@@ -219,7 +287,7 @@ void UniquePtr<T>::Reset() noexcept {
   }
   Deallocator* deallocator = deallocator_;
   auto* ptr = const_cast<std::remove_const_t<element_type>*>(Release());
-  Base::Deallocate(deallocator, ptr);
+  deallocator->Deallocate(ptr);
 }
 
 template <typename T>
@@ -232,7 +300,7 @@ void UniquePtr<T>::Swap(UniquePtr<T>& other) {
 }
 
 template <typename T>
-template <typename U>
+template <typename U, typename>
 void UniquePtr<T>::CopyFrom(const UniquePtr<U>& other) {
   static_assert(std::is_array_v<T> == std::is_array_v<U>);
   Base::CopyFrom(other);

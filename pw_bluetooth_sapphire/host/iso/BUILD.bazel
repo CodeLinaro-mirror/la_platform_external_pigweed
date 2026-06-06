@@ -26,12 +26,16 @@ package(
 cc_library(
     name = "iso",
     srcs = [
+        "iso_group.cc",
+        "iso_group_manager.cc",
         "iso_inbound_packet_assembler.cc",
         "iso_stream.cc",
         "iso_stream_manager.cc",
     ],
     hdrs = [
         "public/pw_bluetooth_sapphire/internal/host/iso/iso_common.h",
+        "public/pw_bluetooth_sapphire/internal/host/iso/iso_group.h",
+        "public/pw_bluetooth_sapphire/internal/host/iso/iso_group_manager.h",
         "public/pw_bluetooth_sapphire/internal/host/iso/iso_inbound_packet_assembler.h",
         "public/pw_bluetooth_sapphire/internal/host/iso/iso_stream.h",
         "public/pw_bluetooth_sapphire/internal/host/iso/iso_stream_manager.h",
@@ -43,12 +47,14 @@ cc_library(
     strip_include_prefix = "public",
     tags = ["noclangtidy"],
     deps = [
+        "//pw_bluetooth:emboss_hci_commands",
         "//pw_bluetooth:emboss_hci_data",
         "//pw_bluetooth:emboss_hci_events",
         "//pw_bluetooth_sapphire/host/common",
         "//pw_bluetooth_sapphire/host/hci-spec",
         "//pw_bluetooth_sapphire/host/transport",
         "//pw_function",
+        "//pw_result:expected",
         "//pw_span",
     ],
 )
@@ -57,6 +63,9 @@ cc_library(
     name = "testing",
     testonly = True,
     hdrs = [
+        "public/pw_bluetooth_sapphire/internal/host/iso/fake_cig_stream_creator.h",
+        "public/pw_bluetooth_sapphire/internal/host/iso/fake_iso_group.h",
+        "public/pw_bluetooth_sapphire/internal/host/iso/fake_iso_group_manager_provider.h",
         "public/pw_bluetooth_sapphire/internal/host/iso/fake_iso_stream.h",
     ],
     features = ["-conversion_warnings"],
@@ -71,14 +80,21 @@ pw_cc_test(
     name = "iso_test",
     srcs = [
         "iso_common_test.cc",
+        "iso_group_manager_test.cc",
+        "iso_group_test.cc",
         "iso_inbound_packet_assembler_test.cc",
         "iso_stream_manager_test.cc",
         "iso_stream_test.cc",
+    ],
+    copts = [
+        # TODO: https://pwbug.dev/464024322 - Fix warnings.
+        "-Wno-shadow",
     ],
     features = ["-conversion_warnings"],
     test_main = "//pw_bluetooth_sapphire/host/testing:gtest_main",
     deps = [
         ":iso",
+        ":testing",
         "//pw_bluetooth_sapphire/host/testing",
         "//pw_bluetooth_sapphire/host/testing:mock_controller",
         "//pw_chrono:simulated_system_clock",

@@ -21,20 +21,23 @@
 #include "pw_allocator/synchronized_allocator.h"
 #include "pw_allocator/testing.h"
 #include "pw_assert/assert.h"
-#include "pw_multibuf/config.h"
 #include "pw_multibuf/simple_allocator.h"
 
 namespace pw::multibuf::test {
 
+/// @submodule{pw_multibuf,test}
+
 /// Simple, self-contained `pw::multibuf::MultiBufAllocator` for test use.
 template <size_t kDataSizeBytes = 1024, size_t kMetaSizeBytes = kDataSizeBytes>
-class PW_MULTIBUF_DEPRECATED SimpleAllocatorForTest : public SimpleAllocator {
+class SimpleAllocatorForTest : public SimpleAllocator {
  public:
   /// Size of the data area.
   static constexpr size_t data_size_bytes() { return kDataSizeBytes; }
 
   SimpleAllocatorForTest()
       : SimpleAllocator(data_area_, meta_alloc_), meta_alloc_(alloc_) {}
+
+  ~SimpleAllocatorForTest() override { SimpleAllocator::Reset(); }
 
   /// Allocates a `MultiBuf` and initializes its contents to the provided data.
   MultiBuf BufWith(std::initializer_list<std::byte> data) {
@@ -49,5 +52,9 @@ class PW_MULTIBUF_DEPRECATED SimpleAllocatorForTest : public SimpleAllocator {
   allocator::test::AllocatorForTest<kMetaSizeBytes> alloc_;
   allocator::SynchronizedAllocator<sync::Mutex> meta_alloc_;
 };
+
+SimpleAllocatorForTest() -> SimpleAllocatorForTest<>;
+
+/// @}
 
 }  // namespace pw::multibuf::test

@@ -22,31 +22,77 @@ config("public_include_path") {
   visibility = [ ":*" ]
 }
 
+pw_source_set("absolute_value") {
+  public = [ "public/pw_numeric/absolute_value.h" ]
+  public_configs = [ ":public_include_path" ]
+}
+
+pw_test("absolute_value_test") {
+  sources = [ "absolute_value_test.cc" ]
+  deps = [
+    ":absolute_value",
+    "$dir_pw_unit_test:constexpr",
+  ]
+}
+
 pw_source_set("checked_arithmetic") {
   public = [ "public/pw_numeric/checked_arithmetic.h" ]
   public_configs = [ ":public_include_path" ]
-  public_deps = [ dir_pw_preprocessor ]
+  public_deps = [
+    "$dir_pw_assert:assert",
+    "$pw_external_fuchsia:stdcompat",
+  ]
 }
 
 pw_test("checked_arithmetic_test") {
   sources = [ "checked_arithmetic_test.cc" ]
-  deps = [ ":checked_arithmetic" ]
+  deps = [
+    ":checked_arithmetic",
+    "$dir_pw_unit_test:constexpr",
+  ]
 }
 
 pw_source_set("integer_division") {
   public = [ "public/pw_numeric/integer_division.h" ]
   public_configs = [ ":public_include_path" ]
+  public_deps = [
+    ":absolute_value",
+    ":checked_arithmetic",
+  ]
 }
 
 pw_test("integer_division_test") {
   sources = [ "integer_division_test.cc" ]
-  deps = [ ":integer_division" ]
+  deps = [
+    ":integer_division",
+    "$dir_pw_unit_test:constexpr",
+  ]
+}
+
+pw_source_set("rounding") {
+  public = [ "public/pw_numeric/rounding.h" ]
+  public_configs = [ ":public_include_path" ]
+  deps = [
+    ":checked_arithmetic",
+    "$dir_pw_unit_test:constexpr",
+  ]
+}
+
+pw_test("rounding_test") {
+  sources = [ "rounding_test.cc" ]
+  deps = [
+    ":rounding",
+    "$dir_pw_assert:check",
+    "$dir_pw_numeric:checked_arithmetic",
+    "$dir_pw_unit_test:constexpr",
+    dir_pw_unit_test,
+  ]
 }
 
 pw_source_set("saturating_arithmetic") {
   public = [ "public/pw_numeric/saturating_arithmetic.h" ]
   public_configs = [ ":public_include_path" ]
-  deps = [ dir_pw_preprocessor ]
+  deps = [ ":checked_arithmetic" ]
 }
 
 pw_test("saturating_arithmetic_test") {
@@ -59,8 +105,10 @@ pw_test("saturating_arithmetic_test") {
 
 pw_test_group("tests") {
   tests = [
+    ":absolute_value_test",
     ":checked_arithmetic_test",
     ":integer_division_test",
+    ":rounding_test",
     ":saturating_arithmetic_test",
   ]
 }

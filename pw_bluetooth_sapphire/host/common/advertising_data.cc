@@ -297,11 +297,19 @@ std::string AdvertisingData::ToString() const {
 
   if (has_service_uuids) {
     result += "Service UUIDs: { ";
+
+    std::vector<std::string> uuids;
     for (const auto& [_, bounded_uuids] : service_uuids_) {
       for (const auto& uuid : bounded_uuids.set()) {
-        bt_lib_cpp_string::StringAppendf(&result, "%s, ", bt_str(uuid));
+        uuids.emplace_back(bt_str(uuid));
       }
     }
+
+    std::sort(uuids.begin(), uuids.end());
+    for (const std::string& uuid : uuids) {
+      bt_lib_cpp_string::StringAppendf(&result, "%s, ", uuid.c_str());
+    }
+
     result += "}, ";
   }
 
@@ -327,10 +335,17 @@ std::string AdvertisingData::ToString() const {
 
   if (has_solicitation_uuids) {
     result += "Solicitation UUIDs: { ";
+
+    std::vector<std::string> uuids;
     for (const auto& [_, bounded_uuids] : solicitation_uuids_) {
       for (const auto& uuid : bounded_uuids.set()) {
-        bt_lib_cpp_string::StringAppendf(&result, "%s, ", bt_str(uuid));
+        uuids.emplace_back(bt_str(uuid));
       }
+    }
+
+    std::sort(uuids.begin(), uuids.end());
+    for (const std::string& uuid : uuids) {
+      bt_lib_cpp_string::StringAppendf(&result, "%s, ", uuid.c_str());
     }
     result += "}, ";
   }
@@ -446,9 +461,8 @@ AdvertisingData::ParseResult AdvertisingData::FromBytes(
           return fit::error(ParseError::kManufacturerSpecificDataTooSmall);
         }
 
-        uint16_t id = static_cast<uint16_t>(pw::bytes::ConvertOrderFrom(
-            cpp20::endian::little,
-            *reinterpret_cast<const uint16_t*>(field.data())));
+        uint16_t id = pw::bytes::ConvertOrderFrom(cpp20::endian::little,
+                                                  field.To<uint16_t>());
         const BufferView manuf_data(field.data() + kManufacturerIdSize,
                                     field.size() - kManufacturerIdSize);
 
@@ -585,7 +599,7 @@ std::unordered_set<UUID> AdvertisingData::service_uuids() const {
                                                    const ByteBuffer& data) {
   size_t encoded_size = EncodedServiceDataSize(uuid, data.view());
   if (encoded_size > kMaxEncodedServiceDataLength) {
-    bt_log(WARN,
+    bt_log(DEBUG,
            "gap-le",
            "SetServiceData for UUID %s failed: (UUID+data) size %zu > maximum "
            "allowed size %du",
@@ -994,7 +1008,7 @@ bool AdvertisingData::BoundedUuids::AddUuid(UUID uuid) {
   PW_CHECK(set_.size() <= bound_);
   if (set_.size() < bound_) {
     if (!set_.insert(uuid).second) {
-      bt_log(INFO,
+      bt_log(DEBUG,
              "gap-le",
              "Skipping addition of duplicate UUID %s to AD",
              bt_str(uuid));
@@ -1002,7 +1016,7 @@ bool AdvertisingData::BoundedUuids::AddUuid(UUID uuid) {
     return true;
   }
   if (set_.find(uuid) != set_.end()) {
-    bt_log(INFO,
+    bt_log(DEBUG,
            "gap-le",
            "Skipping addition of duplicate UUID %s to AD",
            bt_str(uuid));

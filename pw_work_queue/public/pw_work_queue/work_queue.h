@@ -30,6 +30,24 @@
 /// Work queue library for threads and interrupts
 namespace pw::work_queue {
 
+/// @module{pw_work_queue}
+
+/// Non-templated base class for metrics to avoid tokenizer section conflicts
+/// if CustomWorkQueue is instantiated multiple times.
+class CustomWorkQueueMetrics {
+ protected:
+  // TODO: b/501206615 - The group and/or its name token should be passed as a
+  // ctor arg instead. Depending on the approach here the group should be
+  // exposed While doing this evaluate whether perhaps we should instead
+  // construct TypedMetric<uint32_t>s directly, avoiding the macro usage given
+  // the min_queue_remaining_ initial value requires dependency injection.  And
+  // lastly when the restructure is finalized add unit tests to ensure these
+  // metrics work as intended.
+  PW_METRIC_GROUP(metrics_, "pw::work_queue::WorkQueue");
+  PW_METRIC(metrics_, max_queue_used_, "max_queue_used", 0u);
+  PW_METRIC(metrics_, min_queue_remaining_, "min_queue_remaining", 0u);
+};
+
 /// Enables threads and interrupts to enqueue work as a
 /// `pw::work_queue::WorkItem` for execution by the work queue.
 ///
@@ -47,7 +65,8 @@ namespace pw::work_queue {
 ///
 /// The entire API is thread-safe and interrupt-safe.
 template <typename WorkItem>
-class CustomWorkQueue : public thread::ThreadCore {
+class CustomWorkQueue : public thread::ThreadCore,
+                        private CustomWorkQueueMetrics {
  public:
   /// @param[in] queue The work entries to enqueue.
   ///
@@ -64,19 +83,12 @@ class CustomWorkQueue : public thread::ThreadCore {
   ///
   /// @param[in] work_item The entry to enqueue.
   ///
-  /// @returns @rst
-  ///
-  /// .. pw-status-codes::
-  ///
-  ///    OK: Success. Entry was enqueued for execution.
-  ///
-  ///    FAILED_PRECONDITION: The work queue is shutting down. Entries are no
-  ///    longer permitted.
-  ///
-  ///    RESOURCE_EXHAUSTED: Internal work queue is full. Entry was not
-  ///    enqueued.
-  ///
-  /// @endrst
+  /// @returns
+  /// * @OK: Entry was enqueued for execution.
+  /// * @FAILED_PRECONDITION: The work queue is shutting down. Entries are no
+  ///   longer permitted.
+  /// * @RESOURCE_EXHAUSTED: Internal work queue is full. Entry was not
+  ///   enqueued.
   Status PushWork(WorkItem&& work_item) PW_LOCKS_EXCLUDED(lock_) {
     return InternalPushWork(std::move(work_item));
   }
@@ -115,6 +127,15 @@ class CustomWorkQueue : public thread::ThreadCore {
       stop_requested_ = true;
     }  // Release lock before calling .release() on the semaphore.
     work_notification_.release();
+  }
+
+  /// Removes all pending work from the queue.
+  ///
+  /// This method does not stop the work queue thread. Any work item currently
+  /// being processed by the work queue thread will continue to execute.
+  void Clear() PW_LOCKS_EXCLUDED(lock_) {
+    std::lock_guard lock(lock_);
+    queue_.clear();
   }
 
  private:
@@ -173,7 +194,7 @@ class CustomWorkQueue : public thread::ThreadCore {
       }
       const uint32_t queue_remaining = queue_.capacity() - queue_entries;
       if (queue_remaining < min_queue_remaining_.value()) {
-        min_queue_remaining_.Set(queue_entries);
+        min_queue_remaining_.Set(queue_remaining);
       }
     }  // Release lock before calling .release() on the semaphore.
     work_notification_.release();
@@ -184,17 +205,6 @@ class CustomWorkQueue : public thread::ThreadCore {
   InlineQueue<WorkItem>& queue_ PW_GUARDED_BY(lock_);
   sync::ThreadNotification work_notification_;
   pw::Function<void(WorkItem&)> fn_;
-
-  // TODO(ewout): The group and/or its name token should be passed as a ctor
-  // arg instead. Depending on the approach here the group should be exposed
-  // While doing this evaluate whether perhaps we should instead construct
-  // TypedMetric<uint32_t>s directly, avoiding the macro usage given the
-  // min_queue_remaining_ initial value requires dependency injection.
-  // And lastly when the restructure is finalized add unit tests to ensure these
-  // metrics work as intended.
-  PW_METRIC_GROUP(metrics_, "pw::work_queue::WorkQueue");
-  PW_METRIC(metrics_, max_queue_used_, "max_queue_used", 0u);
-  PW_METRIC(metrics_, min_queue_remaining_, "min_queue_remaining", 0u);
 };
 
 /// Creates a WorkQueue.
@@ -208,6 +218,8 @@ class WorkQueue : public CustomWorkQueue<Closure> {
       : CustomWorkQueue(queue, [](Closure& fn) { fn(); }) {}
 };
 
+/// @}
+
 namespace internal {
 
 // Storage base class for the WorkQueueWithBuffer classes. The queue must be a
@@ -219,6 +231,8 @@ struct Storage {
 };
 
 }  // namespace internal
+
+/// @module{pw_work_queue}
 
 /// Creates a WorkQueue and the backing queue.
 ///

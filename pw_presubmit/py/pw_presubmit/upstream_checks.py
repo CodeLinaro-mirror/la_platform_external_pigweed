@@ -14,24 +14,27 @@
 """General non-build presubmit checks only applicable to upstream Pigweed."""
 
 from pathlib import Path
+import datetime
+import difflib
 import logging
 import re
 import shutil
-from typing import Iterable, Sequence, TextIO
+from typing import Iterable, Sequence
 
 from pw_cli.file_filter import FileFilter
 from pw_cli.plural import plural
 
-from pw_presubmit.presubmit_context import PresubmitContext, PresubmitFailure
+from pw_presubmit import PresubmitContext, PresubmitFailure
 from pw_presubmit import (
     bazel_checks,
     format_code,
     git_repo,
+    inclusive_language,
     owners_checks,
     source_in_build,
     todo_check,
 )
-from pw_presubmit.presubmit import Check, filter_paths
+from pw_presubmit.v2 import step, Step, Context
 
 
 _LOG = logging.getLogger('pw_presubmit')
@@ -56,14 +59,18 @@ SOURCE_FILES_FILTER = FileFilter(
         r'zephyr.*',
         r'android.*',
         r'\.black.toml',
-        r'pyproject.toml',
+        r'\bpyproject.toml',
     ),
 )
 
 SOURCE_FILES_FILTER_BAZEL_EXCLUDE = FileFilter(
     exclude=(
         # keep-sorted: start
-        r'\bpw_docgen/py/tests',
+        r'\.agents/skills/docs/tests/',
+        r'\bpw_docgen/py/tests/',
+        # TODO: https://pwbug.dev/512125492 - Remove once this is no longer a
+        # false positive.
+        r'\bpw_kernel/examples/adventure/.*\.py',
         # keep-sorted: end
     ),
 )
@@ -72,10 +79,15 @@ SOURCE_FILES_FILTER_GN_EXCLUDE = FileFilter(
     exclude=(
         # keep-sorted: start
         r'.*\.rst$',
-        r'\bcodelab',
-        r'\bdocs',
-        r'\bexamples',
-        r'\bpw_bluetooth_sapphire/fuchsia',
+        r'\bcodelab/',
+        r'\bdocs/',
+        r'\bexamples/',
+        r'\bjava/',
+        r'\bjava_jni/',
+        r'\bpw_bluetooth_sapphire/fuchsia/',
+        r'\bpw_ide/bazel/',
+        r'\bpw_kernel/',
+        r'\bsize_report/',
         # keep-sorted: end
     ),
 )
@@ -92,7 +104,11 @@ def _valid_capitalization(word: str) -> bool:
 
 def commit_message_format(ctx: PresubmitContext):
     """Checks that the top commit's message is correctly formatted."""
-    if git_repo.commit_author().endswith('gserviceaccount.com'):
+    author = git_repo.commit_author()
+    if author.endswith('gserviceaccount.com'):
+        return
+
+    if author.split('@', 1)[1].startswith('pigweed.infra.roller.'):
         return
 
     lines = git_repo.commit_message().splitlines()
@@ -122,7 +138,7 @@ def commit_message_format(ctx: PresubmitContext):
     if (
         'Revert' in lines[0]
         and 'This reverts commit ' in git_repo.commit_message()
-        and 'Reason for revert: ' in git_repo.commit_message()
+        and 'Reason for revert:' in git_repo.commit_message()
     ):
         _LOG.warning('Ignoring apparent Gerrit-generated revert')
         return
@@ -138,15 +154,27 @@ def commit_message_format(ctx: PresubmitContext):
 
     errors = 0
 
+    # Check that the first line matches the expected pattern.
+    match = re.match(
+        r'^(?P<prefix>[.\w*/]+(?:{[\w* ,]+})?[\w*/]*|SEED-\d+|clang-\w+): '
+        r'(?P<desc>.+)$',
+        lines[0],
+    )
+
     if len(lines[0]) > 72:
-        _LOG.warning(
-            "The commit message's first line must be no longer than "
-            '72 characters.'
-        )
-        _LOG.warning(
-            'The first line is %d characters:\n  %s', len(lines[0]), lines[0]
-        )
-        errors += 1
+        if match and match.group('prefix') == 'roll':
+            _LOG.debug('Allowing long first line for roll commit')
+        else:
+            _LOG.warning(
+                "The commit message's first line must be no longer than "
+                '72 characters.'
+            )
+            _LOG.warning(
+                'The first line is %d characters:\n  %s',
+                len(lines[0]),
+                lines[0],
+            )
+            errors += 1
 
     if lines[0].endswith('.'):
         _LOG.warning(
@@ -155,12 +183,6 @@ def commit_message_format(ctx: PresubmitContext):
         )
         errors += 1
 
-    # Check that the first line matches the expected pattern.
-    match = re.match(
-        r'^(?P<prefix>[.\w*/]+(?:{[\w* ,]+})?[\w*/]*|SEED-\d+|clang-\w+): '
-        r'(?P<desc>.+)$',
-        lines[0],
-    )
     if not match:
         _LOG.warning('The first line does not match the expected format')
         _LOG.warning(
@@ -279,6 +301,7 @@ _EXCLUDE_FROM_COPYRIGHT_NOTICE: Sequence[str] = (
     r'\.expected$',
     r'\.md$',
     r'\.rst$',
+    r'^docs/sphinx/changelog/py/templates/.*\.tmpl$',
     # TODO: b/388905812 - Delete this file.
     r'^docs/sphinx/size_report_notice$',
     # keep-sorted: end
@@ -347,24 +370,140 @@ _SKIP_LINE_PREFIXES = (
 )
 
 
-def _read_notice_lines(file: TextIO) -> Iterable[str]:
-    lines = iter(file)
+def _read_notice_lines(lines: Iterable[str]) -> Iterable[str]:
+    lines_iter = iter(lines)
     try:
         # Read until the first line of the copyright notice.
-        line = next(lines)
+        line = next(lines_iter)
         while line.isspace() or line.startswith(_SKIP_LINE_PREFIXES):
-            line = next(lines)
+            line = next(lines_iter)
 
         yield line
 
         for _ in range(12):  # The notice is 13 lines; read the remaining 12.
-            yield next(lines)
+            yield next(lines_iter)
     except StopIteration:
         pass
 
 
-@filter_paths(exclude=_EXCLUDE_FROM_COPYRIGHT_NOTICE)
-def copyright_notice(ctx: PresubmitContext):
+def _get_comment_style(path: Path) -> str | None:
+    if path.suffix in (
+        '.cc',
+        '.h',
+        '.c',
+        '.cpp',
+        '.hpp',
+        '.java',
+        '.js',
+        '.ts',
+        '.go',
+    ):
+        return '//'
+    if path.suffix in ('.py', '.gn', '.gni', '.cfg', '.emb', '.yaml', '.toml'):
+        return '#'
+    return None
+
+
+def _generate_notice(comment_style: str) -> str:
+    year = datetime.date.today().year
+    # pylint: disable=line-too-long
+    notice = f"""{comment_style} Copyright {year} The Pigweed Authors
+{comment_style}
+{comment_style} Licensed under the Apache License, Version 2.0 (the "License"); you may not
+{comment_style} use this file except in compliance with the License. You may obtain a copy of
+{comment_style} the License at
+{comment_style}
+{comment_style}     https://www.apache.org/licenses/LICENSE-2.0
+{comment_style}
+{comment_style} Unless required by applicable law or agreed to in writing, software
+{comment_style} distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+{comment_style} WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+{comment_style} License for the specific language governing permissions and limitations under
+{comment_style} the License.
+"""
+    # pylint: enable=line-too-long
+    return notice
+
+
+def _detect_copyright_typos(lines: Sequence[str], comment_style: str) -> bool:
+    matcher = difflib.SequenceMatcher(
+        None, ''.join(lines[:13]), _generate_notice(comment_style)
+    )
+    return matcher.ratio() > 0.85
+
+
+def _insert_copyright_notice(
+    path: Path, lines: Sequence[str], insert_idx: int
+) -> list[str] | None:
+    comment_style = _get_comment_style(path)
+    if not comment_style:
+        _LOG.warning(
+            '%s: Unknown file type, cannot insert copyright notice.', path
+        )
+        return None
+
+    notice = _generate_notice(comment_style)
+    return (
+        list(lines[:insert_idx])
+        + list(notice.splitlines(keepends=True))
+        + list(lines[insert_idx:])
+    )
+
+
+def _fix_copyright(ctx: Context) -> bool:
+    for path in ctx.paths:
+        if path.stat().st_size == 0:
+            continue
+
+        try:
+            with path.open() as file:
+                lines = file.readlines()
+        except UnicodeDecodeError:
+            _LOG.warning('failed to read %s', path)
+            continue
+
+        insert_idx = 0
+        found_non_skipped = False
+        for idx, line in enumerate(lines):
+            if not (line.isspace() or line.startswith(_SKIP_LINE_PREFIXES)):
+                insert_idx = idx
+                found_non_skipped = True
+                break
+
+        if not found_non_skipped:
+            insert_idx = len(lines)
+
+        # Check if it matches already
+        if _COPYRIGHT.match(''.join(lines[insert_idx : insert_idx + 13])):
+            continue
+
+        # Typo detection
+        comment_style = _get_comment_style(path)
+        if comment_style and _detect_copyright_typos(
+            lines[insert_idx:], comment_style
+        ):
+            _LOG.warning(
+                '%s: Copyright notice appears to be present but is malformed. '
+                'Please fix manually.',
+                path,
+            )
+            ctx.fail(f'Malformed copyright notice in {path}')
+            continue
+
+        # If no typo, insert notice
+        new_lines = _insert_copyright_notice(path, lines, insert_idx)
+        if new_lines is None:
+            ctx.fail(f'Unable to insert copyright notice in {path}')
+            continue
+
+        with path.open('w') as file:
+            file.writelines(new_lines)
+
+    return not ctx.failed
+
+
+@step(exclude=_EXCLUDE_FROM_COPYRIGHT_NOTICE, fix=_fix_copyright)
+def copyright_notice(ctx: Context) -> None:
     """Checks that the Pigweed copyright notice is present."""
     errors = []
 
@@ -388,8 +527,8 @@ def copyright_notice(ctx: PresubmitContext):
         raise PresubmitFailure
 
 
-@filter_paths(file_filter=format_code.OWNERS_CODE_FORMAT.filter)
-def owners_lint_checks(ctx: PresubmitContext):
+@step(file_filter=format_code.OWNERS_CODE_FORMAT.filter)
+def owners_lint_checks(ctx: Context) -> None:
     """Runs OWNERS linter."""
     owners_checks.presubmit_check(ctx.paths)
 
@@ -441,11 +580,12 @@ INCLUDE_CHECK_EXCEPTIONS = (
     "//pw_fuzzer/examples/fuzztest:metrics_lib",
     "//pw_fuzzer:fuzztest",
     "//pw_fuzzer:fuzztest_stub",
+    "//pw_ide/bazel/compile_commands/test:basic_library_direct_includes",
     "//pw_interrupt_cortex_m:context",
     "//pw_log_fuchsia:pw_log_fuchsia",
     "//pw_log_null:headers",
     "//pw_metric:metric_service_pwpb",
-    "//pw_multibuf:internal_test_utils",
+    "//pw_multibuf/examples:emboss_protocol",
     "//pw_perf_test:arm_cortex_timer",
     "//pw_perf_test:chrono_timer",
     "//pw_polyfill:standard_library",
@@ -500,8 +640,12 @@ INCLUDE_CHECK_TARGET_PATTERN = "//... " + " ".join(
 )
 
 
-def bazel_includes() -> Check:
-    return bazel_checks.includes_presubmit_check(INCLUDE_CHECK_TARGET_PATTERN)
+def bazel_includes() -> Step:
+    @step()
+    def _bazel_includes(ctx: Context) -> None:
+        bazel_checks.includes_presubmit_check(INCLUDE_CHECK_TARGET_PATTERN)(ctx)
+
+    return _bazel_includes
 
 
 _EXCLUDE_FROM_TODO_CHECK = (
@@ -512,6 +656,7 @@ _EXCLUDE_FROM_TODO_CHECK = (
     r'.pylintrc$',
     r'.ruff.toml$',
     r'MODULE.bazel.lock$',
+    r'\.agents/skills/run_presubmit_checks/TEST.md$',
     r'\bdocs/build_system.rst',
     r'\bdocs/code_reviews.rst',
     r'\bpw_assert_basic/basic_handler.cc',
@@ -542,19 +687,45 @@ _EXCLUDE_FROM_TODO_CHECK = (
 )
 
 
-@filter_paths(exclude=_EXCLUDE_FROM_TODO_CHECK)
-def todo_check_with_exceptions(ctx: PresubmitContext):
+@step(exclude=_EXCLUDE_FROM_TODO_CHECK)
+def todo_check_with_exceptions(ctx: Context) -> None:
     """Check that non-legacy TODO lines are valid."""  # todo-check: ignore
     todo_check.create(todo_check.BUGS_OR_USERNAMES)(ctx)
 
 
-def source_in_gn_build() -> Check:
-    return source_in_build.gn(SOURCE_FILES_FILTER).with_file_filter(
-        SOURCE_FILES_FILTER_GN_EXCLUDE
+def source_in_gn_build() -> Step:
+    @step(
+        name='source_is_in_gn_build',
+        file_filter=SOURCE_FILES_FILTER.concat(SOURCE_FILES_FILTER_GN_EXCLUDE),
     )
+    def _source_in_gn_build(ctx: Context) -> None:
+        source_in_build.gn(SOURCE_FILES_FILTER)(ctx)
+
+    return _source_in_gn_build
 
 
-def source_in_bazel_build() -> Check:
-    return source_in_build.bazel(SOURCE_FILES_FILTER).with_file_filter(
-        SOURCE_FILES_FILTER_BAZEL_EXCLUDE
+def source_in_bazel_build() -> Step:
+    @step(
+        name='source_is_in_bazel_build',
+        file_filter=SOURCE_FILES_FILTER.concat(
+            SOURCE_FILES_FILTER_BAZEL_EXCLUDE
+        ),
     )
+    def _source_in_bazel_build(ctx: Context) -> None:
+        source_in_build.bazel(SOURCE_FILES_FILTER)(ctx)
+
+    return _source_in_bazel_build
+
+
+@step(
+    name='inclusive_language',
+    exclude=(
+        r'\bMODULE.bazel.lock$',
+        r'\bgo.sum$',
+        r'\bpackage-lock.json$',
+        r'\bpnpm-lock.yaml$',
+        r'\byarn.lock$',
+    ),
+)
+def inclusive_language_check(ctx: Context) -> None:
+    inclusive_language.presubmit_check(ctx)

@@ -19,6 +19,7 @@
 #include "pw_allocator/allocator.h"
 #include "pw_allocator/internal/counter.h"
 #include "pw_allocator/testing.h"
+#include "pw_compilation_testing/negative_compilation.h"
 #include "pw_unit_test/framework.h"
 
 namespace {
@@ -152,21 +153,11 @@ TEST_F(UniquePtrTest, DestructorDestroysAndFrees) {
 TEST_F(UniquePtrTest, ArrayElementsAreConstructed) {
   constexpr static size_t kArraySize = 5;
 
-  // TODO(b/326509341): Remove when downstream consumers migrate.
-  // Use the deprecated method...
-  auto ptr1 = allocator_.MakeUniqueArray<Counter>(kArraySize);
-  ASSERT_NE(ptr1, nullptr);
+  auto ptr = allocator_.MakeUnique<Counter[]>(kArraySize);
   EXPECT_EQ(Counter::TakeNumCtorCalls(), kArraySize);
+  ASSERT_NE(ptr, nullptr);
   for (size_t i = 0; i < kArraySize; ++i) {
-    EXPECT_EQ(ptr1[i].value(), i);
-  }
-
-  // ...and the supported method.
-  auto ptr2 = allocator_.MakeUnique<Counter[]>(kArraySize);
-  EXPECT_EQ(Counter::TakeNumCtorCalls(), kArraySize);
-  ASSERT_NE(ptr2, nullptr);
-  for (size_t i = 0; i < kArraySize; ++i) {
-    EXPECT_EQ(ptr2[i].value(), i);
+    EXPECT_EQ(ptr[i].value(), i);
   }
 }
 
@@ -174,22 +165,12 @@ TEST_F(UniquePtrTest, ArrayElementsAreConstructedWithSpecifiedAlignment) {
   constexpr static size_t kArraySize = 5;
   constexpr static size_t kArrayAlignment = 32;
 
-  // TODO(b/326509341): Remove when downstream consumers migrate.
-  // Use the deprecated method...
-  auto ptr1 = allocator_.MakeUniqueArray<Counter>(kArraySize, kArrayAlignment);
-  ASSERT_NE(ptr1, nullptr);
+  auto ptr = allocator_.MakeUnique<Counter[]>(kArraySize, kArrayAlignment);
+  ASSERT_NE(ptr, nullptr);
   EXPECT_EQ(Counter::TakeNumCtorCalls(), kArraySize);
 
-  auto addr1 = reinterpret_cast<uintptr_t>(ptr1.get());
-  EXPECT_EQ(addr1 % kArrayAlignment, 0u);
-
-  // ...and the supported method.
-  auto ptr2 = allocator_.MakeUnique<Counter[]>(kArraySize, kArrayAlignment);
-  ASSERT_NE(ptr2, nullptr);
-  EXPECT_EQ(Counter::TakeNumCtorCalls(), kArraySize);
-
-  auto addr2 = reinterpret_cast<uintptr_t>(ptr2.get());
-  EXPECT_EQ(addr2 % kArrayAlignment, 0u);
+  auto addr = reinterpret_cast<uintptr_t>(ptr.get());
+  EXPECT_EQ(addr % kArrayAlignment, 0u);
 }
 
 TEST_F(UniquePtrTest, DestructorDestroysAndFreesArray) {
@@ -211,21 +192,26 @@ TEST_F(UniquePtrTest, DestructorDestroysAndFreesArray) {
 }
 
 TEST_F(UniquePtrTest, CanRelease) {
-  size_t* raw = nullptr;
+  constexpr static size_t kArraySize = 5;
+
+  Counter* raw = nullptr;
   {
-    auto ptr = allocator_.MakeUnique<size_t>(1u);
+    auto ptr = allocator_.MakeUnique<Counter[]>(kArraySize);
     ASSERT_NE(ptr, nullptr);
     EXPECT_EQ(ptr.deallocator(), &allocator_);
     raw = ptr.Release();
 
     // Allocator pointer parameter is optional. Re-releasing returns null.
     EXPECT_EQ(ptr.Release(), nullptr);
+    EXPECT_EQ(ptr, nullptr);
+    EXPECT_EQ(ptr.get(), nullptr);
+    EXPECT_EQ(ptr.size(), 0u);
   }
 
   // Deallocate should not be called, even though UniquePtr goes out of scope.
   EXPECT_EQ(allocator_.deallocate_size(), 0U);
-  allocator_.Delete(raw);
-  EXPECT_EQ(allocator_.deallocate_size(), sizeof(size_t));
+  allocator_.Delete<Counter[]>(raw, kArraySize);
+  EXPECT_EQ(allocator_.deallocate_size(), sizeof(Counter) * kArraySize);
 }
 
 TEST_F(UniquePtrTest, SizeReturnsCorrectSize) {
@@ -274,5 +260,76 @@ TEST_F(UniquePtrTest, CanSwapWhenBothAreEmpty) {
 static_assert(
     sizeof(pw::UniquePtr<int>) == 2 * sizeof(void*),
     "size_ parameter must be disabled for non-array UniquePtr instances");
+
+TEST_F(UniquePtrTest, Conversions) {
+  struct Foo {
+    int foo() const { return 1; }
+  };
+  struct Bar : public Foo {
+    int bar() const { return 2; }
+  };
+  struct Baz : public Bar {
+    int baz() const { return 3; }
+  };
+
+  pw::UniquePtr<Bar> bar = allocator_.MakeUnique<Baz>();
+  auto* ptr = bar.get();
+
+  // Upcast.
+  pw::UniquePtr<Foo> foo = std::move(bar);
+  EXPECT_EQ(ptr, foo.get());
+
+  // Downcast.
+  pw::UniquePtr<Baz> baz = static_cast<pw::UniquePtr<Baz>>(std::move(foo));
+  EXPECT_EQ(baz->foo(), 1);
+  EXPECT_EQ(baz->bar(), 2);
+  EXPECT_EQ(baz->baz(), 3);
+}
+
+#if PW_NC_TEST(CannotCopyConstruct)
+PW_NC_EXPECT_CLANG("call to deleted constructor");
+PW_NC_EXPECT_GCC("use of deleted function");
+
+TEST_F(UniquePtrTest, CannotCopyConstruct) {
+  auto ptr1 = allocator_.MakeUnique<std::byte[]>(10);
+  ASSERT_NE(ptr1, nullptr);
+  pw::UniquePtr<std::byte[]> ptr2(ptr1);
+  EXPECT_NE(ptr2.get(), nullptr);
+}
+
+#elif PW_NC_TEST(CannotCopyAssign)
+PW_NC_EXPECT_CLANG("call to deleted constructor");
+PW_NC_EXPECT_GCC("use of deleted function");
+
+TEST_F(UniquePtrTest, CannotCopyAssign) {
+  auto ptr1 = allocator_.MakeUnique<std::byte[]>(10);
+  ASSERT_NE(ptr1, nullptr);
+  pw::UniquePtr<std::byte[]> ptr2 = ptr1;
+  EXPECT_NE(ptr2.get(), nullptr);
+}
+
+#elif PW_NC_TEST(CannotPassByValue)
+PW_NC_EXPECT_CLANG("call to deleted constructor");
+PW_NC_EXPECT_GCC("use of deleted function");
+
+std::byte Checksum(pw::UniquePtr<std::byte[]> ptr) {
+  uint8_t cksum = 0;
+  for (size_t i = 0; i < ptr.size(); ++i) {
+    cksum ^= static_cast<uint8_t>(ptr[i]);
+  }
+  return std::byte(cksum);
+}
+
+TEST_F(UniquePtrTest, CannotPassByValue) {
+  auto ptr = allocator_.MakeUnique<std::byte[]>(4);
+  ASSERT_NE(ptr, nullptr);
+  ptr[0] = std::byte(0x88);
+  ptr[1] = std::byte(0x44);
+  ptr[2] = std::byte(0x22);
+  ptr[3] = std::byte(0x11);
+  EXPECT_EQ(Checksum(ptr), std::byte(0xFF));
+}
+
+#endif  // PW_NC_TEST
 
 }  // namespace

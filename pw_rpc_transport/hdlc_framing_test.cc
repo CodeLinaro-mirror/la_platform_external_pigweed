@@ -18,7 +18,9 @@
 #include <array>
 #include <vector>
 
+#include "pw_allocator/testing.h"
 #include "pw_bytes/span.h"
+#include "pw_containers/dynamic_vector.h"
 #include "pw_status/status.h"
 #include "pw_unit_test/framework.h"
 
@@ -47,9 +49,11 @@ TEST(HdlcRpc, EncodeThenDecode) {
                            [&state](RpcFrame& frame) {
                              state.num_frames++;
                              EXPECT_TRUE(frame.header.empty());
-                             std::copy(frame.payload.begin(),
-                                       frame.payload.end(),
-                                       state.encoded.begin() + state.offset);
+                             std::copy(
+                                 frame.payload.begin(),
+                                 frame.payload.end(),
+                                 state.encoded.begin() +
+                                     static_cast<ptrdiff_t>(state.offset));
                              state.offset += frame.payload.size();
                              return OkStatus();
                            }),
@@ -115,9 +119,11 @@ TEST(HdlcRpcFrame, MaxSizeHdlcPayload) {
                            kMaxFrameSize,
                            [&state](RpcFrame& frame) {
                              EXPECT_TRUE(frame.header.empty());
-                             std::copy(frame.payload.begin(),
-                                       frame.payload.end(),
-                                       state.encoded.begin() + state.offset);
+                             std::copy(
+                                 frame.payload.begin(),
+                                 frame.payload.end(),
+                                 state.encoded.begin() +
+                                     static_cast<ptrdiff_t>(state.offset));
                              state.offset += frame.payload.size();
                              return OkStatus();
                            }),
@@ -160,7 +166,8 @@ TEST(HdlcRpcFrame, OneByteAtTimeDecoding) {
 
   HdlcRpcPacketEncoder<kMaxPacketSize> encoder;
   std::array<std::byte, kPacketSize> packet{};
-  std::vector<std::byte> encoded;
+  pw::allocator::test::AllocatorForTest<2048> allocator;
+  pw::DynamicVector<std::byte> encoded(allocator);
 
   std::fill(packet.begin(), packet.end(), std::byte{0x42});
   ASSERT_EQ(encoder.Encode(packet,

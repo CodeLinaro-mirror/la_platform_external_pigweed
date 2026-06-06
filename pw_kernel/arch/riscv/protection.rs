@@ -12,8 +12,8 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-use kernel::memory::{MemoryRegion, MemoryRegionType};
 use kernel_config::{KernelConfig, RiscVKernelConfigInterface as _};
+use memory_config::{MemoryRegion, MemoryRegionType};
 
 use crate::regs::pmp::*;
 
@@ -33,28 +33,48 @@ impl MemoryConfig {
     /// # Panics
     /// Will panic if the current target's PMP will does not have enough entries
     /// to represent the provided `regions`.
+    #[must_use]
     pub const fn const_new(regions: &'static [MemoryRegion]) -> Self {
         match PmpConfig::new(regions) {
             Ok(cfg) => Self {
                 pmp_config: cfg,
                 regions,
             },
-            Err(_) => panic!("Can't create Memory config"),
+            Err(_) => panic!("Cannot create PMP memory config"),
         }
     }
 
     /// Write this memory configuration to the PMP registers.
+    ///
+    /// # Safety
+    /// Caller must ensure that it is safe and sound to update the PMP with this
+    /// memory config.
     pub unsafe fn write(&self) {
-        unsafe { self.pmp_config.write() }
+        unsafe {
+            // We clear first so the following write can't create an
+            // intermediate invalid state (Consider zeroing the lower
+            // address register of a TOR region, which could create a
+            // region from address 0 to whatever the top-of-range is that
+            // may be inaccessible).
+            self.pmp_config.clear();
+            self.pmp_config.write();
+        }
+    }
+
+    pub fn dump(&self) {
+        self.pmp_config.dump();
+    }
+
+    pub fn dump_current(&self) {
+        unsafe {
+            let pmp_config = PmpConfig::<{ KernelConfig::PMP_ENTRIES }>::read();
+            pmp_config.dump();
+        }
     }
 }
 
-impl kernel::memory::MemoryConfig for MemoryConfig {
-    const KERNEL_THREAD_MEMORY_CONFIG: Self = Self::const_new(&[MemoryRegion::new(
-        MemoryRegionType::ReadWriteExecutable,
-        0x0000_0000,
-        0xffff_ffff,
-    )]);
+impl memory_config::MemoryConfig for MemoryConfig {
+    const KERNEL_THREAD_MEMORY_CONFIG: Self = Self::const_new(KernelConfig::KERNEL_MEMORY_REGIONS);
 
     fn range_has_access(
         &self,
@@ -63,6 +83,6 @@ impl kernel::memory::MemoryConfig for MemoryConfig {
         end_addr: usize,
     ) -> bool {
         let validation_region = MemoryRegion::new(access_type, start_addr, end_addr);
-        MemoryRegion::regions_have_access(&self.regions, &validation_region)
+        MemoryRegion::regions_have_access(self.regions, &validation_region)
     }
 }

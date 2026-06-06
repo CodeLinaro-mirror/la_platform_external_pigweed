@@ -32,6 +32,7 @@ cc_library(
     strip_include_prefix = "public",
     deps = [
         "//pw_assert:assert",
+        "//pw_containers:optional",
         "//pw_preprocessor",
         "//pw_status",
     ],
@@ -127,6 +128,13 @@ pw_size_table(
         ":monadic_and_then_size_diff",
         ":monadic_or_else_size_diff",
         ":monadic_transform_size_diff",
+    ],
+)
+
+filegroup(
+    name = "doxygen",
+    srcs = [
+        "public/pw_result/result.h",
     ],
 )
 

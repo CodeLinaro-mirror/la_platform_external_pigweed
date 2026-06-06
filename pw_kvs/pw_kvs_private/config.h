@@ -17,6 +17,8 @@
 
 #include <cstddef>
 
+/// @module{pw_kvs}
+
 /// @def PW_KVS_LOG_LEVEL
 ///
 /// Which log level to use for `pw_kvs` logs.
@@ -49,3 +51,5 @@ namespace pw::kvs {
 inline constexpr size_t kMaxFlashAlignment = PW_KVS_MAX_FLASH_ALIGNMENT;
 
 }  // namespace pw::kvs
+
+/// @endmodule

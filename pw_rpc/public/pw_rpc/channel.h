@@ -41,36 +41,21 @@ Status OverwriteChannelId(ByteSpan rpc_packet, uint32_t channel_id_under_128);
 
 }  // namespace internal
 
-/// @defgroup pw_rpc_channel_functions
-/// @{
+/// @submodule{pw_rpc,channel}
 
 /// Extracts the channel ID from a pw_rpc packet.
 ///
-/// @returns @rst
-///
-/// .. pw-status-codes::
-///
-///    OK: returns the channel ID in the packet
-///
-///    DATA_LOSS: the packet is corrupt and the channel ID could not be found.
-///
-/// @endrst
+/// @returns @Result{the channel ID}
+/// * @DATA_LOSS: The packet is corrupt and the channel ID could not be found.
 Result<uint32_t> ExtractChannelId(ConstByteSpan packet);
 
 /// Rewrites an encoded packet's channel ID in place. Both channel IDs MUST be
 /// less than 128.
 ///
-/// @returns @rst
-///
-/// .. pw-status-codes::
-///
-///    OK: Successfully replaced the channel ID
-///
-///    DATA_LOSS: parsing the packet failed
-///
-///    OUT_OF_RANGE: the encoded packet's channel ID was 128 or larger
-///
-/// @endrst
+/// @returns
+/// * @OK: Successfully replaced the channel ID.
+/// * @DATA_LOSS: Parsing the packet failed.
+/// * @OUT_OF_RANGE: The encoded packet's channel ID was 128 or larger.
 template <uint32_t kNewChannelId>
 Status ChangeEncodedChannelId(ByteSpan rpc_packet) {
   static_assert(kNewChannelId < 128u,
@@ -87,8 +72,6 @@ inline Status ChangeEncodedChannelId(ByteSpan rpc_packet,
   PW_ASSERT(new_channel_id < 128);
   return internal::OverwriteChannelId(rpc_packet, new_channel_id);
 }
-
-/// @}
 
 /// Returns the maximum payload size of an RPC packet for RPC endpoints as
 /// configured. This can be used when allocating response encode buffers for
@@ -129,31 +112,48 @@ class ChannelOutput {
   // ChannelOutput::kUnlimited.
   virtual size_t MaximumTransmissionUnit() { return kUnlimited; }
 
+#if PW_RPC_LOCKLESS_CHANNEL_SEND
+#define PW_RPC_CHANNEL_OUTPUT_SEND_LOCK_REQUIREMENT
+#else
+#define PW_RPC_CHANNEL_OUTPUT_SEND_LOCK_REQUIREMENT \
+  PW_EXCLUSIVE_LOCKS_REQUIRED(internal::rpc_lock())
+#endif
+
   // Sends an encoded RPC packet. Returns OK if further packets may be sent,
   // even if the current packet could not be sent. Returns any other status if
   // the Channel is no longer able to send packets.
   //
-  // The RPC system’s internal lock is held while this function is called. Avoid
-  // long-running operations, since these will delay any other users of the RPC
-  // system.
+  // By default, the RPC system’s internal lock is held while this function is
+  // called. Avoid long-running operations, since these will delay any other
+  // users of the RPC system.
+  //
+  // If PW_RPC_LOCKLESS_CHANNEL_SEND is enabled, the global lock is released
+  // before calling Send(). In this case, implementations should still avoid
+  // long-running operations as they will block channel modifications (adding,
+  // moving, or deleting channels).
   //
   // !!! DANGER !!!
   //
   // No pw_rpc APIs may be accessed in this function! Implementations MUST NOT
   // access any RPC endpoints (pw::rpc::Client, pw::rpc::Server) or call objects
   // (pw::rpc::ServerReaderWriter, pw::rpc::ClientReaderWriter, etc.) inside the
-  // Send() function or any descendent calls. Doing so will result in deadlock!
+  // Send() function or any descendent calls.
+  //
+  // When `PW_RPC_LOCKLESS_CHANNEL_SEND` is disabled, doing so will result in
+  // deadlock. Even when enabled, this is still a good rule to follow.
   // RPC APIs may be used by other threads, just not within Send().
   //
   // The buffer provided in packet must NOT be accessed outside of this
   // function. It must be sent immediately or copied elsewhere before the
   // function returns.
   virtual Status Send(span<const std::byte> buffer)
-      PW_EXCLUSIVE_LOCKS_REQUIRED(internal::rpc_lock()) = 0;
+      PW_RPC_CHANNEL_OUTPUT_SEND_LOCK_REQUIREMENT = 0;
 
  private:
   const char* name_;
 };
+
+/// @}
 
 namespace internal {
 

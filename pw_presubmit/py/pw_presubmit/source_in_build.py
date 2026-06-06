@@ -18,12 +18,10 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from pw_cli.file_filter import FileFilter
-from pw_presubmit import build, format_code, git_repo, presubmit_context
+from pw_presubmit import build, format_code, git_repo
 from pw_presubmit.presubmit import Check, filter_paths
-from pw_presubmit.presubmit_context import (
-    PresubmitContext,
-    PresubmitFailure,
-)
+from pw_presubmit.presubmit_context import PresubmitContext
+from pw_presubmit.private.result import PresubmitFailure
 
 _LOG: logging.Logger = logging.getLogger(__name__)
 
@@ -58,20 +56,16 @@ def bazel(
     def source_is_in_bazel_build(ctx: PresubmitContext):
         """Checks that source files are in the Bazel build."""
 
-        paths = source_filter.filter(ctx.all_paths)
-        paths = presubmit_context.apply_exclusions(ctx, paths)
-
         missing = build.check_bazel_build_for_files(
             files_and_extensions_to_check,
-            paths,
+            ctx.paths,
             bazel_dirs=[ctx.root],
         )
 
         if missing:
-            with ctx.failure_summary_log.open('w') as outs:
-                print('Missing files:', file=outs)
-                for miss in missing:
-                    print(miss, file=outs)
+            ctx.fail(
+                'Missing files:\n' + '\n'.join(str(miss) for miss in missing)
+            )
 
             _LOG.warning('All source files must appear in BUILD.bazel files')
             raise PresubmitFailure
@@ -105,22 +99,18 @@ def gn(  # pylint: disable=invalid-name
     def source_is_in_gn_build(ctx: PresubmitContext):
         """Checks that source files are in the GN build."""
 
-        paths = source_filter.filter(ctx.all_paths)
-        paths = presubmit_context.apply_exclusions(ctx, paths)
-
         missing = build.check_gn_build_for_files(
             files_and_extensions_to_check,
-            paths,
+            ctx.paths,
             gn_build_files=git_repo.list_files(
                 pathspecs=['BUILD.gn', '*BUILD.gn'], repo_path=ctx.root
             ),
         )
 
         if missing:
-            with ctx.failure_summary_log.open('w') as outs:
-                print('Missing files:', file=outs)
-                for miss in missing:
-                    print(miss, file=outs)
+            ctx.fail(
+                'Missing files:\n' + '\n'.join(str(miss) for miss in missing)
+            )
 
             _LOG.warning('All source files must appear in BUILD.gn files')
             raise PresubmitFailure
@@ -152,20 +142,16 @@ def cmake(
     def source_is_in_cmake_build(ctx: PresubmitContext):
         """Checks that source files are in the CMake build."""
 
-        paths = source_filter.filter(ctx.all_paths)
-        paths = presubmit_context.apply_exclusions(ctx, paths)
-
         run_cmake(ctx)
         missing = build.check_compile_commands_for_files(
             ctx.output_dir / 'compile_commands.json',
-            (f for f in paths if str(f).endswith(to_check)),
+            (f for f in ctx.paths if str(f).endswith(to_check)),
         )
 
         if missing:
-            with ctx.failure_summary_log.open('w') as outs:
-                print('Missing files:', file=outs)
-                for miss in missing:
-                    print(miss, file=outs)
+            ctx.fail(
+                'Missing files:\n' + '\n'.join(str(miss) for miss in missing)
+            )
 
             _LOG.warning(
                 'Files missing from CMake:\n%s',
@@ -196,12 +182,9 @@ def soong(  # pylint: disable=invalid-name
     def source_is_in_soong_build(ctx: PresubmitContext):
         """Checks that source files are in the Soong build."""
 
-        paths = source_filter.filter(ctx.all_paths)
-        paths = presubmit_context.apply_exclusions(ctx, paths)
-
         # For now, only check modules where there is an Android.bp file.
         relevant_paths: list[Path] = []
-        for path in paths:
+        for path in ctx.paths:
             # For now, don't require tests be included in Android.bp files.
             split = path.stem.split('_')
             if 'test' in split or 'mock' in split:
@@ -219,10 +202,9 @@ def soong(  # pylint: disable=invalid-name
         )
 
         if missing:
-            with ctx.failure_summary_log.open('w') as outs:
-                print('Missing files:', file=outs)
-                for miss in missing:
-                    print(miss, file=outs)
+            ctx.fail(
+                'Missing files:\n' + '\n'.join(str(miss) for miss in missing)
+            )
 
             _LOG.warning('All source files must appear in Android.bp files')
             raise PresubmitFailure

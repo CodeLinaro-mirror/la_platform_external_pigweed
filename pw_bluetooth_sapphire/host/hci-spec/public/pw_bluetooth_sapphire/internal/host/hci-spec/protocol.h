@@ -486,6 +486,18 @@ inline constexpr OpCode kReadDataBlockSize = InformationalParamsOpCode(0x000A);
 inline constexpr OpCode kReadLocalSupportedControllerDelay =
     InformationalParamsOpCode(0x000F);
 
+// ======= Testing Commands =======
+// Core Spec v6.1 Vol 4, Part E, Section 7.6
+inline constexpr uint8_t kTestingCommandsOGF = 0x06;
+constexpr OpCode TestingCommandsOpCode(const uint16_t ocf) {
+  return DefineOpCode(kTestingCommandsOGF, ocf);
+}
+
+// ====================================================
+// Write Simple Pairing Debug Mode Command (v2.1 + EDR)
+inline constexpr OpCode kWriteSimplePairingDebugMode =
+    TestingCommandsOpCode(0x0004);
+
 // ======= Events =======
 // Core Spec v5.0 Vol 2, Part E, Section 7.7
 
@@ -1113,6 +1125,14 @@ inline constexpr OpCode kLESetupISODataPath = LEControllerCommandOpCode(0x006E);
 // =======================================
 // LE Set Host Feature Command (v5.2) (LE)
 inline constexpr OpCode kLESetHostFeature = LEControllerCommandOpCode(0x0074);
+
+// =========================================
+// LE Set CIG Parameters Command (v5.2) (LE)
+inline constexpr OpCode kLESetCIGParameters = LEControllerCommandOpCode(0x0062);
+
+// =================================
+// LE Create CIS Command (v5.2) (LE)
+inline constexpr OpCode kLECreateCIS = LEControllerCommandOpCode(0x0064);
 
 // =========================================
 // LE Accept CIS Request Command (v5.2) (LE)

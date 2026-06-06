@@ -28,7 +28,10 @@ import {
 } from 'vscode';
 
 // Ensure FileStatus is imported as a value (enum) and not just a type
-import { ClangdActiveFilesCache, FileStatus } from './clangd';
+import { ClangdActiveFilesCache, FileStatus, CDB_FILE_DIR } from './clangd';
+import { availableTargets } from './clangd/paths';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { Disposable } from './disposables';
 
 import {
@@ -49,20 +52,30 @@ const didChangeFileDecorations = new EventEmitter<Uri[]>();
 const makeDecoration = (
   target?: string,
 ): Record<FileStatus, FileDecoration | undefined> => ({
-  ACTIVE: undefined,
+  ACTIVE: {
+    badge: '✓',
+    tooltip: `This file is built in the ${
+      target ? `"${target}"` : 'current'
+    } target.`,
+  },
   INACTIVE: {
-    badge: 'ℹ️',
+    badge: '𝓲',
     color: new ThemeColor('disabledForeground'),
     tooltip: `This file is not built in the ${
       target ? `"${target}"` : 'current'
     } target. Code intelligence will not work.`,
   },
   ORPHANED: {
-    badge: 'ℹ️',
+    badge: '𝓲',
     color: new ThemeColor('disabledForeground'),
     tooltip: `This file is not built in the ${
       target ? `"${target}"` : 'current'
     } target. Code intelligence will not work.`,
+  },
+  INVALID: {
+    badge: '⚠️',
+    color: new ThemeColor('list.warningForeground'),
+    tooltip: 'This file has an invalid compile command.',
   },
 });
 
@@ -79,6 +92,7 @@ export class InactiveFileDecorationProvider
   private decorations: DecorationsMap;
   private activeFilesCache: ClangdActiveFilesCache;
   private bannerDecorationType: TextEditorDecorationType;
+  private isOutdated = false;
 
   constructor(activeFilesCache: ClangdActiveFilesCache) {
     super();
@@ -135,6 +149,33 @@ export class InactiveFileDecorationProvider
     return this.decorations.get(uri.toString());
   }
 
+  private async checkOutdated() {
+    const projectRoot = await getPigweedProjectRoot(settings, workingDir);
+    if (!projectRoot) return;
+
+    const timeFile = path.join(
+      projectRoot,
+      CDB_FILE_DIR,
+      'pw_lastGenerationTime.txt',
+    );
+
+    if (fs.existsSync(timeFile)) {
+      try {
+        const content = fs.readFileSync(timeFile, 'utf8');
+        const timestamp = parseInt(content.trim(), 10);
+        const now = Math.floor(Date.now() / 1000);
+        // Older than 1 week (604800 seconds)
+        if (now - timestamp > 604800) {
+          this.isOutdated = true;
+          return;
+        }
+      } catch (e) {
+        logger.error(`Failed to read timestamp file: ${e}`);
+      }
+    }
+    this.isOutdated = false;
+  }
+
   /** Provide updated file decorations for the current target's active files. */
   async refreshDecorations(providedTarget?: string): Promise<DecorationsMap> {
     const newDecorations: DecorationsMap = new Map();
@@ -152,12 +193,16 @@ export class InactiveFileDecorationProvider
     }
 
     const workspaceFiles = await vscode.workspace.findFiles(
-      '**/*.{c,cc,cpp,h,hpp}', // include
+      '**/*.{c,cc,cpp,h,hh,hpp,hxx}', // include
       '**/{.*,bazel*,external}/**', // exclude
     );
 
+    const allAvailableTargets = await availableTargets();
+    const matchedTarget = allAvailableTargets.find((t) => t.name === target);
+    const targetDisplayName = matchedTarget?.displayName || target;
+
     // Create the static part of the decoration map once
-    const decorationMap = makeDecoration(target);
+    const decorationMap = makeDecoration(targetDisplayName);
 
     for (const uri of workspaceFiles) {
       // Fetch status only if the feature is enabled
@@ -177,6 +222,7 @@ export class InactiveFileDecorationProvider
   /** Update file decorations per the current target's active files. */
   update = async (target?: string) => {
     logger.info('Updating inactive file indicators');
+    await this.checkOutdated();
     const newDecorations = await this.refreshDecorations(target);
 
     // Determine which URIs need to be refreshed in the UI
@@ -230,7 +276,7 @@ export class InactiveFileDecorationProvider
 
     const uri = editor.document.uri;
     // Only apply banners to files potentially relevant to C/C++ analysis
-    if (!/\.(c|cc|cpp|h|hpp)$/.test(uri.fsPath)) {
+    if (!/\.(c|cc|cpp|h|hh|hpp|hxx)$/.test(uri.fsPath)) {
       editor.setDecorations(this.bannerDecorationType, []);
       return;
     }
@@ -249,7 +295,7 @@ export class InactiveFileDecorationProvider
       return;
     }
 
-    const { status } = await this.activeFilesCache.fileStatus(
+    const { status, targets, error } = await this.activeFilesCache.fileStatus(
       projectRoot,
       uri,
       target,
@@ -257,13 +303,76 @@ export class InactiveFileDecorationProvider
 
     const decorationsArray: DecorationOptions[] = [];
 
-    // Use the enum members directly for comparison
-    if (
+    if (status === 'INVALID' && error) {
+      const message = `⚠️ Invalid compile command: ${error.message}`;
+      const hoverMessage = `This file has an invalid entry in the compile_commands.json file for the active target "${target}". Please check the file for errors.`;
+      const range = new Range(0, 0, 0, 0); // Position at the very top
+      decorationsArray.push({
+        range,
+        hoverMessage,
+        renderOptions: {
+          before: {
+            contentText: message,
+            color: new ThemeColor('editorError.foreground'),
+            backgroundColor: new ThemeColor('editorPane.background'),
+            border: `1px solid`,
+            borderColor: new ThemeColor('editorError.foreground'),
+            textDecoration:
+              ';padding: 2px 5px; margin: 2px 0; display: block;position: absolute;',
+          },
+        },
+      });
+    } else if (
+      status === 'ACTIVE' &&
+      this.isOutdated &&
+      editor.selection.active.line >= 5
+    ) {
+      const message = `⚠️ Compile commands may be outdated. Regenerate for accurate results.`;
+      const hoverMessage = `The compile commands file was last updated more than 1 week ago.`;
+
+      const range = new Range(0, 0, 0, 0);
+      decorationsArray.push({
+        range,
+        hoverMessage,
+        renderOptions: {
+          before: {
+            contentText: message,
+            color: new ThemeColor('editorWarning.foreground'),
+            backgroundColor: new ThemeColor('editorPane.background'),
+            border: `1px solid`,
+            borderColor: new ThemeColor('editorWarning.foreground'),
+            textDecoration:
+              ';padding: 2px 5px; margin: 2px 0; display: block;position: absolute;',
+          },
+        },
+      });
+    } else if (
       (status === 'INACTIVE' || status === 'ORPHANED') &&
       editor.selection.active.line >= 5
     ) {
-      const message = `ℹ️ Compile this file to see code intelligence.`;
-      const hoverMessage = `This file is not included in the compilation for the target ('${target}'). Clangd features like completion, diagnostics, and navigation might not work correctly or reflect the actual build.`;
+      const allAvailableTargets = await availableTargets();
+      const displayTargets = targets.map((t) => {
+        const matched = allAvailableTargets.find((at) => at.name === t);
+        return matched?.displayName || t;
+      });
+
+      const maxTargetsToShow = 3;
+      const truncatedTargets = displayTargets.slice(0, maxTargetsToShow);
+      const andMore = displayTargets.length > maxTargetsToShow ? '...' : '';
+
+      const message =
+        status === 'INACTIVE' && targets.length > 0
+          ? `𝓲 Not in active target. Switch to: ${truncatedTargets
+              .map((t: string) => `"${t}"`)
+              .join(', ')}${andMore}`
+          : `𝓲 Generate compile commands to see code intelligence for this file`;
+
+      const hoverMessage =
+        status === 'INACTIVE' && targets.length > 0
+          ? `This file is not in the active "${target}" target, so code intelligence may be incorrect. To fix this, switch to a target that builds this file. This file is included in the following targets: ${displayTargets
+              .map((t: string) => `"${t}"`)
+              .join(', ')}.`
+          : `This file is not included in the compilation for any known target. Clangd features like completion, diagnostics, and navigation will not be available.`;
 
       // Define the banner content and style dynamically
       const range = new Range(0, 0, 0, 0); // Position at the very top

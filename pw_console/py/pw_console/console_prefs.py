@@ -15,19 +15,19 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
-from functools import cached_property
 import os
 from pathlib import Path
 import sys
-from typing import Callable
+from typing import Any, Callable
 
 from prompt_toolkit.key_binding import KeyBindings
 import yaml
 
 from pw_config_loader.yaml_config_loader_mixin import YamlConfigLoaderMixin
 
-from pw_console.style import get_theme_colors, generate_styles
+from pw_console.style import generate_styles
 from pw_console.key_bindings import DEFAULT_KEY_BINDINGS
 
 _DEFAULT_REPL_HISTORY: Path = Path.home() / '.pw_console_history'
@@ -188,18 +188,20 @@ class ConsolePrefs(YamlConfigLoaderMixin):
     def ui_theme(self) -> str:
         return self._config.get('ui_theme', '')
 
-    def set_ui_theme(self, theme_name: str):
+    @ui_theme.setter
+    def ui_theme(self, theme_name: str) -> None:
         self._config['ui_theme'] = theme_name
 
     @property
-    def theme_colors(self):
-        return get_theme_colors(self.ui_theme)
+    def ui_themes(self) -> dict:
+        return self._config.get('ui_themes', {})
 
     @property
     def code_theme(self) -> str:
         return self._config.get('code_theme', '')
 
-    def set_code_theme(self, theme_name: str):
+    @code_theme.setter
+    def code_theme(self, theme_name: str) -> None:
         self._config['code_theme'] = theme_name
 
     @property
@@ -253,32 +255,54 @@ class ConsolePrefs(YamlConfigLoaderMixin):
         assert isinstance(existing_setting, bool)
         self._config[name] = not existing_setting
 
-    @property
-    def column_order(self) -> list:
-        return self._config.get('column_order', [])
+    def column_order(
+        self, window_config: dict[str, Any] | None = None
+    ) -> list[str]:
+        if window_config is None:
+            window_config = {}
+        global_config = self._config.get('column_order', [])
+        window_override = window_config.get('column_order', [])
+        if window_override:
+            return window_override
+        return global_config
 
-    @cached_property
-    def column_width(self) -> dict[str, int]:
+    def column_width(
+        self, window_config: dict[str, Any] | None = None
+    ) -> dict[str, int]:
+        if window_config is None:
+            window_config = {}
+        final_config = copy.deepcopy(self._config.get('column_width', {}))
+        final_config.update(window_config.get('column_width', {}))
         return {
             name: int(width)
-            for name, width in self._config.get('column_width', {}).items()
+            for name, width in final_config.items()
             if name.lower() != 'message'
         }
 
-    @cached_property
-    def column_visibility(self) -> dict[str, bool]:
+    def column_visibility(
+        self, window_config: dict[str, Any] | None = None
+    ) -> dict[str, bool]:
+        if window_config is None:
+            window_config = {}
+        final_config = copy.deepcopy(self._config.get('column_visibility', {}))
+        final_config.update(window_config.get('column_visibility', {}))
         return {
             name: is_visible
-            for name, is_visible in self._config.get(
-                'column_visibility', {}
-            ).items()
+            for name, is_visible in final_config.items()
             if name.lower() != 'message'
         }
 
     def column_style(
-        self, column_name: str, column_value: str, default=''
+        self,
+        column_name: str,
+        column_value: str,
+        default='',
+        window_config: dict[str, Any] | None = None,
     ) -> str:
-        column_colors = self._config.get('column_colors', {})
+        if window_config is None:
+            window_config = {}
+        column_colors = copy.deepcopy(self._config.get('column_colors', {}))
+        column_colors.update(window_config.get('column_colors', {}))
         column_style = default
 
         if column_name in column_colors:

@@ -26,17 +26,24 @@
 #include "pw_allocator/internal/control_block.h"
 #include "pw_allocator/internal/managed_ptr.h"
 #include "pw_allocator/layout.h"
+#include "pw_allocator/unique_ptr.h"
 
 namespace pw {
 
+/// @submodule{pw_allocator,core}
+
 // Forward declarations.
 template <typename T>
+class SharedPtr;
+
+template <typename To, typename From>
+constexpr SharedPtr<To> static_pointer_cast(const SharedPtr<From>& p) noexcept;
+
+template <typename To, typename From>
+constexpr SharedPtr<To> const_pointer_cast(const SharedPtr<From>& p) noexcept;
+
+template <typename T>
 class WeakPtr;
-
-enum class MultiBufProperty : uint8_t;
-
-template <MultiBufProperty...>
-class BasicMultiBuf;
 
 /// A `std::shared_ptr<T>`-like type that integrates with `pw::Allocator`.
 ///
@@ -48,8 +55,8 @@ class BasicMultiBuf;
 /// - It cannot be constructed from a `T*`. Use
 ///   `Allocator::MakeShared<T>(...)` instead.
 /// - Aliasing constructors are not supported to encourage memory safety.
-/// - Constructing a `SharedPtr` from a `UniquePtr` is not supported, as the
-///   shared pointer control block must be allocated inline.
+/// - Constructing a `SharedPtr` from a `UniquePtr` takes an lvalue-reference,
+///   and is fallible..
 ///
 /// @tparam   T   The type being pointed to. This may be an array type, e.g.
 ///           `pw::SharedPtr<T[]>`.
@@ -58,6 +65,7 @@ class SharedPtr final : public ::pw::allocator::internal::ManagedPtr<T> {
  private:
   using Base = ::pw::allocator::internal::ManagedPtr<T>;
   using ControlBlock = ::pw::allocator::internal::ControlBlock;
+  using ControlBlockHandle = ::pw::allocator::internal::ControlBlockHandle;
 
  public:
   using element_type = typename Base::element_type;
@@ -66,129 +74,8 @@ class SharedPtr final : public ::pw::allocator::internal::ManagedPtr<T> {
   /// Releases any currently-held value.
   ~SharedPtr() { reset(); }
 
-  /// Creates an empty (`nullptr`) instance.
-  ///
-  /// NOTE: Instances of this type are most commonly constructed using
-  /// `Allocator::MakeShared`.
-  constexpr SharedPtr() noexcept = default;
-
-  /// Creates an empty (`nullptr`) instance.
-  ///
-  /// NOTE: Instances of this type are most commonly constructed using
-  /// `Allocator::MakeShared`.
-  constexpr SharedPtr(std::nullptr_t) noexcept : SharedPtr() {}
-
-  /// Copy-constructs a `SharedPtr<T>` from a `SharedPtr<T>`.
-  constexpr SharedPtr(const SharedPtr& other) noexcept : SharedPtr() {
-    *this = other;
-  }
-
-  /// Copy-constructs a `SharedPtr<T>` from a `SharedPtr<U>`.
-  ///
-  /// This allows not only pure move construction where `T == U`, but also
-  /// converting construction where `T` is a base class of `U`.
-  template <typename U>
-  constexpr SharedPtr(const SharedPtr<U>& other) noexcept : SharedPtr() {
-    *this = other;
-  }
-
-  /// Move-constructs a `SharedPtr<T>` from a `SharedPtr<U>`.
-  ///
-  /// This allows not only pure move construction where `T == U`, but also
-  /// converting construction where `T` is a base class of `U`, like
-  /// `SharedPtr<Base> base(deallocator.MakeShared<Child>());`.
-  template <typename U>
-  SharedPtr(SharedPtr<U>&& other) noexcept : SharedPtr() {
-    *this = std::move(other);
-  }
-
-  /// Copy-assigns a `SharedPtr<T>` from a `SharedPtr<T>`.
-  ///
-  /// This operation releases the value currently stored in `this`.
-  constexpr SharedPtr& operator=(const SharedPtr& other) noexcept {
-    operator= <T>(other);
-    return *this;
-  }
-
-  /// Copy-assigns a `SharedPtr<T>` from a `SharedPtr<U>`.
-  ///
-  /// This operation releases the value currently stored in `this`.
-  ///
-  /// This allows not only pure copy assignment where `T == U`, but also
-  /// converting assignment where `T` is a base class of `U`.
-  template <typename U>
-  constexpr SharedPtr& operator=(const SharedPtr<U>& other) noexcept;
-
-  /// Move-assigns a `SharedPtr<T>` from a `SharedPtr<U>`.
-  ///
-  /// This operation releases the value currently stored in `this`.
-  ///
-  /// This allows not only pure move assignment where `T == U`, but also
-  /// converting assignment where `T` is a base class of `U`.
-  template <typename U>
-  SharedPtr& operator=(SharedPtr<U>&& other) noexcept;
-
-  /// Sets this `ManagedPtr` to null, releasing any currently-held value.
-  ///
-  /// After this function returns, this `ManagedPtr` will be in an "empty"
-  /// (`nullptr`) state until a new value is assigned.
-  SharedPtr& operator=(std::nullptr_t) noexcept;
-
-  /// Returns the number of elements allocated.
-  ///
-  /// This will fail to compile if it is called on a non-array type SharedPtr.
-  size_t size() const {
-    static_assert(std::is_array_v<T>,
-                  "size() cannot be called on non-array types");
-    return control_block_ == nullptr ? 0 : control_block_->size();
-  }
-
-  /// Returns the number of shared pointers to the associated object, or 0 if
-  /// this object is empty.
-  int32_t use_count() const {
-    return control_block_ == nullptr ? 0 : control_block_->num_shared();
-  }
-
-  /// Resets this object to an empty state.
-  ///
-  /// If this was the last shared pointer to the associated object, it is
-  /// destroyed. If this is the last shared or weak pointer associated with the
-  /// control block, it is deallocated.
-  void reset() noexcept;
-
-  /// Swaps the managed pointer and deallocator of this and another object.
-  void swap(SharedPtr& other) noexcept;
-
-  /// Checks whether `this` precedes `other` based on an ordering of their
-  /// control blocks.
-  template <typename PtrType>
-  bool owner_before(const PtrType& other) const noexcept {
-    return control_block_ < other.control_block();
-  }
-
- private:
-  using Layout = allocator::Layout;
-
-  static constexpr bool is_unbounded_array_v =
-      allocator::internal::is_unbounded_array_v<T>;
-
-  // Allow construction with to the implementation of `MakeShared`.
-  friend class Allocator;
-
-  // Allow SharedPtr<T> to access SharedPtr<U> and vice versa.
-  template <typename>
-  friend class SharedPtr;
-
-  // Allow WeakPtr<T> to promote to a SharedPtr<T>.
-  template <typename>
-  friend class WeakPtr;
-
-  // Allow MultiBufs to decompose SharedPtr<T>.
-  template <MultiBufProperty...>
-  friend class BasicMultiBuf;
-
   /// Constructs and object of type `T` from the given `args`, and wraps it in a
-  /// `SharedPtr`
+  /// `SharedPtr`.
   ///
   /// The returned value may contain null if allocating memory for the object
   /// fails. Callers must check for null before using the `SharedPtr`.
@@ -213,17 +100,237 @@ class SharedPtr final : public ::pw::allocator::internal::ManagedPtr<T> {
   /// @param[in]  alignment    Alignment requirement for the array.
   static SharedPtr Create(Allocator* allocator, size_t count, size_t alignment);
 
+  /// Creates an empty (`nullptr`) instance.
+  ///
+  /// NOTE: Instances of this type are most commonly constructed using
+  /// `Allocator::MakeShared`.
+  constexpr SharedPtr() noexcept = default;
+
   /// Constructs a `SharedPtr` from an already-allocated value.
   ///
   /// NOTE: Instances of this type are most commonly constructed using
   /// `Allocator::MakeShared`.
-  SharedPtr(element_type* value, ControlBlock* control_block)
+  constexpr SharedPtr(element_type* value, ControlBlock* control_block)
       : Base(value), control_block_(control_block) {}
 
-  ControlBlock* control_block() const { return control_block_; }
+  /// Creates an empty (`nullptr`) instance.
+  ///
+  /// NOTE: Instances of this type are most commonly constructed using
+  /// `Allocator::MakeShared`.
+  constexpr SharedPtr(std::nullptr_t) noexcept : SharedPtr() {}
+
+  /// Copy-constructs a `SharedPtr<T>` from a `SharedPtr<T>`.
+  constexpr SharedPtr(const SharedPtr& other) noexcept : SharedPtr() {
+    *this = other;
+  }
+
+  /// Copy-constructs a `SharedPtr<T>` from a `SharedPtr<U>`.
+  ///
+  /// This allows not only pure move construction where `T == U`, but also
+  /// converting construction where `T` is a base class of `U`.
+  template <typename U,
+            typename = std::enable_if_t<std::is_assignable_v<T*&, U*>>>
+  constexpr SharedPtr(const SharedPtr<U>& other) noexcept : SharedPtr() {
+    *this = other;
+  }
+
+  /// Move-constructs a `SharedPtr<T>` from a `SharedPtr<U>`.
+  ///
+  /// This allows not only pure move construction where `T == U`, but also
+  /// converting construction where `T` is a base class of `U`, like
+  /// `SharedPtr<Base> base(deallocator.MakeShared<Child>());`.
+  template <typename U,
+            typename = std::enable_if_t<std::is_assignable_v<T*&, U*>>>
+  SharedPtr(SharedPtr<U>&& other) noexcept : SharedPtr() {
+    *this = std::move(other);
+  }
+
+  /// Constructs a `SharedPtr<T>` from a `UniquePtr<T>`.
+  ///
+  /// NOTE: This constructor differs from `SharedPtr(std::unique_ptr&&)`
+  /// in that it takes an l-value reference to the `UniquePtr`. This constructor
+  /// must allocate a shared pointer control block. If that allocation fails,
+  /// the `UniquePtr` is unmodified and still retains ownership of its object,
+  /// and an empty `SharedPtr` is returned. If the allocation succeeds, the
+  /// `UniquePtr` will be reset and a `SharedPtr` to the object will be
+  /// returned.
+  SharedPtr(UniquePtr<T>& owned) noexcept;
+
+  /// Copy-assigns a `SharedPtr<T>` from a `SharedPtr<T>`.
+  ///
+  /// This operation releases the value currently stored in `this`.
+  constexpr SharedPtr& operator=(const SharedPtr& other) noexcept {
+    operator= <T>(other);
+    return *this;
+  }
+
+  /// Copy-assigns a `SharedPtr<T>` from a `SharedPtr<U>`.
+  ///
+  /// This operation releases the value currently stored in `this`.
+  ///
+  /// This allows not only pure copy assignment where `T == U`, but also
+  /// converting assignment where `T` is a base class of `U`.
+  template <typename U,
+            typename = std::enable_if_t<std::is_assignable_v<T*&, U*>>>
+  constexpr SharedPtr& operator=(const SharedPtr<U>& other) noexcept;
+
+  /// Move-assigns a `SharedPtr<T>` from a `SharedPtr<U>`.
+  ///
+  /// This operation releases the value currently stored in `this`.
+  ///
+  /// This allows not only pure move assignment where `T == U`, but also
+  /// converting assignment where `T` is a base class of `U`.
+  template <typename U,
+            typename = std::enable_if_t<std::is_assignable_v<T*&, U*>>>
+  SharedPtr& operator=(SharedPtr<U>&& other) noexcept;
+
+  /// Sets this `SharedPtr` to null, releasing any currently-held value.
+  ///
+  /// After this function returns, this `SharedPtr` will be in an "empty"
+  /// (`nullptr`) state until a new value is assigned.
+  SharedPtr& operator=(std::nullptr_t) noexcept;
+
+  // Conversions
+
+  /// Explicit conversion operator for downcasting.
+  ///
+  /// If an arbitrary type `A` derives from another type `B`, a shared pointer
+  /// to `A` can be automatically upcast to one of type `B`. This operator
+  /// performs the reverse operation with an explicit cast.
+  ///
+  /// @code{.cpp}
+  /// pw::SharedPtr<A> a1 = allocator.MakeShared<A>();
+  /// pw::SharedPtr<B> b = a1;
+  /// pw::SharedPtr<A> a2 = static_cast<pw::SharedPtr<A>>(b);
+  /// @endcode
+  template <typename U>
+  constexpr explicit operator SharedPtr<U>() const {
+    return static_pointer_cast<U>(*this);
+  }
+
+  /// Creates a new SharedPtr by static casting the given shared pointer.
+  ///
+  /// If an arbitrary type `A` derives from another type `B`, a shared pointer
+  /// to `A` can be automatically upcast to one of type `B`. This function can
+  /// perform the reverse operation and allows specifying only the element
+  /// type.
+  ///
+  /// @code{.cpp}
+  /// pw::SharedPtr<A> a1 = allocator.MakeShared<A>();
+  /// pw::SharedPtr<B> b = a1;
+  /// pw::SharedPtr<A> a2 = static_pointer_cast<A>(b);
+  /// @endcode
+  template <typename To, typename From>
+  friend constexpr SharedPtr<To> static_pointer_cast(
+      const SharedPtr<From>& p) noexcept;
+
+  /// Creates a new SharedPtr by const casting the given shared pointer.
+  ///
+  /// For an arbitrary type `A`, a shared pointer to `A` can be automatically
+  /// converted to one of type `const A`. This function can perform the reverse
+  /// operation.
+  ///
+  /// @code{.cpp}
+  /// pw::SharedPtr<const A> a1 = allocator.MakeShared<const A>();
+  /// pw::SharedPtr<A> a2 = const_pointer_cast<A>(a1);
+  /// @endcode
+  template <typename To, typename From>
+  friend constexpr SharedPtr<To> const_pointer_cast(
+      const SharedPtr<From>& p) noexcept;
+
+  // Comparisons
+
+  [[nodiscard]] friend constexpr bool operator==(const SharedPtr& lhs,
+                                                 std::nullptr_t) {
+    return lhs.Equals(nullptr);
+  }
+  [[nodiscard]] friend constexpr bool operator==(std::nullptr_t,
+                                                 const SharedPtr& rhs) {
+    return rhs.Equals(nullptr);
+  }
+  [[nodiscard]] friend constexpr bool operator==(const SharedPtr& lhs,
+                                                 const SharedPtr& rhs) {
+    return lhs.Equals(rhs) && lhs.control_block_ == rhs.control_block_;
+  }
+
+  [[nodiscard]] friend constexpr bool operator!=(const SharedPtr& lhs,
+                                                 std::nullptr_t) {
+    return !lhs.Equals(nullptr);
+  }
+  [[nodiscard]] friend constexpr bool operator!=(std::nullptr_t,
+                                                 const SharedPtr& rhs) {
+    return !rhs.Equals(nullptr);
+  }
+  [[nodiscard]] friend constexpr bool operator!=(const SharedPtr& lhs,
+                                                 const SharedPtr& rhs) {
+    return !(lhs == rhs);
+  }
+
+  // Accessors
+
+  /// Returns the number of elements allocated.
+  ///
+  /// This will fail to compile if it is called on a non-array type SharedPtr.
+  constexpr size_t size() const {
+    static_assert(std::is_array_v<T>,
+                  "size() cannot be called on non-array types");
+    return control_block_ == nullptr
+               ? 0
+               : (control_block_->size() / sizeof(element_type));
+  }
+
+  /// Returns the number of shared pointers to the associated object, or 0 if
+  /// this object is empty.
+  constexpr int32_t use_count() const {
+    return control_block_ == nullptr ? 0 : control_block_->num_shared();
+  }
+
+  /// Checks whether `this` precedes `other` based on an ordering of their
+  /// control blocks.
+  template <typename PtrType>
+  bool owner_before(const PtrType& other) const noexcept {
+    return std::less{}(control_block_, other.control_block_);
+  }
+
+  // Mutators
+
+  /// Resets this object to an empty state.
+  ///
+  /// If this was the last shared pointer to the associated object, it is
+  /// destroyed. If this is the last shared or weak pointer associated with the
+  /// control block, it is deallocated.
+  void reset() noexcept;
+
+  /// Swaps the managed pointer and deallocator of this and another object.
+  void swap(SharedPtr& other) noexcept;
+
+  /// Returns the allocator that owns this `SharedPtr` or `nullptr` if the
+  /// `SharedPtr` is empty.
+  Allocator* allocator() const {
+    return control_block_ == nullptr ? nullptr : control_block_->allocator();
+  }
+
+  /// Returns the control block for this shared pointer.
+  ///
+  /// Requires the caller to be able to construct a control block handle, which
+  /// effectively restricts this to upstream Pigweed.
+  ControlBlock* GetControlBlock(const ControlBlockHandle&) const {
+    return control_block_;
+  }
+
+ private:
+  using Layout = allocator::Layout;
+
+  // Allow other SharedPtrs and WeakPtrs to access control blocks directly.
+  template <typename>
+  friend class SharedPtr;
+
+  template <typename>
+  friend class WeakPtr;
 
   /// Copies details from another object without releasing it.
-  template <typename U>
+  template <typename U,
+            typename = std::enable_if_t<std::is_assignable_v<T*&, U*>>>
   void CopyFrom(const SharedPtr<U>& other);
 
   /// Disassociates this object from its associated object and control block,
@@ -237,13 +344,38 @@ class SharedPtr final : public ::pw::allocator::internal::ManagedPtr<T> {
   ControlBlock* control_block_ = nullptr;
 };
 
+/// @}
+
 // Template method implementations.
+
+template <typename T>
+SharedPtr<T>::SharedPtr(UniquePtr<T>& owned) noexcept {
+  size_t size = sizeof(element_type);
+  if constexpr (std::is_array_v<T>) {
+    size *= owned.size();
+  }
+
+  // Create the shared pointer's control block using the restricted method.
+  const auto& handle = ControlBlockHandle::GetInstance_DO_NOT_USE();
+  control_block_ =
+      ControlBlock::Create(handle, owned.deallocator(), owned.get(), size);
+
+  if (control_block_ != nullptr) {
+    Base::CopyFrom(owned);
+    owned.Release();
+  }
+}
 
 template <typename T>
 template <typename... Args>
 SharedPtr<T> SharedPtr<T>::Create(Allocator* allocator, Args&&... args) {
   static_assert(!std::is_array_v<T>);
-  auto* control_block = ControlBlock::Create(allocator, Layout::Of<T>(), 1);
+
+  // Create the shared pointer's control block using the restricted method.
+  const auto& handle = ControlBlockHandle::GetInstance_DO_NOT_USE();
+  auto* control_block =
+      ControlBlock::Create(handle, allocator, Layout::Of<T>());
+
   if (control_block == nullptr) {
     return nullptr;
   }
@@ -255,21 +387,26 @@ template <typename T>
 SharedPtr<T> SharedPtr<T>::Create(Allocator* allocator,
                                   size_t count,
                                   size_t alignment) {
-  static_assert(allocator::internal::is_unbounded_array_v<T>);
+  static_assert(is_unbounded_array_v<T>);
   Layout layout = Layout::Of<T>(count).Align(alignment);
-  auto* control_block = ControlBlock::Create(allocator, layout, count);
+
+  // Create the shared pointer's control block using the restricted method.
+  const auto& handle = ControlBlockHandle::GetInstance_DO_NOT_USE();
+  auto* control_block = ControlBlock::Create(handle, allocator, layout);
+
   if (control_block == nullptr) {
     return nullptr;
   }
-  auto* t = new (control_block->data()) std::remove_extent_t<T>[count];
+  auto* t = new (control_block->data()) element_type[count];
   return SharedPtr<T>(t, control_block);
 }
 
 template <typename T>
-template <typename U>
+template <typename U, typename>
 constexpr SharedPtr<T>& SharedPtr<T>::operator=(
     const SharedPtr<U>& other) noexcept {
   CheckArrayTypes<U>();
+  reset();
   CopyFrom(other);
   if (control_block_ != nullptr) {
     control_block_->IncrementShared();
@@ -278,7 +415,7 @@ constexpr SharedPtr<T>& SharedPtr<T>::operator=(
 }
 
 template <typename T>
-template <typename U>
+template <typename U, typename>
 SharedPtr<T>& SharedPtr<T>::operator=(SharedPtr<U>&& other) noexcept {
   CheckArrayTypes<U>();
   reset();
@@ -291,6 +428,24 @@ template <typename T>
 SharedPtr<T>& SharedPtr<T>::operator=(std::nullptr_t) noexcept {
   reset();
   return *this;
+}
+
+template <typename To, typename From>
+constexpr SharedPtr<To> static_pointer_cast(const SharedPtr<From>& p) noexcept {
+  using PtrType = typename SharedPtr<To>::element_type*;
+  if (p.control_block_ != nullptr) {
+    p.control_block_->IncrementShared();
+  }
+  return SharedPtr<To>{static_cast<PtrType>(p.get()), p.control_block_};
+}
+
+template <typename To, typename From>
+constexpr SharedPtr<To> const_pointer_cast(const SharedPtr<From>& p) noexcept {
+  using PtrType = typename SharedPtr<To>::element_type*;
+  if (p.control_block_ != nullptr) {
+    p.control_block_->IncrementShared();
+  }
+  return SharedPtr<To>{const_cast<PtrType>(p.get()), p.control_block_};
 }
 
 template <typename T>
@@ -309,7 +464,7 @@ void SharedPtr<T>::reset() noexcept {
   Allocator* allocator = control_block_->allocator();
   if (!Base::HasCapability(allocator, allocator::kSkipsDestroy)) {
     if constexpr (std::is_array_v<T>) {
-      Base::Destroy(control_block_->size());
+      Base::Destroy(size());
     } else {
       Base::Destroy();
     }
@@ -321,6 +476,7 @@ void SharedPtr<T>::reset() noexcept {
     Base::Resize(allocator, control_block_, sizeof(ControlBlock));
   } else {
     // No `WeakPtr`s remain, and all of the memory can be freed.
+    std::destroy_at(control_block_);
     Base::Deallocate(allocator, control_block_);
   }
 
@@ -334,7 +490,7 @@ void SharedPtr<T>::swap(SharedPtr<T>& other) noexcept {
 }
 
 template <typename T>
-template <typename U>
+template <typename U, typename>
 void SharedPtr<T>::CopyFrom(const SharedPtr<U>& other) {
   CheckArrayTypes<U>();
   Base::CopyFrom(other);

@@ -23,6 +23,7 @@ sphinx_docs_library(
         "docs.rst",
         "format.rst",
         "pigweed_config.rst",
+        "//pw_presubmit/py:examples",
     ],
     prefix = "pw_presubmit/",
     target_compatible_with = incompatible_with_mcu(),

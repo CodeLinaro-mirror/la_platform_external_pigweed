@@ -51,6 +51,7 @@ cc_library(
     strip_include_prefix = "public",
     deps = [
         ":config",
+        ":fragmentation",
         ":hardening",
         "//pw_bytes",
         "//pw_numeric:checked_arithmetic",
@@ -99,10 +100,11 @@ cc_library(
 
 # Libraries
 
-# TODO(b/376730645): Remove deprecated alias.
-alias(
-    name = "allocator",
-    actual = ":pw_allocator",
+cc_library(
+    name = "abstract_allocator",
+    hdrs = ["public/pw_allocator/abstract_allocator.h"],
+    strip_include_prefix = "public",
+    deps = [":pw_allocator"],
 )
 
 cc_library(
@@ -122,10 +124,8 @@ cc_library(
     hdrs = ["public/pw_allocator/async_pool.h"],
     strip_include_prefix = "public",
     deps = [
-        ":pool",
         ":pw_allocator",
-        "//pw_async2:dispatcher",
-        "//pw_async2:poll",
+        "//pw_async2",
     ],
 )
 
@@ -139,16 +139,6 @@ cc_library(
         "//pw_allocator/block:detailed_block",
         "//pw_allocator/bucket:fast_sorted",
         "//pw_allocator/bucket:sorted",
-    ],
-)
-
-cc_library(
-    name = "best_fit_block_allocator",
-    hdrs = ["public/pw_allocator/best_fit_block_allocator.h"],
-    strip_include_prefix = "public",
-    deps = [
-        ":best_fit",
-        ":config",
     ],
 )
 
@@ -188,14 +178,6 @@ cc_library(
     ],
 )
 
-# TODO(b/376730645): Remove deprecated interfaces.
-cc_library(
-    name = "bucket_block_allocator",
-    hdrs = ["public/pw_allocator/bucket_block_allocator.h"],
-    strip_include_prefix = "public",
-    deps = [":bucket_allocator"],
-)
-
 cc_library(
     name = "buddy_allocator",
     srcs = ["buddy_allocator.cc"],
@@ -207,8 +189,8 @@ cc_library(
     ],
     strip_include_prefix = "public",
     deps = [
+        ":abstract_allocator",
         ":hardening",
-        ":pw_allocator",
         "//pw_allocator/block:basic",
         "//pw_allocator/bucket:unordered",
         "//pw_bytes",
@@ -218,23 +200,12 @@ cc_library(
 )
 
 cc_library(
-    name = "buffer",
-    hdrs = ["public/pw_allocator/buffer.h"],
-    strip_include_prefix = "public",
-    deps = [
-        "//pw_bytes",
-        "//pw_bytes:alignment",
-        "//pw_result",
-    ],
-)
-
-cc_library(
     name = "bump_allocator",
     srcs = ["bump_allocator.cc"],
     hdrs = ["public/pw_allocator/bump_allocator.h"],
     strip_include_prefix = "public",
     deps = [
-        ":buffer",
+        ":abstract_allocator",
         ":pw_allocator",
         "//pw_bytes",
         "//pw_bytes:alignment",
@@ -246,7 +217,6 @@ cc_library(
     srcs = ["chunk_pool.cc"],
     hdrs = ["public/pw_allocator/chunk_pool.h"],
     implementation_deps = [
-        ":buffer",
         "//pw_assert:check",
         "//pw_bytes:alignment",
         "//third_party/fuchsia:stdcompat",
@@ -258,12 +228,6 @@ cc_library(
         "//pw_result",
         "//pw_status",
     ],
-)
-
-# TODO(b/376730645): Remove deprecated alias.
-alias(
-    name = "deallocator",
-    actual = ":pw_allocator",
 )
 
 cc_library(
@@ -278,14 +242,6 @@ cc_library(
         "//pw_allocator/bucket:unordered",
         "//third_party/fuchsia:stdcompat",
     ],
-)
-
-# TODO(b/376730645): Remove deprecated interfaces.
-cc_library(
-    name = "dual_first_fit_block_allocator",
-    hdrs = ["public/pw_allocator/dual_first_fit_block_allocator.h"],
-    strip_include_prefix = "public",
-    deps = [":first_fit"],
 )
 
 cc_library(
@@ -313,29 +269,51 @@ cc_library(
     ],
 )
 
-# TODO(b/376730645): Remove deprecated interfaces.
-cc_library(
-    name = "first_fit_block_allocator",
-    hdrs = ["public/pw_allocator/first_fit_block_allocator.h"],
-    strip_include_prefix = "public",
-    deps = [":first_fit"],
-)
-
 cc_library(
     name = "fragmentation",
     srcs = ["fragmentation.cc"],
     hdrs = ["public/pw_allocator/fragmentation.h"],
+    implementation_deps = [
+        "//pw_assert:check",
+        "//pw_numeric:checked_arithmetic",
+    ],
     strip_include_prefix = "public",
 )
 
 cc_library(
-    name = "freelist_heap",
-    hdrs = ["public/pw_allocator/freelist_heap.h"],
+    name = "freertos_allocator",
+    srcs = ["freertos_allocator.cc"],
+    deps = [
+        ":freertos_allocator_headers",
+        "@freertos",
+    ],
+)
+
+# Provide a separate header library to allow the unit tests to use a stub
+# implementation of FreeRTOS.
+cc_library(
+    name = "freertos_allocator_headers",
+    hdrs = ["public/pw_allocator/freertos_allocator.h"],
+    strip_include_prefix = "public",
+    deps = [":abstract_allocator"],
+)
+
+cc_library(
+    name = "guarded_allocator",
+    srcs = ["guarded_allocator.cc"],
+    hdrs = ["public/pw_allocator/guarded_allocator.h"],
+    implementation_deps = [
+        "//pw_assert:check",
+        "//pw_bytes:alignment",
+        "//pw_span",
+        "//third_party/fuchsia:stdcompat",
+    ],
     strip_include_prefix = "public",
     deps = [
-        ":bucket_allocator",
-        ":hardening",
-        "//pw_bytes",
+        "//pw_allocator",
+        "//pw_allocator:synchronized_allocator",
+        "//pw_result",
+        "//pw_sync:borrow",
     ],
 )
 
@@ -350,20 +328,15 @@ cc_library(
     ],
 )
 
-# TODO(b/376730645): Remove deprecated interfaces.
-cc_library(
-    name = "last_fit_block_allocator",
-    hdrs = ["public/pw_allocator/last_fit_block_allocator.h"],
-    strip_include_prefix = "public",
-    deps = [":first_fit"],
-)
-
 cc_library(
     name = "libc_allocator",
     srcs = ["libc_allocator.cc"],
     hdrs = ["public/pw_allocator/libc_allocator.h"],
     strip_include_prefix = "public",
-    deps = [":pw_allocator"],
+    deps = [
+        ":abstract_allocator",
+        ":pw_allocator",
+    ],
 )
 
 cc_library(
@@ -371,7 +344,10 @@ cc_library(
     srcs = ["null_allocator.cc"],
     hdrs = ["public/pw_allocator/null_allocator.h"],
     strip_include_prefix = "public",
-    deps = [":pw_allocator"],
+    deps = [
+        ":abstract_allocator",
+        ":pw_allocator",
+    ],
 )
 
 cc_library(
@@ -395,12 +371,6 @@ cc_library(
         ":pw_allocator",
         "//pw_status",
     ],
-)
-
-# TODO(b/376730645): Remove deprecated alias.
-alias(
-    name = "pool",
-    actual = ":pw_allocator",
 )
 
 cc_library(
@@ -454,25 +424,6 @@ cc_library(
 )
 
 cc_library(
-    name = "guarded_allocator",
-    srcs = ["guarded_allocator.cc"],
-    hdrs = ["public/pw_allocator/guarded_allocator.h"],
-    implementation_deps = [
-        "//pw_assert:check",
-        "//pw_bytes:alignment",
-        "//pw_span",
-        "//third_party/fuchsia:stdcompat",
-    ],
-    strip_include_prefix = "public",
-    deps = [
-        "//pw_allocator",
-        "//pw_allocator:synchronized_allocator",
-        "//pw_result",
-        "//pw_sync:borrow",
-    ],
-)
-
-cc_library(
     name = "worst_fit",
     hdrs = ["public/pw_allocator/worst_fit.h"],
     strip_include_prefix = "public",
@@ -482,16 +433,6 @@ cc_library(
         "//pw_allocator/block:detailed_block",
         "//pw_allocator/bucket:fast_sorted",
         "//pw_allocator/bucket:sorted",
-    ],
-)
-
-cc_library(
-    name = "worst_fit_block_allocator",
-    hdrs = ["public/pw_allocator/worst_fit_block_allocator.h"],
-    strip_include_prefix = "public",
-    deps = [
-        ":config",
-        ":worst_fit",
     ],
 )
 
@@ -506,9 +447,9 @@ cc_library(
     ],
     strip_include_prefix = "public",
     deps = [
-        ":buffer",
         ":first_fit",
         ":hardening",
+        ":metrics",
         ":pw_allocator",
         ":test_config",
         ":tracking_allocator",
@@ -527,7 +468,6 @@ cc_library(
     strip_include_prefix = "public",
     deps = [
         ":block_allocator",
-        ":buffer",
         ":fuzzing",
         ":pw_allocator",
         ":test_harness",
@@ -555,18 +495,30 @@ cc_library(
 )
 
 cc_library(
+    name = "freertos_testing",
+    testonly = True,
+    srcs = ["freertos_testing.cc"],
+    hdrs = ["private_overrides/FreeRTOS.h"],
+    strip_include_prefix = "private_overrides",
+    visibility = ["//pw_allocator:__subpackages__"],
+    deps = [
+        ":pw_allocator",
+        ":testing",
+    ],
+)
+
+cc_library(
     name = "sync_allocator_testing",
     testonly = True,
     srcs = ["sync_allocator_testing.cc"],
     hdrs = ["public/pw_allocator/sync_allocator_testing.h"],
     implementation_deps = [
-        ":deallocator",
         "//pw_status",
         "//pw_thread:yield",
     ],
     strip_include_prefix = "public",
     deps = [
-        ":allocator",
+        "//pw_allocator",
         "//pw_containers:vector",
         "//pw_sync:binary_semaphore",
         "//pw_thread:test_thread_context",
@@ -638,8 +590,8 @@ pw_cc_test(
         ":chunk_pool",
         ":pw_allocator",
         ":testing",
-        "//pw_async2:dispatcher",
-        "//pw_async2:pend_func_task",
+        "//pw_async2",
+        "//pw_async2:testing",
     ],
 )
 
@@ -648,9 +600,7 @@ pw_cc_test(
     srcs = ["best_fit_test.cc"],
     deps = [
         ":best_fit",
-        ":best_fit_block_allocator",
         ":block_allocator_testing",
-        ":buffer",
     ],
 )
 
@@ -660,7 +610,6 @@ pw_cc_test(
     deps = [
         ":block_allocator_testing",
         ":bucket_allocator",
-        ":bucket_block_allocator",
         ":pw_allocator",
     ],
 )
@@ -672,18 +621,6 @@ pw_cc_test(
         ":buddy_allocator",
         ":fuzzing",
         ":testing",
-    ],
-)
-
-pw_cc_test(
-    name = "buffer_test",
-    srcs = ["buffer_test.cc"],
-    deps = [
-        ":buffer",
-        ":testing",
-        "//pw_bytes",
-        "//pw_result",
-        "//third_party/fuchsia:stdcompat",
     ],
 )
 
@@ -721,8 +658,8 @@ pw_cc_test(
     name = "fault_injecting_allocator_test",
     srcs = ["fault_injecting_allocator_test.cc"],
     deps = [
-        ":allocator",
         ":testing",
+        "//pw_allocator",
     ],
 )
 
@@ -741,11 +678,7 @@ pw_cc_test(
     srcs = ["first_fit_test.cc"],
     deps = [
         ":block_allocator_testing",
-        ":buffer",
-        ":dual_first_fit_block_allocator",
         ":first_fit",
-        ":first_fit_block_allocator",
-        ":last_fit_block_allocator",
         "//pw_allocator/block:detailed_block",
         "//third_party/fuchsia:stdcompat",
     ],
@@ -761,14 +694,15 @@ pw_cc_test(
 )
 
 pw_cc_test(
-    name = "freelist_heap_test",
-    srcs = ["freelist_heap_test.cc"],
+    name = "freertos_allocator_test",
+    srcs = [
+        "freertos_allocator.cc",
+        "freertos_allocator_test.cc",
+    ],
     deps = [
-        ":freelist_heap",
+        ":freertos_allocator_headers",
+        ":freertos_testing",
         ":testing",
-        "//pw_allocator/block:testing",
-        "//pw_bytes:alignment",
-        "//third_party/fuchsia:stdcompat",
     ],
 )
 
@@ -776,7 +710,7 @@ pw_cc_test(
     name = "guarded_allocator_test",
     srcs = ["guarded_allocator_test.cc"],
     deps = [
-        ":first_fit_block_allocator",
+        ":first_fit",
         ":guarded_allocator",
         ":sync_allocator_testing",
         "//pw_sync:interrupt_spin_lock",
@@ -896,6 +830,7 @@ pw_cc_test(
 pw_cc_test(
     name = "unique_ptr_test",
     srcs = ["unique_ptr_test.cc"],
+    has_nc_test = True,
     deps = [
         ":counter",
         ":pw_allocator",
@@ -919,7 +854,6 @@ pw_cc_test(
     deps = [
         ":block_allocator_testing",
         ":worst_fit",
-        ":worst_fit_block_allocator",
     ],
 )
 
@@ -928,6 +862,7 @@ pw_cc_test(
 filegroup(
     name = "doxygen",
     srcs = [
+        "public/pw_allocator/abstract_allocator.h",
         "public/pw_allocator/allocator.h",
         "public/pw_allocator/allocator_as_pool.h",
         "public/pw_allocator/async_pool.h",
@@ -935,7 +870,6 @@ filegroup(
         "public/pw_allocator/block_allocator.h",
         "public/pw_allocator/bucket_allocator.h",
         "public/pw_allocator/buddy_allocator.h",
-        "public/pw_allocator/buffer.h",
         "public/pw_allocator/bump_allocator.h",
         "public/pw_allocator/capability.h",
         "public/pw_allocator/chunk_pool.h",
@@ -1258,7 +1192,6 @@ pw_size_table(
 sphinx_docs_library(
     name = "docs",
     srcs = [
-        "api.rst",
         "code_size.rst",
         "design.rst",
         "docs.rst",

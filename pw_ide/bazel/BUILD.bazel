@@ -12,26 +12,14 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-# This file makes this directory a Bazel package.
-
-load("@rules_python//python:defs.bzl", "py_binary")
-
 package(default_visibility = ["//visibility:public"])
 
-exports_files([
-    "merger.sh",
-    "merger.py",
-    "cleaner.py",
-])
-
-py_binary(
+alias(
     name = "update_compile_commands",
-    srcs = ["merger.py"],
-    main = "merger.py",
+    actual = "//pw_ide/py:update_compile_commands",
 )
 
-py_binary(
+alias(
     name = "clean_compile_commands",
-    srcs = ["cleaner.py"],
-    main = "cleaner.py",
+    actual = "//pw_ide/py:clean_compile_commands",
 )

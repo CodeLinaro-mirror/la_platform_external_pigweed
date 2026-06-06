@@ -97,3 +97,13 @@ constraint_value(
     constraint_setting = ":mcpu",
     deprecation = "FPU properties should be expressed with different constraints",
 )
+
+constraint_value(
+    name = "cortex-m55",
+    constraint_setting = ":mcpu",
+)
+
+constraint_value(
+    name = "cortex-m85",
+    constraint_setting = ":mcpu",
+)

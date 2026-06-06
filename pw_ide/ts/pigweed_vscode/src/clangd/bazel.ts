@@ -24,18 +24,66 @@ import { existsSync } from 'fs';
 
 const createClangdSymlinkTarget =
   '@pigweed//pw_toolchain/host_clang:copy_clangd' as const;
+
+let cachedExecRoot: string | undefined;
+let cachedClangdPath: string | undefined;
+
+function getBazelExecRoot(): string | undefined {
+  if (cachedExecRoot) {
+    return cachedExecRoot;
+  }
+  const cmd = getReliableBazelExecutable();
+  if (!cmd) return;
+  const args = ['info', 'execution_root'];
+  logger.info(`Running ${cmd} ${args.join(' ')}`);
+  const result = child_process.spawnSync(cmd, args, { cwd: workingDir.get() });
+  cachedExecRoot = result.stdout.toString().trim();
+  return cachedExecRoot;
+}
+
 export const clangdPath = () => {
+  if (cachedClangdPath && existsSync(cachedClangdPath)) {
+    return cachedClangdPath;
+  }
+
   const cmd = getReliableBazelExecutable();
   if (!cmd) return;
   const args = ['cquery', createClangdSymlinkTarget, '--output=files'];
   logger.info(`Running ${cmd} ${args.join(' ')}`);
   const result = child_process.spawnSync(cmd, args, { cwd: workingDir.get() });
-  // Sometimes the stdout has more than just path (like in fish shell).
-  const clangPath = result.stdout.toString().trim().split('\n').pop()!;
-  logger.info('clangPath resolves to ' + clangPath);
-  if (existsSync(path.join(workingDir.get(), clangPath))) {
-    return path.join(workingDir.get(), clangPath);
+  const relativeClangdPath = result.stdout.toString().trim().split('\n').pop()!;
+  logger.info('Relative clangd path resolves to ' + relativeClangdPath);
+
+  if (!relativeClangdPath) {
+    logger.error('Could not determine relative clangd path from cquery.');
+    return undefined;
   }
+
+  const execRoot = getBazelExecRoot();
+  if (!execRoot) {
+    logger.error('Could not determine bazel execution root.');
+    return;
+  }
+
+  const absoluteClangdPath = path.join(execRoot, relativeClangdPath);
+
+  if (existsSync(absoluteClangdPath)) {
+    cachedClangdPath = absoluteClangdPath;
+    return absoluteClangdPath;
+  }
+
+  // Fallback for when the path might be relative to the workspace,
+  // which can happen with the bazel-out symlink.
+  const workspaceRelativePath = path.join(workingDir.get(), relativeClangdPath);
+  if (existsSync(workspaceRelativePath)) {
+    cachedClangdPath = workspaceRelativePath;
+    return workspaceRelativePath;
+  }
+
+  logger.error(
+    `Could not find clangd at ${absoluteClangdPath} or in the workspace.`,
+  );
+  return undefined;
 };
 
 /** Create the `clangd` symlink and add it to settings. */

@@ -17,11 +17,6 @@ import * as vscode from 'vscode';
 import { clangdPath, initBazelClangdPath } from './clangd/bazel';
 import { executeInTerminalAndGetStdout } from './terminal';
 import { patchBazeliskIntoTerminalPath } from './terminal';
-import {
-  createBazelInterceptorFile,
-  deleteBazelInterceptorFile,
-  getBazelInterceptorPath,
-} from './clangd/compileCommandsUtils';
 import { existsSync, writeFileSync, readFileSync, unlinkSync } from 'fs';
 import * as path from 'path';
 import { deactivate as callExtensionDeactivate } from './extension';
@@ -29,61 +24,29 @@ import { workingDir } from './settings/vscode';
 
 suite('Extension Test Suite', () => {
   vscode.window.showInformationMessage('Starting tests.');
-  test('Clang init', async () => {
-    const success = await initBazelClangdPath();
-    assert.strictEqual(success, true);
-  });
+  // TODO: b/449001410 - Re-enable these when we support Windows.
+  if (process.platform !== 'win32') {
+    test('Clang init', async () => {
+      const success = await initBazelClangdPath();
+      assert.strictEqual(success, true);
+    });
 
-  test('Clang is from Pigweed', async () => {
-    const path = clangdPath();
-    assert.strictEqual(path!.includes('pw_toolchain/host_clang'), true);
-  });
+    test('Clang is from Pigweed', async () => {
+      const path = clangdPath();
+      assert.strictEqual(path!.includes('pw_toolchain/host_clang'), true);
+    });
 
-  test('Bazel build test', async () => {
-    await patchBazeliskIntoTerminalPath();
-    const output = await executeInTerminalAndGetStdout(
-      'bazel build //pw_status',
-    );
-    assert.strictEqual(
-      output.indexOf('Build completed successfully') > 0,
-      true,
-    );
-  });
-
-  test('Bazel Interceptor cleanup on deactivate', async () => {
-    const interceptorPath = getBazelInterceptorPath();
-    if (!interceptorPath) {
-      assert.fail('Could not get Bazel interceptor path. Test setup issue.');
-    }
-
-    // Ensure a clean state: delete if it exists from a previous failed run
-    if (existsSync(interceptorPath)) {
-      await deleteBazelInterceptorFile();
-    }
-    assert.strictEqual(
-      existsSync(interceptorPath),
-      false,
-      'Interceptor file should not exist initially',
-    );
-
-    // 1. Create the interceptor file
-    await createBazelInterceptorFile();
-    assert.strictEqual(
-      existsSync(interceptorPath),
-      true,
-      'Interceptor file should be created',
-    );
-
-    // 2. Call the extension's deactivate function
-    await callExtensionDeactivate();
-
-    // 3. Assert the file is deleted
-    assert.strictEqual(
-      existsSync(interceptorPath),
-      false,
-      'Interceptor file should be deleted after deactivate',
-    );
-  });
+    test('Bazel build test', async () => {
+      await patchBazeliskIntoTerminalPath();
+      const output = await executeInTerminalAndGetStdout(
+        'bazelisk build //pw_status',
+      );
+      assert.strictEqual(
+        output.indexOf('Build completed successfully') > 0,
+        true,
+      );
+    });
+  }
 
   suite('Clangd file cleanup on deactivate', () => {
     const workspaceRoot = workingDir.get();

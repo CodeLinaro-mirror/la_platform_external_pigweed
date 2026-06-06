@@ -167,7 +167,7 @@ being foundational infrastructure.
          "PW_BOOT_FLASH_SIZE=200K",
 
          # TODO: b/235348465 - Currently "pw_tokenizer/detokenize_test" requires at
-         # least 6K bytes in heap when using pw_malloc:bucket_block_allocator.
+         # least 6K bytes in heap when using pw_malloc:bucket_allocator.
          # The heap size required for tests should be investigated.
          "PW_BOOT_HEAP_SIZE=7K",
          "PW_BOOT_MIN_STACK_SIZE=1K",
@@ -263,8 +263,22 @@ dispatcher, which may be used to run async tasks, including with C++20
 coroutines.
 
 To use ``pw_system:async``, add a dependency on ``@pigweed//pw_system:async`` in
-Bazel. Then, from your main function, invoke :cpp:func:`pw::SystemStart` with a
-:cpp:type:`pw::channel::ByteReaderWriter` to use for IO.
+Bazel. After performing any initialization, call
+:cc:`pw::system::StartAndClobberTheStack` with a
+:cc:`pw::channel::ByteReaderWriter` to use for IO to start the RTOS scheduler.
+
+.. important::
+
+  Some RTOSes (and with FreeRTOS, with some but not all architecture ports) the
+  call to start the scheduler takes over the callers stack, and will trash any
+  values stored on it. As this could lead to hard to diagnose runtime behavior,
+  we recommend guarding against accidentally storing any registration structures
+  on the stack by performing any initialization in a function called from main
+  that then returns back to main for the
+  :cc:`pw::system::StartAndClobberTheStack` call.
+
+  This is shown in the example below, or you can open up
+  :cs:`pw_system/system_async_test.cc`.
 
 .. literalinclude:: system_async_test.cc
    :language: cpp
@@ -351,7 +365,4 @@ pw_system.benchmark_runner
 -------------
 API reference
 -------------
-.. doxygenfunction:: pw::SystemStart(channel::ByteReaderWriter&)
-.. doxygenfunction:: pw::System
-.. doxygenclass:: pw::system::AsyncCore
-   :members:
+Moved: :cc:`pw_system`

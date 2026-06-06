@@ -12,6 +12,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+use kernel::interrupt_controller::InterruptGuard;
 use kernel::scheduler;
 use kernel::sync::spinlock::SpinLock;
 use kernel_config::{CortexMKernelConfigInterface, KernelConfig, KernelConfigInterface};
@@ -21,6 +22,7 @@ use time::Clock as _;
 use crate::regs::Regs;
 
 static TICKS: SpinLock<crate::Arch, u64> = SpinLock::new(0);
+const LOG_SYSTICK: bool = false;
 const SYSTICK_RELOAD_VALUE: u32 = KernelConfig::SYS_TICK_HZ / KernelConfig::SCHEDULER_TICK_HZ;
 
 pub struct Clock {}
@@ -57,15 +59,21 @@ pub fn systick_dump() {
     let current = systick_regs.cvr.read().current();
     let reload = systick_regs.rvr.read().reload();
 
-    info!("current {} reload {}", current as u32, reload as u32);
+    info!("Current {} reload {}", current as u32, reload as u32);
 }
 
 pub fn systick_early_init() {
-    info!("starting monotonic systick\n");
+    info!("Starting monotonic SysTick timer");
 
     let mut csr = Regs::get().systick.csr;
-    // disable counter and interrupts
-    let mut csr_val = csr.read().with_enable(false).with_tickint(false);
+    // Disable counter and interrupts; explicitly use processor clock (always available)
+    // rather than external reference (implementation-defined, may not be connected on
+    // boards like AST1060).
+    let mut csr_val = csr
+        .read()
+        .with_enable(false)
+        .with_tickint(false)
+        .with_clksource(crate::regs::systick::CsrClkSource::PE);
     csr.write(csr_val);
 
     // clear current value
@@ -78,31 +86,35 @@ pub fn systick_early_init() {
     let rvr_val = rvr.read().with_reload(SYSTICK_RELOAD_VALUE - 1);
     rvr.write(rvr_val);
 
-    // enable counter and interrupts
-    csr_val = csr.read().with_enable(true).with_tickint(true);
+    // enable counter only; defer TICKINT until systick_init() after scheduler is ready
+    // to prevent SysTick IRQ from firing before scheduler initialization on ARMv7-M
+    // (ARMv7-M resets PRIMASK to 0, leaving interrupts unmasked at boot)
+    csr_val = csr.read().with_enable(true).with_tickint(false);
     csr.write(csr_val);
 }
 
 pub fn systick_init() {
     let systick_regs = Regs::get().systick;
-    let ticks_per_10ms = systick_regs.calib.read().tenms();
-    info!("ticks_per_10ms: {}", ticks_per_10ms as u32);
-    if ticks_per_10ms > 0 {
-        pw_assert::eq!(
-            (ticks_per_10ms * 100) as u64,
-            KernelConfig::SYS_TICK_HZ as u64
-        );
-    }
+    // Now that the scheduler is ready, enable SysTick interrupts.
+    // This prevents a race on ARMv7-M where SysTick could fire before
+    // the scheduler is initialized (PRIMASK resets to 0 on ARMv7-M).
+    let mut csr = systick_regs.csr;
+    let csr_val = csr.read().with_enable(true).with_tickint(true);
+    csr.write(csr_val);
 }
 
+#[arm_cortex_m_macro::interrupt]
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SysTick() {
+pub extern "C" fn SysTick(from_userspace: bool) {
+    // Manually acquire an interrupt guard as SysTick is not routed through the NVIC.
+    let guard = InterruptGuard::new(super::Arch, from_userspace);
+
     {
         let mut ticks = TICKS.lock(crate::Arch);
         *ticks += u64::from(SYSTICK_RELOAD_VALUE);
+        log_if::info_if!(LOG_SYSTICK, "SysTick {}", *ticks as u64);
     }
-    //info!("SysTick {}", *ticks as u64);
 
-    scheduler::tick(super::Arch, Clock::now());
+    let _guard = scheduler::tick(super::Arch, Clock::now(), guard);
 }

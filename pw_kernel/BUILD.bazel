@@ -17,8 +17,6 @@ load("@rules_python//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
 load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
 load("//pw_build:pw_rust_docs.bzl", "pw_rust_docs")
 
-exports_files(["rustfmt.toml"])
-
 alias(
     name = "gen_rust_project",
     actual = "@rules_rust//tools/rust_analyzer:gen_rust_project",
@@ -52,9 +50,26 @@ config_setting(
     flag_values = {":enable_tests": "True"},
 )
 
+alias(
+    name = "log_backend_basic",
+    actual = select({
+        "//pw_kernel/userspace:is_app_build_enabled": "//pw_kernel/userspace/log_backend:basic",
+        "//conditions:default": "//pw_kernel/subsys/console:pw_log_backend_basic",
+    }),
+)
+
+alias(
+    name = "log_backend_tokenized",
+    actual = select({
+        "//pw_kernel/userspace:is_app_build_enabled": "//pw_kernel/userspace/log_backend:tokenized",
+        "//conditions:default": "//pw_kernel/subsys/console:pw_log_backend_tokenized",
+    }),
+)
+
 sphinx_docs_library(
     name = "docs",
     srcs = [
+        "conventions.rst",
         "design.rst",
         "docs.rst",
         "guides.rst",
@@ -76,12 +91,14 @@ pw_rust_docs(
     # TODO: b/295227522 - Add support to `rust_docs` to automatically processs
     # crates in topological order.
     crates = [
-        "//pw_kernel/lib/pw_status",
+        "//pw_status/rust:pw_status",
         "//pw_kernel/lib/pw_assert",
         "//pw_kernel/lib/foreign_box",
         "//pw_kernel/lib/list",
+        "//pw_kernel/lib/circular_buffer",
         "//pw_kernel/lib/log_if",
         "//pw_kernel/lib/pw_cast",
+        "//pw_kernel/lib/pw_kernel_tracing",
         "//pw_kernel/lib/regs",
         "//pw_kernel/lib/time",
         "//pw_kernel/lib/unittest",
@@ -93,9 +110,6 @@ pw_rust_docs(
         "-Z",
         "unstable-options",
         "--enable-index-page",
-        # Generates kernel docs with the host arch.  To generate arch specific
-        # docs, use `//pw_kernel/kernel:docs` with the correct `--config`
-        "--cfg=feature=\"arch_host\"",
         "--cfg=feature=\"std_panic_handler\"",
     ],
     tags = ["kernel"],

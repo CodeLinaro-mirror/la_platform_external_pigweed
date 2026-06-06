@@ -21,8 +21,15 @@ option java_outer_classname = "Snapshot";
 import "pw_chrono_protos/chrono.proto";
 import "pw_cpu_exception_cortex_m_protos/cpu_state.proto";
 import "pw_log/proto/log.proto";
+import "pw_metric_proto/metric_service.proto";
 import "pw_thread_protos/thread.proto";
 import "pw_snapshot_metadata_proto/snapshot_metadata.proto";
+
+message MemoryRegion {
+  string name = 1;
+  uint64 address = 2;
+  bytes data = 3;
+}
 
 // The Snapshot proto is a list that dictates field numbers that should
 // be used when serializing proto messages into a "Snapshot" that can be
@@ -39,7 +46,7 @@ import "pw_snapshot_metadata_proto/snapshot_metadata.proto";
 //
 //     // Pigweed's snapshot doesn't support my custom RTOS, so write that to
 //     // a field number reserved for downstream projects.
-//     MyCustomRtosInfo = 22;
+//     MyCustomRtosInfo = 1032;
 //   }
 //
 // Writing both proto messages to the same proto encoder is valid because the
@@ -49,11 +56,13 @@ import "pw_snapshot_metadata_proto/snapshot_metadata.proto";
 message Snapshot {
   repeated pw.log.LogEntry logs = 1;
 
+  repeated pw.metric.proto.Metric metrics = 2;
+
   // RESERVED FOR PIGWEED. These field numbers are reserved strictly for things
   // that are very generally useful and high in count. Downstream projects may
   // NOT write to these fields.
   // Encodes to a single byte of tag overhead.
-  reserved 2 to 7;
+  reserved 3 to 7;
 
   // RESERVED FOR USERS. These field numbers should be used for writing
   // project-specific proto messages that repeat in high quantity to reduce
@@ -87,9 +96,12 @@ message Snapshot {
   // clock value.
   repeated pw.chrono.TimePoint timestamps = 22;
 
+  // Arbitrary regions of memory.
+  repeated MemoryRegion memory_regions = 23;
+
   // RESERVED FOR PIGWEED. Downstream projects may NOT write to these fields.
   // Encodes to two bytes of tag overhead.
-  reserved 23 to 1031;
+  reserved 24 to 1031;
 
   // RESERVED FOR USERS. Encodes to two or more bytes of tag overhead.
   reserved 1032 to max;

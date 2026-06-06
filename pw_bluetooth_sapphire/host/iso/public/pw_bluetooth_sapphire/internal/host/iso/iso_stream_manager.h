@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "pw_async/dispatcher.h"
 #include "pw_bluetooth_sapphire/internal/host/common/weak_self.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
 #include "pw_bluetooth_sapphire/internal/host/iso/iso_common.h"
@@ -25,17 +26,60 @@ namespace bt::iso {
 
 // Responsible for owning and managing IsoStream objects associated with a
 // single LE connection.
-// When operating as a Central, establishes an outgoing streams. When operating
-// as a Peripheral, processes incoming stream requests .
-class IsoStreamManager final {
+// When operating as a Central, establishes outgoing streams. When operating
+// as a Peripheral, processes incoming stream requests.
+class IsoStreamManager final : public CigStreamCreator {
  public:
-  explicit IsoStreamManager(
+  static std::unique_ptr<IsoStreamManager> CreatePeripheral(
       hci_spec::ConnectionHandle handle,
       hci::Transport::WeakPtr hci,
-      pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider,
-      pw::chrono::VirtualSystemClock& clock);
-  ~IsoStreamManager();
+      pw::async::Dispatcher& dispatcher,
+      pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider) {
+    return std::unique_ptr<IsoStreamManager>(
+        new IsoStreamManager(Connection::Peripheral(handle),
+                             std::move(hci),
+                             dispatcher,
+                             wake_lease_provider));
+  }
 
+  static std::unique_ptr<IsoStreamManager> CreateCentral(
+      hci::Transport::WeakPtr hci,
+      pw::async::Dispatcher& dispatcher,
+      pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider) {
+    return std::unique_ptr<IsoStreamManager>(
+        new IsoStreamManager(Connection::Central(),
+                             std::move(hci),
+                             dispatcher,
+                             wake_lease_provider));
+  }
+
+  ~IsoStreamManager() override;
+
+ private:
+  class Connection {
+   public:
+    static Connection Central() { return Connection(std::nullopt); }
+    static Connection Peripheral(hci_spec::ConnectionHandle handle) {
+      return Connection(handle);
+    }
+
+    bool is_peripheral() const { return handle_.has_value(); }
+    bool is_central() const { return !handle_.has_value(); }
+    hci_spec::ConnectionHandle handle() const;
+
+   private:
+    explicit Connection(std::optional<hci_spec::ConnectionHandle> handle)
+        : handle_(handle) {}
+    std::optional<hci_spec::ConnectionHandle> handle_;
+  };
+
+  explicit IsoStreamManager(
+      Connection conn,
+      hci::Transport::WeakPtr hci,
+      pw::async::Dispatcher& dispatcher,
+      pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider);
+
+ public:
   // Start waiting on an incoming request to create an Isochronous channel for
   // the specified CIG/CIS |id|. If we are already waiting on |id|, or if a
   // stream has already been established with the given |id|, returns
@@ -44,6 +88,16 @@ class IsoStreamManager final {
   // of establishing a channel and on success the associated channel parameters.
   [[nodiscard]] AcceptCisStatus AcceptCis(CigCisIdentifier id,
                                           CisEstablishedCallback cb);
+
+  // Create an isochronous stream configuration as a Central. This creates the
+  // IsoStream object for stream bookkeeping, but does not issue any HCI
+  // commands, which will be done by IsoGroup, thus this only represents the CIS
+  // configuration stored in a CIG.
+  IsoStream::WeakPtr CreateCisConfiguration(
+      CigCisIdentifier id,
+      hci_spec::ConnectionHandle cis_handle,
+      CisEstablishedCallback on_established_cb,
+      pw::Callback<void()> on_closed_cb) override;
 
   // Indicates if we are currently waiting on a connection for the specified
   // CIG/CIS combination
@@ -66,7 +120,7 @@ class IsoStreamManager final {
   void RejectCisRequest(
       const pw::bluetooth::emboss::LECISRequestSubeventView& event_view);
 
-  hci_spec::ConnectionHandle acl_handle_;
+  Connection conn_;
 
   // LE event handler for incoming CIS requests
   hci::CommandChannel::EventHandlerId cis_request_handler_;
@@ -74,6 +128,8 @@ class IsoStreamManager final {
   hci::CommandChannel::WeakPtr cmd_;
 
   hci::Transport::WeakPtr hci_;
+
+  pw::async::Dispatcher& dispatcher_;
 
   pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider_;
 
@@ -84,8 +140,6 @@ class IsoStreamManager final {
 
   // All of the allocated streams.
   std::unordered_map<CigCisIdentifier, std::unique_ptr<IsoStream>> streams_;
-
-  pw::chrono::VirtualSystemClock& clock_;
 
   WeakSelf<IsoStreamManager> weak_self_;
 

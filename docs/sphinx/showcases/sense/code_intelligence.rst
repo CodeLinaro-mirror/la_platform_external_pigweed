@@ -35,39 +35,42 @@ used in your project.
       #. Start typing ``Pigweed: Select Code Analysis Target`` and press
          :kbd:`Enter` to start executing that command.
 
-         .. figure:: https://storage.googleapis.com/pigweed-media/sense/20240802/target.png
+         .. figure:: https://www.gstatic.com/pigweed/sense/20240802/target.png
 
          .. tip::
 
             You can also select code analysis targets from the bottom-left
             of your VS Code GUI, in the status bar. In the next image,
-            the mouse cursor (bottom-left of image) is hovering over the GUI element
-            for selecting code analysis targets.
+            the mouse cursor (bottom-left of image) is hovering over the GUI
+            element for selecting code analysis targets.
 
-            .. figure:: https://storage.googleapis.com/pigweed-media/sense/20240802/select_target_status_bar.png
+            .. figure:: https://www.gstatic.com/pigweed/sense/20240802/select_target_status_bar.png
 
       #. Select the ``rp2040`` option.
 
          The code intelligence is now set up to help you with physical Pico 1
          programming. The RP2040 is the microprocessor that powers the Pico 1.
-         If you had selected the other option, ``host_simulator``,
+         If you had selected the ``host_simulator`` option,
          the code intelligence would be set up to help with programming the
          simulated app that you will run on your development host later.
-         Code intelligence for the Pico 2 (``rp2350``) isn't supported yet.
          ``rp2040`` represents one platform, ``host_simulator`` another.
 
-         We will verify the platform-specific code intelligence now by making sure
-         that :ref:`module-pw_log` invocations resolve to different backends. This
-         will make more sense after you do the hands-on demonstration.
+         We will verify the platform-specific code intelligence now by making
+         sure that :ref:`module-pw_log` invocations resolve to different
+         backends.
+
+         .. note::
+
+            Code intelligence for the Pico 2 (``rp2350``) isn't supported yet.
 
       #. Open ``//apps/blinky/main.cc``.
 
-         .. figure:: https://storage.googleapis.com/pigweed-media/sense/blinky_main_v1.png
+         .. figure:: https://www.gstatic.com/pigweed/sense/blinky_main_v1.png
 
       #. Right-click the ``PW_LOG_INFO()`` invocation and select
          **Go to Definition**.
 
-         .. figure:: https://storage.googleapis.com/pigweed-media/sense/20240802/go_to_definition.png
+         .. figure:: https://www.gstatic.com/pigweed/sense/20240802/go_to_definition.png
             :alt: Selecting "Go to Definition" after right-clicking PW_LOG_INFO()
 
          This should take you to a file called ``log.h`` Your cursor should be
@@ -77,14 +80,14 @@ used in your project.
             :emphasize-lines: 2
 
             #ifndef PW_LOG_INFO
-            #define PW_LOG_INFO(...) \  // Your cursor should be on this line.
+            #define PW_LOG_INFO(...) /* Your cursor should be on this line. */ \
               PW_LOG(PW_LOG_LEVEL_INFO, PW_LOG_MODULE_NAME, PW_LOG_FLAGS, __VA_ARGS__)
             #endif  // PW_LOG_INFO
 
       #. Right-click the ``PW_LOG()`` invocation (on the line below your cursor)
          and select **Go to Definition** again.
 
-         Your cursor should jump to the line that defines ``PW_LOG``:
+         Your cursor should jump to the line that defines :cc:`PW_LOG`:
 
          .. code-block:: c++
             :emphasize-lines: 2
@@ -106,12 +109,12 @@ used in your project.
 
          .. code-block: c++
 
-            #define PW_HANDLE_LOG PW_LOG_TOKENIZED_TO_GLOBAL_HANDLER_WITH_PAYLOAD
+            #define PW_HANDLE_LOG PW_LOG_TOKENIZED_TO_GLOBAL_HANDLER_WITH_METADATA
 
       #. Open the Command Palette, switch your target to ``host_simulator``,
          and then repeat this workflow again, starting from the ``PW_LOG_INFO``
-         invocation in ``//apps/blinky/main.cc``. You should see the definitions finally
-         resolve to a :ref:`module-pw_log_string` backend header.
+         invocation in ``//apps/blinky/main.cc``. You should see the definitions
+         finally resolve to a :ref:`module-pw_log_string` backend header.
 
    .. tab-item:: CLI
       :sync: cli
@@ -130,9 +133,10 @@ the process a second time with the ``host_simulator`` platform you
 ended on a header in a different module, ``pw_log_string``. This proves
 that intelligent code navigation is working. The ``pw_log`` API is a
 :ref:`facade <docs-facades>`. It's implementation is swapped out during
-compilation depending on what platform you're building for. The ``rp2040``
-platform has been set up to use the ``pw_log_tokenized`` implementation, whereas
-the ``host_simulator`` platform uses the ``pw_log_string`` implementation.
+compilation depending on what platform you're building for. The
+``rp2040`` platform has been set up to use the ``pw_log_tokenized``
+implementation, whereas the ``host_simulator`` platform uses the ``pw_log_string``
+implementation.
 
 Here's a diagram summary of how the intelligent code navigation resolved to
 different files depending on the code analysis target you selected:

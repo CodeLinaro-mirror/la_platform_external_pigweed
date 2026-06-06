@@ -21,34 +21,41 @@
 
 namespace bt::iso {
 
+hci_spec::ConnectionHandle IsoStreamManager::Connection::handle() const {
+  PW_CHECK(is_peripheral());
+  return *handle_;
+}
+
 IsoStreamManager::IsoStreamManager(
-    hci_spec::ConnectionHandle handle,
+    Connection conn,
     hci::Transport::WeakPtr hci,
-    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider,
-    pw::chrono::VirtualSystemClock& clock)
-    : acl_handle_(handle),
+    pw::async::Dispatcher& dispatcher,
+    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider)
+    : conn_(conn),
       hci_(std::move(hci)),
+      dispatcher_(dispatcher),
       wake_lease_provider_(wake_lease_provider),
-      clock_(clock),
       weak_self_(this) {
   PW_CHECK(hci_.is_alive());
   cmd_ = hci_->command_channel()->AsWeakPtr();
   PW_CHECK(cmd_.is_alive());
 
   auto weak_self = GetWeakPtr();
-  cis_request_handler_ = cmd_->AddLEMetaEventHandler(
-      hci_spec::kLECISRequestSubeventCode,
-      [self = weak_self](const hci::EventPacket& event) {
-        if (!self.is_alive()) {
-          return hci::CommandChannel::EventCallbackResult::kRemove;
-        }
-        self->OnCisRequest(event);
-        return hci::CommandChannel::EventCallbackResult::kContinue;
-      });
+  if (conn_.is_peripheral()) {
+    cis_request_handler_ = cmd_->AddLEMetaEventHandler(
+        hci_spec::kLECISRequestSubeventCode,
+        [self = weak_self](const hci::EventPacket& event) {
+          if (!self.is_alive()) {
+            return hci::CommandChannel::EventCallbackResult::kRemove;
+          }
+          self->OnCisRequest(event);
+          return hci::CommandChannel::EventCallbackResult::kContinue;
+        });
+  }
 }
 
 IsoStreamManager::~IsoStreamManager() {
-  if (cmd_.is_alive()) {
+  if (cmd_.is_alive() && conn_.is_peripheral()) {
     cmd_->RemoveEventHandler(cis_request_handler_);
   }
   if (hci_.is_alive()) {
@@ -75,6 +82,10 @@ AcceptCisStatus IsoStreamManager::AcceptCis(CigCisIdentifier id,
          id.cig_id(),
          id.cis_id());
 
+  if (conn_.is_central()) {
+    return AcceptCisStatus::kNotPeripheral;
+  }
+
   if (accept_handlers_.count(id) != 0) {
     return AcceptCisStatus::kAlreadyExists;
   }
@@ -87,8 +98,27 @@ AcceptCisStatus IsoStreamManager::AcceptCis(CigCisIdentifier id,
   return AcceptCisStatus::kSuccess;
 }
 
+IsoStream::WeakPtr IsoStreamManager::CreateCisConfiguration(
+    CigCisIdentifier id,
+    hci_spec::ConnectionHandle cis_handle,
+    CisEstablishedCallback on_established_cb,
+    pw::Callback<void()> on_closed_cb) {
+  auto cis = IsoStream::Create(id.cig_id(),
+                               id.cis_id(),
+                               cis_handle,
+                               hci_,
+                               dispatcher_,
+                               std::move(on_established_cb),
+                               std::move(on_closed_cb),
+                               wake_lease_provider_);
+  auto result = cis->GetWeakPtr();
+  streams_.emplace(id, std::move(cis));
+  return result;
+}
+
 void IsoStreamManager::OnCisRequest(const hci::EventPacket& event) {
   PW_CHECK(event.event_code() == hci_spec::kLEMetaEventCode);
+  PW_CHECK(conn_.is_peripheral());
 
   auto event_view =
       event.view<pw::bluetooth::emboss::LECISRequestSubeventView>();
@@ -109,12 +139,12 @@ void IsoStreamManager::OnCisRequest(const hci::EventPacket& event) {
          cis_id);
 
   // Ignore any requests that are not intended for this connection.
-  if (request_handle != acl_handle_) {
+  if (request_handle != conn_.handle()) {
     bt_log(DEBUG,
            "iso",
            "ignoring incoming stream request for handle 0x%x (ours: 0x%x)",
            request_handle,
-           acl_handle_);
+           conn_.handle());
     return;
   }
 
@@ -168,10 +198,10 @@ void IsoStreamManager::AcceptCisRequest(
                                    cis_id,
                                    cis_handle,
                                    hci_,
+                                   dispatcher_,
                                    std::move(cb),
                                    on_closed_cb,
-                                   wake_lease_provider_,
-                                   clock_);
+                                   wake_lease_provider_);
 
   auto command = hci::CommandPacket::New<
       pw::bluetooth::emboss::LEAcceptCISRequestCommandWriter>(
@@ -199,7 +229,7 @@ void IsoStreamManager::AcceptCisRequest(
                                          self->streams_[id]->GetWeakPtr());
   };
 
-  cmd_->SendCommand(std::move(command), cmd_complete_cb);
+  cmd_->SendCommand(std::move(command), cmd_complete_cb).IgnoreError();
 }
 
 void IsoStreamManager::RejectCisRequest(
@@ -222,7 +252,8 @@ void IsoStreamManager::RejectCisRequest(
                                    "bt-iso",
                                    "reject CIS request failed for handle %#x",
                                    cis_handle);
-                    });
+                    })
+      .IgnoreError();
 }
 
 }  // namespace bt::iso

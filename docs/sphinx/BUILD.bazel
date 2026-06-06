@@ -17,53 +17,64 @@ load("@rules_python//sphinxdocs:sphinx.bzl", "sphinx_build_binary", "sphinx_docs
 load("@rules_python//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
 load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
 
-package(default_visibility = ["//visibility:public"])
-
 licenses(["notice"])
 
-exports_files([
-    "module_metadata.json",
-    "module_metadata_schema.json",
-])
+package(default_visibility = ["//docs:__subpackages__"])
 
 sphinx_docs_library(
-    # TODO: https://pwbug.dev/377679855 - Rename this to "docs" after merging.
-    name = "not_prefixed",
+    name = "extensions",
     srcs = [
         "_extensions/bug.py",
+        "_extensions/cs.py",
         "_extensions/kconfig.py",
         "_extensions/module_metadata.py",
         "_extensions/modules_index.py",
         "_extensions/pigweed_live.py",
-        "_extensions/pw_status_codes.py",
         "_extensions/seed_metadata.py",
         "_extensions/sitemap.py",
-        "bazel_compatibility.rst",
-        "build_system.rst",
-        "changelog.rst",
+    ],
+    target_compatible_with = incompatible_with_mcu(),
+    visibility = ["//visibility:private"],
+)
+
+sphinx_docs_library(
+    name = "static",
+    srcs = [
+        "_static/css/pigweed.css",
+        "_static/js/pigweed.js",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+copy_directory(
+    name = "rust_files",
+    src = "//pw_rust:docs_dir",
+    out = "rustdoc",
+    visibility = ["//visibility:private"],
+)
+
+sphinx_docs_library(
+    name = "rust",
+    srcs = [":rust_files"],
+    prefix = "rustdoc/",
+    target_compatible_with = incompatible_with_mcu(),
+    visibility = ["//visibility:private"],
+)
+
+sphinx_docs_library(
+    name = "content",
+    srcs = [
+        "api/index.rst",
         "index.rst",
         "module_metadata.json",
         "module_metadata_schema.json",
         "modules.rst",
-        "python_build.rst",
         "redirects.json",
         # TODO: b/388905812 - Delete this file.
         "size_report_notice",
         "targets.rst",
         "third_party_support.rst",
         "toolchain.rst",
-    ],
-    target_compatible_with = incompatible_with_mcu(),
-)
-
-# TODO: https://pwbug.dev/377679855 - Merge this into "not_prefixed"
-# (which will be renamed to "docs" after the merge).
-sphinx_docs_library(
-    name = "prefixed",
-    srcs = [
-        "_static/css/pigweed.css",
-        "_static/js/changelog.js",
-        "_static/js/pigweed.js",
         "blog/01-kudzu.rst",
         "blog/02-bazel-feature-flags.rst",
         "blog/03-pigweed-sdk.rst",
@@ -72,8 +83,26 @@ sphinx_docs_library(
         "blog/06-better-cpp-toolchains.rst",
         "blog/07-bazelcon-2024.rst",
         "blog/08-bazel-docgen.rst",
+        "blog/09-bazel-relative-toolchain-paths.rst",
         "blog/index.rst",
         "blog/rss.xml",
+        "build/bazel/compatibility.rst",
+        "build/bazel/index.rst",
+        "build/bazel/install.rst",
+        "build/bazel/integration/index.rst",
+        "build/bazel/integration/modules.rst",
+        "build/bazel/integration/setup.rst",
+        "build/bazel/dependencies.rst",
+        "build/bazel/mcu-setup.rst",
+        "build/bazel/quickstart.rst",
+        "build/index.rst",
+        "build/cmake/index.rst",
+        "build/cmake/integration/index.rst",
+        "build/cmake/integration/modules.rst",
+        "build/cmake/integration/setup.rst",
+        "build/gn/index.rst",
+        "build/gn/python.rst",
+        "build/overview.rst",
         "code_of_conduct.rst",
         "code_reviews.rst",
         "community/index.rst",
@@ -91,14 +120,9 @@ sphinx_docs_library(
         "facades.rst",
         "faq.rst",
         "get_started/analysis.rst",
-        "get_started/bazel.rst",
-        "get_started/bazel_integration/index.rst",
-        "get_started/bazel_integration/modules.rst",
-        "get_started/bazel_integration/setup.rst",
         "get_started/first_time_setup.rst",
         "get_started/github_actions.rst",
         "get_started/index.rst",
-        "get_started/install_bazel.rst",
         "get_started/zephyr.rst",
         "glossary.rst",
         "infra/bazel_lockfile.rst",
@@ -144,103 +168,17 @@ sphinx_docs_library(
         "style/rest.rst",
         "style/writing.rst",
         "style_guide.rst",
-    ],
-    target_compatible_with = incompatible_with_mcu(),
-)
-
-copy_directory(
-    name = "rust_files",
-    src = "//pw_rust:docs_dir",
-    out = "rustdoc",
-)
-
-sphinx_docs_library(
-    name = "rust",
-    srcs = [":rust_files"],
-    prefix = "rustdoc/",
-    target_compatible_with = incompatible_with_mcu(),
-)
-
-sphinx_build_binary(
-    name = "sphinx_build",
-    tags = ["manual"],
-    target_compatible_with = incompatible_with_mcu(),
-    deps = [
-        "//pw_build/py:pigweed_build",
-        "//pw_build/py:pw_build",
-        "//pw_build/py:pw_project_builder",
-        "//pw_console/py:pw_console",
-        "//pw_containers/py:inline_var_len_entry_queue",
-        "//pw_docgen/py:pw_docgen",
-        "//pw_emu/py:pw_emu",
-        "//pw_env_setup/py:pw_env_setup",
-        "//pw_env_setup/py:pw_env_setup_private",
-        "//pw_hdlc/py:pw_hdlc",
-        "//pw_ide/py:pw_ide",
-        "//pw_log/py:pw_log",
-        "//pw_log_rpc/py:pw_log_rpc",
-        "//pw_presubmit/py:pw_presubmit",
-        "//pw_protobuf_compiler/py:pw_protobuf_compiler",
-        "//pw_rpc/py:pw_rpc_benchmark",
-        "//pw_status/py:pw_status",
-        "//pw_system/py:device_sim",
-        "//pw_system/py:pw_system_benchmark_runner",
-        "//pw_system/py:pw_system_console",
-        "//pw_system/py:pw_system_lib",
-        "//pw_tokenizer/py:pw_tokenizer",
-        "//pw_transfer/py:pw_transfer",
-        "//pw_unit_test/py:pw_unit_test",
-        "//pw_watch/py:pw_watch",
-        "//pw_watch/py:watch",
-        "@pigweed_python_packages//breathe",
-        "@pigweed_python_packages//jsonschema",
-        "@pigweed_python_packages//kconfiglib",
-        "@pigweed_python_packages//pydata_sphinx_theme",
-        "@pigweed_python_packages//pytz",
-        "@pigweed_python_packages//sphinx",
-        "@pigweed_python_packages//sphinx_argparse",
-        "@pigweed_python_packages//sphinx_copybutton",
-        "@pigweed_python_packages//sphinx_design",
-        "@pigweed_python_packages//sphinx_reredirects",
-        "@pigweed_python_packages//sphinxcontrib_doxylink",
-        "@pigweed_python_packages//sphinxcontrib_mermaid",
-        "@rules_python//python/runfiles",
-    ],
-)
-
-# Use Sphinx to build the main pigweed.dev website.
-#
-# The main `docs` target must output a directory containing the fully
-# built pigweed.dev website. It must output a directory, not an archive,
-# because our deploy code expects a directory when it uploads the website
-# code and assets to our CDN.
-sphinx_docs(
-    name = "docs",
-    config = "conf.py",
-    extra_opts = [
-        "--silent",
-        "--fail-on-warning",
-        "--jobs",
-        "16",
-    ],
-    formats = [
-        "html",
-    ],
-    sphinx = ":sphinx_build",
-    strip_prefix = "docs/sphinx/",
-    tags = ["manual"],
-    target_compatible_with = incompatible_with_mcu(),
-    deps = [
-        ":not_prefixed",
-        ":prefixed",
-        ":rust",
-        "//:docs",
+        "testing/cpp_type_equivalence_classes.rst",
+        "testing/index.rst",
+        "//:extra_docs_inputs",
         "//docker:docs",
-        "//docs/doxygen:html",
-        "//docs/doxygen:xml",
+        "//docs/doxygen:docs",
+        "//docs/sphinx/changelog:docs",
         "//kudzu:docs",
+        # start (sentinel for pw module create)
         "//pw_alignment:docs",
         "//pw_allocator:docs",
+        "//pw_allocator_zephyr:docs",
         "//pw_analog:docs",
         "//pw_android_toolchain:docs",
         "//pw_arduino_build:docs",
@@ -253,8 +191,6 @@ sphinx_docs(
         "//pw_assert_zephyr:docs",
         "//pw_async:docs",
         "//pw_async2:docs",
-        "//pw_async2_basic:docs",
-        "//pw_async2_epoll:docs",
         "//pw_async_basic:docs",
         "//pw_async_fuchsia:docs",
         "//pw_atomic:docs",
@@ -307,7 +243,9 @@ sphinx_docs(
         "//pw_doctor:docs",
         "//pw_elf:docs",
         "//pw_emu:docs",
+        "//pw_enum:docs",
         "//pw_env_setup:docs",
+        "//pw_env_setup/bazel/cipd:docs",
         "//pw_env_setup_zephyr:docs",
         "//pw_file:docs",
         "//pw_flatbuffers:docs",
@@ -345,8 +283,8 @@ sphinx_docs(
         "//pw_malloc:docs",
         "//pw_malloc_freelist:docs",
         "//pw_malloc_freertos:docs",
+        "//pw_memory:docs",
         "//pw_metric:docs",
-        "//pw_minimal_cpp_stdlib:docs",
         "//pw_module:docs",
         "//pw_multibuf:docs",
         "//pw_multisink:docs",
@@ -375,10 +313,10 @@ sphinx_docs(
         "//pw_spi_linux:docs",
         "//pw_spi_mcuxpresso:docs",
         "//pw_spi_rp2040:docs",
+        "//pw_spi_zephyr:docs",
         "//pw_status:docs",
         "//pw_stm32cube_build:docs",
         "//pw_stream:docs",
-        "//pw_stream_shmem_mcuxpresso:docs",
         "//pw_stream_uart_linux:docs",
         "//pw_stream_uart_mcuxpresso:docs",
         "//pw_string:docs",
@@ -425,8 +363,100 @@ sphinx_docs(
         "//pw_watch:docs",
         "//pw_web:docs",
         "//pw_work_queue:docs",
+        # end (sentinel for pw module create)
         "//seed:docs",
         "//targets:docs",
         "//third_party:docs",
+    ],
+    target_compatible_with = incompatible_with_mcu(),
+    visibility = ["//visibility:private"],
+)
+
+sphinx_build_binary(
+    name = "sphinx_build",
+    tags = ["manual"],
+    target_compatible_with = incompatible_with_mcu(),
+    visibility = ["//visibility:private"],
+    deps = [
+        "//pw_build/py:pigweed_build",
+        "//pw_build/py:pw_build",
+        "//pw_build/py:pw_project_builder",
+        "//pw_bytes/py:pw_bytes",
+        "//pw_console/py:pw_console",
+        "//pw_containers/py:inline_var_len_entry_queue",
+        "//pw_docgen/py:pw_docgen",
+        "//pw_emu/py:pw_emu",
+        "//pw_env_setup/py:pw_env_setup",
+        "//pw_env_setup/py:pw_env_setup_private",
+        "//pw_hdlc/py:pw_hdlc",
+        "//pw_ide/py:pw_ide",
+        "//pw_log/py:pw_log",
+        "//pw_log_rpc/py:pw_log_rpc",
+        "//pw_presubmit/py:pw_presubmit",
+        "//pw_protobuf_compiler/py:pw_protobuf_compiler",
+        "//pw_rpc/py:pw_rpc_benchmark",
+        "//pw_status/py:pw_status",
+        "//pw_system/py:device_sim",
+        "//pw_system/py:pw_system_benchmark_runner",
+        "//pw_system/py:pw_system_console",
+        "//pw_system/py:pw_system_lib",
+        "//pw_tokenizer/py:pw_tokenizer",
+        "//pw_transfer/py:pw_transfer",
+        "//pw_unit_test/py:pw_unit_test",
+        "//pw_watch/py:pw_watch",
+        "//pw_watch/py:watch",
+        "@pigweed_doxylink",
+        "@pigweed_python_packages//jsonschema",
+        "@pigweed_python_packages//kconfiglib",
+        "@pigweed_python_packages//pydata_sphinx_theme",
+        "@pigweed_python_packages//pytz",
+        "@pigweed_python_packages//sphinx",
+        "@pigweed_python_packages//sphinx_argparse",
+        "@pigweed_python_packages//sphinx_copybutton",
+        "@pigweed_python_packages//sphinx_design",
+        "@pigweed_python_packages//sphinx_reredirects",
+        "@pigweed_python_packages//sphinxcontrib_mermaid",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Use Sphinx to build the main pigweed.dev website.
+#
+# The main `docs` target must output a directory containing the fully
+# built pigweed.dev website. It must output a directory, not an archive,
+# because our deploy code expects a directory when it uploads the website
+# code and assets to our CDN.
+sphinx_docs(
+    name = "docs",
+    # Persistent worker dramatically speeds up iterative docs builds. Tradeoff
+    # is that the docs build becomes non-hermetic. If Sphinx is failing at
+    # `Ignored unreadable document` it means you're having non-hermetic caching
+    # issues. Set `allow_persistent_workers` to `False`, re-run the docs build
+    # (this one will be longer because it's a hermetic build), and then set it
+    # back to `True` to get faster iterative builds.
+    # https://github.com/bazel-contrib/rules_python/pull/2938
+    allow_persistent_workers = True,
+    config = "conf.py",
+    extra_opts = [
+        "--silent",
+        "--fail-on-warning",
+        "--jobs",
+        "16",
+    ],
+    formats = [
+        "html",
+    ],
+    sphinx = ":sphinx_build",
+    strip_prefix = "docs/sphinx/",
+    tags = ["manual"],
+    target_compatible_with = incompatible_with_mcu(),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":content",
+        ":extensions",
+        ":rust",
+        ":static",
+        "//docs/doxygen:html",
+        "//docs/doxygen:xml",
     ],
 )

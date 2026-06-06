@@ -12,18 +12,16 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-load("@rules_python//python:defs.bzl", "py_library")
-load("//pw_build:python.bzl", "pw_py_binary", "pw_py_test")
+load("//pw_build:python.bzl", "pw_py_binary", "pw_py_library", "pw_py_test")
 
 package(default_visibility = ["//visibility:public"])
 
 licenses(["notice"])
 
-py_library(
-    name = "pw_cli",
+pw_py_library(
+    name = "py",
     srcs = [
         "pw_cli/__init__.py",
-        "pw_cli/__main__.py",
         "pw_cli/aliases.py",
         "pw_cli/allowed_caller.py",
         "pw_cli/argument_types.py",
@@ -37,14 +35,10 @@ py_library(
         "pw_cli/envparse.py",
         "pw_cli/file_filter.py",
         "pw_cli/git_repo.py",
-        "pw_cli/interactive_prompts.py",
         "pw_cli/log.py",
-        "pw_cli/multitool.py",
         "pw_cli/pigweed_aliases.py",
         "pw_cli/plugins.py",
         "pw_cli/plural.py",
-        "pw_cli/process.py",
-        "pw_cli/pw_command_plugins.py",
         "pw_cli/requires.py",
         "pw_cli/shell_completion/__init__.py",
         "pw_cli/shell_completion/fish/__init__.py",
@@ -55,10 +49,68 @@ py_library(
         "pw_cli/tool_runner.py",
     ],
     imports = ["."],
+)
+
+pw_py_library(
+    name = "interactive_prompts",
+    srcs = ["pw_cli/interactive_prompts.py"],
+    imports = ["."],
     deps = [
-        "//pw_cli_analytics/py:pw_cli_analytics",
+        ":py",
         "@pigweed_python_packages//prompt_toolkit",
+    ],
+)
+
+pw_py_library(
+    name = "process",
+    srcs = ["pw_cli/process.py"],
+    imports = ["."],
+    deps = [
+        ":py",
         "@pigweed_python_packages//psutil",
+    ],
+)
+
+pw_py_library(
+    name = "multitool",
+    srcs = ["pw_cli/multitool.py"],
+    imports = ["."],
+    deps = [
+        ":py",
+        "//pw_cli_analytics/py:pw_cli_analytics",
+    ],
+)
+
+pw_py_library(
+    name = "pw_command_plugins",
+    srcs = ["pw_cli/pw_command_plugins.py"],
+    imports = ["."],
+    deps = [
+        ":py",
+        "//pw_env_setup/py:pw_env_setup",
+    ],
+)
+
+pw_py_library(
+    name = "cli",
+    srcs = ["pw_cli/__main__.py"],
+    imports = ["."],
+    deps = [
+        ":multitool",
+        ":pw_command_plugins",
+        ":py",
+    ],
+)
+
+# Maintain pw_cli for backwards compatibility.
+pw_py_library(
+    name = "pw_cli",
+    deps = [
+        ":interactive_prompts",
+        ":multitool",
+        ":process",
+        ":pw_command_plugins",
+        ":py",
     ],
 )
 
@@ -68,7 +120,18 @@ pw_py_binary(
         "pw_cli/log.py",
     ],
     deps = [
-        ":pw_cli",
+        ":py",
+    ],
+)
+
+pw_py_test(
+    name = "argument_types_test",
+    size = "small",
+    srcs = [
+        "argument_types_test.py",
+    ],
+    deps = [
+        ":py",
     ],
 )
 
@@ -79,7 +142,7 @@ pw_py_test(
         "collect_files_test.py",
     ],
     deps = [
-        ":pw_cli",
+        ":py",
         "@pigweed_python_packages//pyfakefs",
     ],
 )
@@ -91,7 +154,7 @@ pw_py_test(
         "envparse_test.py",
     ],
     deps = [
-        ":pw_cli",
+        ":py",
     ],
 )
 
@@ -102,7 +165,7 @@ pw_py_test(
         "file_filter_test.py",
     ],
     deps = [
-        ":pw_cli",
+        ":py",
     ],
 )
 
@@ -113,7 +176,7 @@ pw_py_test(
         "git_repo_test.py",
     ],
     deps = [
-        ":pw_cli",
+        ":py",
         "@pigweed_python_packages//pyfakefs",
     ],
 )
@@ -125,7 +188,7 @@ pw_py_test(
         "plugins_test.py",
     ],
     deps = [
-        ":pw_cli",
+        ":py",
     ],
 )
 
@@ -136,7 +199,7 @@ pw_py_test(
         "plural_test.py",
     ],
     deps = [
-        ":pw_cli",
+        ":py",
     ],
 )
 
@@ -147,18 +210,21 @@ pw_py_test(
         "tool_runner_test.py",
     ],
     deps = [
-        ":pw_cli",
+        ":py",
     ],
 )
 
 pw_py_test(
     name = "decorators_test",
     srcs = ["decorators_test.py"],
-    deps = [":pw_cli"],
+    deps = [":py"],
 )
 
 pw_py_test(
     name = "process_integration_test",
     srcs = ["process_integration_test.py"],
-    deps = [":pw_cli"],
+    deps = [
+        ":process",
+        ":py",
+    ],
 )

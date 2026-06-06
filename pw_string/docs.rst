@@ -11,7 +11,7 @@ pw_string
    - **Safe**: Never worry about buffer overruns or undefined behavior.
 
    *Pick three!* If you know how to use ``std::string``, just use
-   :cpp:type:`pw::InlineString` in the same way:
+   :cc:`pw::InlineString` in the same way:
 
    .. Note for docs maintainers: the next code example could be built
    .. but is difficult to test because it generates a runtime crash.
@@ -28,9 +28,9 @@ pw_string
       my_string.append('!', 8);
       // Foiled by a crash! No mysterious bugs or undefined behavior.
 
-   Need to build up a string? :cpp:type:`pw::StringBuilder` works like
+   Need to build up a string? :cc:`pw::StringBuilder` works like
    ``std::ostringstream``, but with most of the efficiency and memory benefits
-   of :cpp:type:`pw::InlineString`:
+   of :cc:`pw::InlineString`:
 
    .. DOCSTAG: [contributing-docs-examples]
 
@@ -80,7 +80,7 @@ meets your needs.
 
 .. tip::
    ``pw_string`` works just as well on larger embedded platforms and host
-   systems. Using ``pw_string`` even when you could get away with ``std:string``
+   systems. Using ``pw_string`` even when you could get away with ``std::string``
    gives you the flexibility to move to smaller platforms later with much less
    rework.
 
@@ -89,7 +89,6 @@ meets your needs.
    :maxdepth: 1
 
    guide
-   api
    design
    code_size
 
@@ -103,11 +102,11 @@ meets your needs.
       Integrate pw_string into your project and learn common use cases
 
    .. grid-item-card:: :octicon:`code-square` API Reference
-      :link: module-pw_string-api
-      :link-type: ref
+      :link: ../api/cc/group__pw__string.html
+      :link-type: url
       :class-item: sales-pitch-cta-secondary
 
-      Detailed description of the pw_string's classes and methods
+      Detailed description of pw_string's classes and methods
 
 .. grid:: 2
 

@@ -18,8 +18,6 @@ import os
 import sys
 from typing import TextIO
 
-import pw_cli.env
-
 
 def _make_color(*codes):
     # Apply all the requested ANSI color codes. Note that this is unbalanced
@@ -47,11 +45,13 @@ class _Color:
         self.blue = _make_color(34, 1)
         self.cyan = _make_color(36, 1)
         self.magenta = _make_color(35, 1)
+        self.gray = _make_color(90, 1)
         self.bold_magenta = _make_color(30, 45)
         self.bold_white = _make_color(37, 1)
         self.black_on_white = _make_color(30, 47)  # black fg white bg
         self.black_on_green = _make_color(30, 42)  # black fg green bg
         self.black_on_red = _make_color(30, 41)  # black fg red bg
+        self.black_on_cyan = _make_color(30, 46)  # black fg cyan bg
 
 
 class _NoColor:
@@ -62,11 +62,10 @@ class _NoColor:
 
 
 def is_enabled(on_output: TextIO | None = None):
-    env = pw_cli.env.pigweed_environment()
-    # Checking if PW_USE_COLOR is in os.environ and not env since it's always
-    # in env. If it's in os.environ then use the value retrieved in env.
+    # Checking if PW_USE_COLOR is in os.environ.
     if 'PW_USE_COLOR' in os.environ:
-        return env.PW_USE_COLOR
+        val = os.environ['PW_USE_COLOR']
+        return val == '1' or val.lower() == 'true'
 
     # These are semi-standard ways to turn colors off or on for many projects.
     # See https://bixense.com/clicolors/ and https://no-color.org/ for more.

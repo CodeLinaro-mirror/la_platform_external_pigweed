@@ -202,18 +202,75 @@ macro(_pw_add_library_multi_value_args variable)
                     PUBLIC_LINK_OPTIONS PRIVATE_LINK_OPTIONS "${ARGN}")
 endmacro()
 
-function(_pw_sandbox_files sandbox_dir files_var)
-  set(result "")
-  foreach(file IN LISTS ${files_var})
-    set(destination "${sandbox_dir}/${file}")
-    message(DEBUG "Sandbox '${file}' as '${destination}'")
+# Internal helper to sandbox a file preserving its relative path.
+# Enforces that it is under the current directory.
+function(_pw_sandbox_path_relative sandbox_dir path result_var)
+  set(parent_dir "..")
+  cmake_path(RELATIVE_PATH path OUTPUT_VARIABLE relative_file)
+
+  cmake_path(IS_PREFIX parent_dir "${relative_file}" in_parent_directory)
+  if(in_parent_directory)
+    message(FATAL_ERROR
+      "File paths must be nested under the current directory; "
+      "'${path}' is not nested under ${CMAKE_CURRENT_SOURCE_DIR}")
+  endif()
+
+  if(IS_DIRECTORY "${path}")
+    message(DEBUG "Sandboxing include '${path}' as '${sandbox_dir}/${relative_file}'")
+    set("${result_var}" "${sandbox_dir}/${relative_file}" PARENT_SCOPE)
+  else()
+    set(destination "${sandbox_dir}/${relative_file}")
+    message(DEBUG "Sandboxing '${path}' as '${destination}'")
     cmake_path(GET destination PARENT_PATH directory)
     file(MAKE_DIRECTORY "${directory}")
-    cmake_path(ABSOLUTE_PATH file OUTPUT_VARIABLE absolute)
-    file(CREATE_LINK "${absolute}" "${destination}")
+    file(CREATE_LINK "${path}" "${destination}" SYMBOLIC)
+    set("${result_var}" "${destination}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+function(_pw_sandbox_relative_paths sandbox_dir paths_var)
+  set(result "")
+  foreach(path IN LISTS ${paths_var})
+    cmake_path(ABSOLUTE_PATH path NORMALIZE)
+    _pw_sandbox_path_relative("${sandbox_dir}" "${path}" destination)
     list(APPEND result "${destination}")
   endforeach()
-  set("${files_var}" ${result} PARENT_SCOPE)
+  set("${paths_var}" ${result} PARENT_SCOPE)
+endfunction()
+
+function(_pw_sandbox_sources sandbox_dir paths_var)
+  set(result "")
+  set(source_counter 0)
+  set(prefix_maps "")
+
+  foreach(path IN LISTS ${paths_var})
+    cmake_path(ABSOLUTE_PATH path NORMALIZE)
+    cmake_path(GET path EXTENSION ext)
+
+    if("${ext}" MATCHES "^\\.(c|cc|cpp|cxx|S|s)$")
+      math(EXPR source_counter "${source_counter} + 1")
+      cmake_path(GET path FILENAME filename)
+      set(destination "${sandbox_dir}/sources/src_${source_counter}/${filename}")
+      message(DEBUG "Sandboxing source '${path}' as '${destination}'")
+      cmake_path(GET destination PARENT_PATH directory)
+      file(MAKE_DIRECTORY "${directory}")
+      file(CREATE_LINK "${path}" "${destination}" SYMBOLIC)
+      list(APPEND result "${destination}")
+
+      cmake_path(GET path PARENT_PATH original_dir)
+      list(APPEND prefix_maps "-ffile-prefix-map=${sandbox_dir}/sources/src_${source_counter}/=${original_dir}/")
+    elseif("${ext}" MATCHES "^\\.(h|hh|hpp|hxx|inc|inl)$")
+      # Fallback for headers listed in SOURCES
+      _pw_sandbox_path_relative("${sandbox_dir}" "${path}" destination)
+      list(APPEND result "${destination}")
+    else()
+      message(FATAL_ERROR
+        "Unrecognized file extension '${ext}' for source file '${path}'")
+    endif()
+  endforeach()
+
+  set("${paths_var}" ${result} PARENT_SCOPE)
+  set(pw_sandbox_prefix_maps ${prefix_maps} PARENT_SCOPE)
 endfunction()
 
 # pw_add_library_generic: Creates a CMake library target.
@@ -228,6 +285,7 @@ endfunction()
 #
 #   SOURCES - source files for this library
 #   HEADERS - header files for this library
+#   GENERATED_HEADERS - headers that will be generated when the target is built
 #   PUBLIC_DEPS - public pw_target_link_targets arguments
 #   PRIVATE_DEPS - private pw_target_link_targets arguments
 #   PUBLIC_INCLUDES - public target_include_directories argument
@@ -259,6 +317,7 @@ function(pw_add_library_generic NAME TYPE)
       SANDBOX
     MULTI_VALUE_ARGS
       ${multi_value_args}
+      GENERATED_HEADERS
       PRIVATE_COMPILE_OPTIONS_DEPS_BEFORE
   )
 
@@ -291,36 +350,40 @@ function(pw_add_library_generic NAME TYPE)
 
   # Default sandboxing to the global pw_ENABLE_CC_SANDBOX option.
   if("${arg_SANDBOX}" STREQUAL "")
-    set(arg_SANDBOX "${pw_ENABLE_CC_SANDBOX}")
+    set(sandbox_enabled "${pw_ENABLE_CC_SANDBOX}")
+  else()
+    set(sandbox_enabled "${arg_SANDBOX}")
   endif()
 
-  if(arg_SANDBOX)
-    foreach(path IN LISTS arg_HEADERS arg_SOURCES)
-      # Skip sandboxing absolute paths for now.
-      cmake_path(IS_ABSOLUTE path is_absolute)
-      if(is_absolute)
-        message(DEBUG "Skipping sandboxing ${NAME} due to absolute path ${path}")
-        set(arg_SANDBOX OFF)
-        break()
-      endif()
-
-      # Don't sandbox files that don't exist yet.
+  if(sandbox_enabled)
+    foreach(path IN LISTS arg_GENERATED_HEADERS arg_HEADERS arg_SOURCES
+        arg_PUBLIC_INCLUDES arg_PRIVATE_INCLUDES)
+      # Don't sandbox files that don't exist yet or are generator expressions.
       cmake_path(ABSOLUTE_PATH path OUTPUT_VARIABLE absolute)
       if(NOT EXISTS "${absolute}" OR "${path}" MATCHES ".*\\$<.+>.*")
-        message(DEBUG "Skipping sandboxing ${NAME} due to generated file ${path}")
-        set(arg_SANDBOX OFF)
+        if(NOT "${arg_SANDBOX}" STREQUAL "" AND arg_SANDBOX)
+          message(FATAL_ERROR "Sandboxing is enabled for ${NAME}, but the path "
+            "'${path}' does not exist or is a generator expression. This is "
+            "not currently supported.")
+        endif()
+
+        message(DEBUG
+          "Skipping sandboxing ${NAME} due to generated file '${path}'")
+        set(sandbox_enabled OFF)
         break()
       endif()
     endforeach()
 
-    if(arg_SANDBOX)
+    if(sandbox_enabled)
       file(REMOVE_RECURSE "${sandbox_dir}")
-      _pw_sandbox_files("${sandbox_dir}" arg_HEADERS)
-      _pw_sandbox_files("${sandbox_dir}" arg_SOURCES)
-      list(TRANSFORM arg_PRIVATE_INCLUDES PREPEND "${sandbox_dir}/")
-      list(TRANSFORM arg_PUBLIC_INCLUDES PREPEND "${sandbox_dir}/")
+      _pw_sandbox_relative_paths("${sandbox_dir}" arg_HEADERS)
+      _pw_sandbox_sources("${sandbox_dir}" arg_SOURCES)
+      set(sources_prefix_maps ${pw_sandbox_prefix_maps})
+      _pw_sandbox_relative_paths("${sandbox_dir}" arg_PRIVATE_INCLUDES)
+      _pw_sandbox_relative_paths("${sandbox_dir}" arg_PUBLIC_INCLUDES)
     endif()
   endif()
+  list(APPEND arg_HEADERS ${arg_GENERATED_HEADERS})
 
   if("${TYPE}" STREQUAL "INTERFACE")
     if(NOT "${arg_SOURCES}" STREQUAL "")
@@ -342,6 +405,9 @@ function(pw_add_library_generic NAME TYPE)
     target_sources("${NAME}" PRIVATE ${arg_HEADERS} ${arg_SOURCES})
     apply_library_config("${NAME}" PUBLIC PUBLIC)
     apply_library_config("${NAME}" PRIVATE PRIVATE)
+    if(sandbox_enabled)
+      target_compile_options("${NAME}" PRIVATE ${sources_prefix_maps})
+    endif()
     foreach(compile_option_dep IN LISTS arg_PRIVATE_COMPILE_OPTIONS_DEPS_BEFORE)
       # This will fail at build time if the target does not exist.
       target_compile_options("${NAME}" BEFORE PRIVATE
@@ -362,6 +428,9 @@ function(pw_add_library_generic NAME TYPE)
     target_sources("${NAME}._pw_object" PRIVATE ${arg_SOURCES})
     apply_library_config("${NAME}._pw_object" PRIVATE PUBLIC)
     apply_library_config("${NAME}._pw_object" PRIVATE PRIVATE)
+    if(sandbox_enabled)
+      target_compile_options("${NAME}._pw_object" PRIVATE ${sources_prefix_maps})
+    endif()
     foreach(compile_option_dep IN LISTS arg_PRIVATE_COMPILE_OPTIONS_DEPS_BEFORE)
       # This will fail at build time if the target does not exist.
       target_compile_options("${NAME}._pw_object" BEFORE PRIVATE
@@ -449,12 +518,16 @@ endfunction(_pw_check_name_is_relative_to_root)
 #   PRIVATE_COMPILE_OPTIONS - private target_compile_options arguments
 #   PUBLIC_LINK_OPTIONS - public target_link_options arguments
 #   PRIVATE_LINK_OPTIONS - private target_link_options arguments
+#   SANDBOX - whether to sandbox this library (ON/OFF); overrides
+#     pw_ENABLE_CC_SANDBOX
 #
 function(pw_add_library NAME TYPE)
   _pw_add_library_multi_value_args(pw_add_library_generic_multi_value_args)
   pw_parse_arguments(
     NUM_POSITIONAL_ARGS
       2
+    ONE_VALUE_ARGS
+      SANDBOX
     MULTI_VALUE_ARGS
       ${pw_add_library_generic_multi_value_args}
   )
@@ -494,6 +567,8 @@ function(pw_add_library NAME TYPE)
       ${arg_PUBLIC_LINK_OPTIONS}
     PRIVATE_LINK_OPTIONS
       ${arg_PRIVATE_LINK_OPTIONS}
+    SANDBOX
+      ${arg_SANDBOX}
   )
 endfunction(pw_add_library)
 

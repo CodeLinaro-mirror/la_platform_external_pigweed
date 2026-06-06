@@ -19,9 +19,11 @@
 
 namespace pw::clock_tree {
 
+/// @module{pw_clock_tree_mcuxpresso}
+
 /// Class implementing an FRO clock source.
-class ClockMcuxpressoFro final
-    : public ClockSource<ElementNonBlockingCannotFail> {
+class [[deprecated("Use ClockMcuxpressoFroSource instead")]]
+ClockMcuxpressoFro final : public ClockSource<ElementNonBlockingCannotFail> {
  public:
   /// Constructor specifying the FRO divider output to manage.
   constexpr ClockMcuxpressoFro(clock_fro_output_en_t fro_output)
@@ -41,6 +43,47 @@ class ClockMcuxpressoFro final
   }
 
   /// FRO divider.
+  const uint32_t fro_output_;
+};
+
+/// Class implementing the FRO clock source.
+class ClockMcuxpressoFroSource final
+    : public ClockSource<ElementNonBlockingCannotFail> {
+ public:
+  constexpr ClockMcuxpressoFroSource() = default;
+
+ private:
+  Status DoEnable() final {
+    POWER_DisablePD(kPDRUNCFG_PD_FFRO);
+    return OkStatus();
+  }
+
+  Status DoDisable() final {
+    POWER_EnablePD(kPDRUNCFG_PD_FFRO);
+    return OkStatus();
+  }
+};
+
+/// FRO divider elements.
+class ClockMcuxpressoFroDivider final
+    : public DependentElement<ElementNonBlockingCannotFail> {
+ public:
+  constexpr ClockMcuxpressoFroDivider(ClockMcuxpressoFroSource& source,
+                                      clock_fro_output_en_t fro_output)
+      : DependentElement<ElementNonBlockingCannotFail>(source),
+        fro_output_(fro_output) {}
+
+ private:
+  Status DoEnable() final {
+    CLOCK_EnableFroClk(CLKCTL0->FRODIVOEN | fro_output_);
+    return OkStatus();
+  }
+
+  Status DoDisable() final {
+    CLOCK_EnableFroClk(CLKCTL0->FRODIVOEN & ~fro_output_);
+    return OkStatus();
+  }
+
   const uint32_t fro_output_;
 };
 
@@ -77,7 +120,8 @@ class ClockMcuxpressoMclk final : public DependentElement<ElementType> {
  public:
   /// Constructor specifying the MCLK IN clock frequency in Hz and
   /// the dependent clock tree element to enable the MCLK clock source.
-  constexpr ClockMcuxpressoMclk(ElementType& source, uint32_t frequency)
+  template <typename SourceType>
+  constexpr ClockMcuxpressoMclk(SourceType& source, uint32_t frequency)
       : DependentElement<ElementType>(source), frequency_(frequency) {}
 
  private:
@@ -119,7 +163,8 @@ class ClockMcuxpressoClkIn final : public DependentElement<ElementType> {
  public:
   /// Constructor specifying the CLK IN pin clock frequency in Hz and
   /// the dependent clock tree element to enable the CLK IN pin clock source.
-  constexpr ClockMcuxpressoClkIn(ElementType& source, uint32_t frequency)
+  template <typename SourceType>
+  constexpr ClockMcuxpressoClkIn(SourceType& source, uint32_t frequency)
       : DependentElement<ElementType>(source), frequency_(frequency) {}
 
  private:
@@ -167,7 +212,8 @@ template <typename ElementType>
 class ClockMcuxpressoFrg final : public DependentElement<ElementType> {
  public:
   /// Constructor specifying the source clock and FRG configuration.
-  constexpr ClockMcuxpressoFrg(ElementType& source,
+  template <typename SourceType>
+  constexpr ClockMcuxpressoFrg(SourceType& source,
                                const clock_frg_clk_config_t& config)
       : DependentElement<ElementType>(source), config_(config) {}
 
@@ -212,7 +258,8 @@ class ClockMcuxpressoSelector : public DependentElement<ElementType> {
   /// Constructor specifying the source clock and the selector value
   /// when the selector should get enabled, and the selector value when
   /// the selector should get disabled to save power.
-  constexpr ClockMcuxpressoSelector(ElementType& source,
+  template <typename SourceType>
+  constexpr ClockMcuxpressoSelector(SourceType& source,
                                     clock_attach_id_t selector_enable,
                                     clock_attach_id_t selector_disable)
       : DependentElement<ElementType>(source),
@@ -256,7 +303,8 @@ class ClockMcuxpressoDivider final : public ClockDividerElement<ElementType> {
  public:
   /// Constructor specifying the source clock, the name of the divder and
   /// the divider setting.
-  constexpr ClockMcuxpressoDivider(ElementType& source,
+  template <typename SourceType>
+  constexpr ClockMcuxpressoDivider(SourceType& source,
                                    clock_div_name_t divider_name,
                                    uint32_t divider)
       : ClockDividerElement<ElementType>(source, divider),
@@ -296,7 +344,8 @@ template <typename ElementType>
 class ClockMcuxpressoAudioPll : public DependentElement<ElementType> {
  public:
   /// Constructor specifying the configuration for the enabled Audio PLL.
-  constexpr ClockMcuxpressoAudioPll(ElementType& source,
+  template <typename SourceType>
+  constexpr ClockMcuxpressoAudioPll(SourceType& source,
                                     const clock_audio_pll_config_t& config,
                                     uint8_t audio_pfd_divider)
       : DependentElement<ElementType>(source),
@@ -304,7 +353,8 @@ class ClockMcuxpressoAudioPll : public DependentElement<ElementType> {
         audio_pfd_divider_(audio_pfd_divider) {}
 
   /// Constructor to place the Audio PLL into bypass mode.
-  constexpr ClockMcuxpressoAudioPll(ElementType& source,
+  template <typename SourceType>
+  constexpr ClockMcuxpressoAudioPll(SourceType& source,
                                     audio_pll_src_t bypass_source)
       : DependentElement<ElementType>(source), bypass_source_(bypass_source) {}
 
@@ -364,7 +414,8 @@ template <typename ElementType>
 class ClockMcuxpressoSysPll : public DependentElement<ElementType> {
  public:
   /// Constructor specifying the configuration for the enabled Sys PLL.
-  constexpr ClockMcuxpressoSysPll(ElementType& source,
+  template <typename SourceType>
+  constexpr ClockMcuxpressoSysPll(SourceType& source,
                                   const clock_sys_pll_config_t& config,
                                   uint8_t sys_pfd0_divider,
                                   uint8_t sys_pfd1_divider,
@@ -378,7 +429,8 @@ class ClockMcuxpressoSysPll : public DependentElement<ElementType> {
         sys_pfd3_divider_(sys_pfd3_divider) {}
 
   /// Constructor to place the Sys PLL into bypass mode.
-  constexpr ClockMcuxpressoSysPll(ElementType& source,
+  template <typename SourceType>
+  constexpr ClockMcuxpressoSysPll(SourceType& source,
                                   sys_pll_src_t bypass_source)
       : DependentElement<ElementType>(source), bypass_source_(bypass_source) {}
 
@@ -467,7 +519,8 @@ class ClockMcuxpressoRtc final : public DependentElement<ElementType> {
  public:
   /// Constructor specifying the dependent clock tree element to enable the
   /// Rtc clock source.
-  constexpr ClockMcuxpressoRtc(ElementType& source)
+  template <typename SourceType>
+  constexpr ClockMcuxpressoRtc(SourceType& source)
       : DependentElement<ElementType>(source) {}
 
  private:
@@ -507,7 +560,8 @@ class ClockMcuxpressoClockIp final : public DependentElement<ElementType> {
  public:
   /// Constructor specifying the dependent clock tree element to enable the
   /// `clock_ip_name_t` clock source.
-  constexpr ClockMcuxpressoClockIp(ElementType& source, clock_ip_name_t clock)
+  template <typename SourceType>
+  constexpr ClockMcuxpressoClockIp(SourceType& source, clock_ip_name_t clock)
       : DependentElement<ElementType>(source), clock_(clock) {}
 
  private:

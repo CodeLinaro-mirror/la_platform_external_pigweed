@@ -20,6 +20,7 @@
 #include <cinttypes>
 
 #include "pw_bluetooth_sapphire/internal/host/transport/transport.h"
+#include "pw_string/string_builder.h"
 
 namespace bt::hci {
 
@@ -29,8 +30,9 @@ LowEnergyConnection::LowEnergyConnection(
     const DeviceAddress& peer_address,
     const hci_spec::LEConnectionParameters& params,
     pw::bluetooth::emboss::ConnectionRole role,
-    const Transport::WeakPtr& hci)
-    : AclConnection(handle, local_address, peer_address, role, hci),
+    const Transport::WeakPtr& hci,
+    pw::async::Dispatcher& dispatcher)
+    : AclConnection(handle, local_address, peer_address, role, hci, dispatcher),
       WeakSelf(this),
       parameters_(params) {
   PW_CHECK(local_address.type() != DeviceAddress::Type::kBREDR);
@@ -96,8 +98,12 @@ bool LowEnergyConnection::StartEncryption() {
   if (!hci().is_alive()) {
     return false;
   }
-  return hci()->command_channel()->SendCommand(
-      std::move(cmd), std::move(event_cb), hci_spec::kCommandStatusEventCode);
+  return hci()
+      ->command_channel()
+      ->SendCommand(std::move(cmd),
+                    std::move(event_cb),
+                    hci_spec::kCommandStatusEventCode)
+      .ok();
 }
 
 void LowEnergyConnection::HandleEncryptionStatus(Result<bool> result,
@@ -164,7 +170,10 @@ LowEnergyConnection::OnLELongTermKeyRequestEvent(const EventPacket& event) {
     cmd_view.connection_handle().Write(handle);
     cmd_view.long_term_key().CopyFrom(
         pw::bluetooth::emboss::LinkKeyView(&ltk()->value()));
-    hci()->command_channel()->SendCommand(cmd, std::move(status_cb));
+    hci()
+        ->command_channel()
+        ->SendCommand(cmd, std::move(status_cb))
+        .IgnoreError();
   } else {
     bt_log(DEBUG, "hci-le", "LTK request rejected");
 
@@ -173,10 +182,30 @@ LowEnergyConnection::OnLELongTermKeyRequestEvent(const EventPacket& event) {
         hci_spec::kLELongTermKeyRequestNegativeReply);
     auto cmd_view = cmd.view_t();
     cmd_view.connection_handle().Write(handle);
-    hci()->command_channel()->SendCommand(cmd, std::move(status_cb));
+    hci()
+        ->command_channel()
+        ->SendCommand(cmd, std::move(status_cb))
+        .IgnoreError();
   }
 
   return CommandChannel::EventCallbackResult::kContinue;
+}
+
+std::string LowEnergyConnection::ToString() const {
+  pw::StringBuffer<256> buffer;
+  buffer << "[HCI LE connection (handle: ";
+  buffer << handle();
+
+  buffer << ", role: ";
+  if (role() == pw::bluetooth::emboss::ConnectionRole::CENTRAL) {
+    buffer << "central";
+  } else {
+    buffer << "peripheral";
+  }
+
+  buffer << ", " << parameters_.ToString();
+  buffer << ")]";
+  return buffer.c_str();
 }
 
 }  // namespace bt::hci

@@ -27,8 +27,9 @@ Example module structure
      gui.rst          # GUI reference (optional)
      tutorials/*.rst  # Tutorials (optional)
 
-     BUILD.gn   # GN build required
-     BUILD      # Bazel build required
+     BUILD.bazel
+     BUILD.gn
+     CMakeLists.txt
 
      # C++ public headers; the repeated module name is required
      public/pw_foo/foo.h
@@ -62,6 +63,7 @@ Example module structure
      zip_test.cc
 
      # Python files go into 'py/<module>/...'
+     py/BUILD.bazel  # Python packages are declared in Bazel using py_library
      py/BUILD.gn     # Python packages are declared in GN using pw_python_package
      py/setup.py     # Python files are structured as standard Python packages
      py/foo_test.py  # Tests go in py/ but outside of the Python package
@@ -84,14 +86,13 @@ Example module structure
      go/...
 
      # Examples go in examples/, mixing different languages
+     examples/BUILD.bazel  # Only the Bazel build is required
      examples/demo.py
      examples/demo.cc
      examples/demo.go
-     examples/BUILD.gn
-     examples/BUILD
 
      # Size reports go under size_report/
-     size_report/BUILD.gn
+     size_report/BUILD.bazel  # Only the Bazel build is required
      size_report/base.cc
      size_report/use_case_a.cc
      size_report/use_case_b.cc
@@ -229,9 +230,22 @@ not already defined, a default definition is provided. Otherwise, nothing is
 done. Configuration headers may include ``static_assert`` statements to validate
 configuration values.
 
+All configuration headers **must** include a check for a user-provided override
+header. This allows a project to override configuration options with a header
+file, rather than through individual defines. Bazel does not support propagating
+compiler options like ``-include``, so this is the only way to provide a config
+override header.
+
+The override header check should be placed before any default definitions.
+
 .. code-block:: c++
 
    // Example configuration header
+
+   /// User-provided header to optionally override options in this file.
+   #if defined(PW_FOO_CONFIG_HEADER)
+   #include PW_FOO_CONFIG_HEADER
+   #endif  // defined(PW_FOO_CONFIG_HEADER)
 
    #ifndef PW_FOO_INPUT_BUFFER_SIZE_BYTES
    #define PW_FOO_INPUT_BUFFER_SIZE_BYTES 128
@@ -356,8 +370,6 @@ named ``config``, that by default points to the
      build_setting_default = "//pw_build:default_module_config",
    )
 
-
-
 Overriding configuration
 ^^^^^^^^^^^^^^^^^^^^^^^^
 As noted above, all module configuration facades default to the same backend
@@ -369,11 +381,14 @@ individual module configurations (e.g. in GN, ``pw_foo_CONFIG =
 "//configuration:my_foo_config"``, in Bazel
 ``--//pw_foo:config=//configuration:my_foo_config``).
 
-Configurations options are overridden by setting macros in the config backend.
-In Bazel, the only supported override mechanism are compilation options, such
-as ``-DPW_FOO_INPUT_BUFFER_SIZE_BYTES=256``. In GN and CMake, configuration
-macro definitions may also be set in a header file. The header file is included
-using the ``-include`` compilation option.
+Configuration options are overridden by setting macros in the config backend.
+Override a module's config by setting its configuration header macro (e.g.
+``PW_FOO_CONFIG_HEADER``) to point to a header that provides macro overrides.
+Configuration options may also be set directly  with macro definitions in the
+build system (e.g. ``-DPW_FOO_INPUT_BUFFER_SIZE_BYTES=256``), though its better
+to use a header when the module supports it. It is not recommended to to use
+compilation options like ``-include`` since these are not supported in all build
+systems (including Bazel).
 
 GN config override example
 ..........................
@@ -550,7 +565,7 @@ See :ref:`seed-0102`.
 Creating a new Pigweed module
 -----------------------------
 New Pigweed modules can be easily created using
-``pw module create MODULE_NAME`` (refer to the `Module name`_ guidelines).
+``./pw module create MODULE_NAME`` (refer to the `Module name`_ guidelines).
 
 .. tip::
 
@@ -583,6 +598,6 @@ added in the following locations:
 7. Run :ref:`module-pw_module-module-check` to ensure that the new module has
    been properly configured.
 
-    - ``$ pw module check {pw_module_dir}``
+    - ``$ ./pw module check {pw_module_dir}``
 
 8. Contribute your module to upstream Pigweed (optional but encouraged!)

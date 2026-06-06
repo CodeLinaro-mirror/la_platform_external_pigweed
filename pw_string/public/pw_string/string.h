@@ -43,6 +43,8 @@
 
 namespace pw {
 
+/// @submodule{pw_string,inline}
+
 /// @brief `pw::InlineBasicString` is a fixed-capacity version of
 /// `std::basic_string`. In brief:
 ///
@@ -63,7 +65,11 @@ namespace pw {
 /// `pw::InlineBasicString<char>` and is equivalent to `std::string`.
 template <typename T, size_t kCapacity = string_impl::kGeneric>
 class InlineBasicString final
-    : public InlineBasicString<T, string_impl::kGeneric> {
+    // TODO: b/513051956 - Fix `recursive class relation` error
+    /// @cond
+    : public InlineBasicString<T, string_impl::kGeneric>
+/// @endcond
+{
  public:
   using typename InlineBasicString<T, string_impl::kGeneric>::value_type;
   using typename InlineBasicString<T, string_impl::kGeneric>::size_type;
@@ -431,8 +437,6 @@ class InlineBasicString<T, string_impl::kGeneric> {
 
 // Class template argument deduction guides
 
-#ifdef __cpp_deduction_guides
-
 // In C++17, the capacity of the string may be deduced from a string literal or
 // array. For example, the following deduces a character type of char and a
 // capacity of 4 (which does not include the null terminator).
@@ -447,8 +451,6 @@ class InlineBasicString<T, string_impl::kGeneric> {
 template <typename T, size_t kCharArraySize>
 InlineBasicString(const T (&)[kCharArraySize])
     -> InlineBasicString<T, kCharArraySize - 1>;
-
-#endif  // __cpp_deduction_guides
 
 // Operators
 
@@ -582,6 +584,8 @@ using InlineString = InlineBasicString<char, kCapacity>;
 /// simple, efficient byte container.
 template <size_t kCapacity = string_impl::kGeneric>
 using InlineByteString = InlineBasicString<std::byte, kCapacity>;
+
+/// @}
 
 // Function implementations
 

@@ -23,11 +23,20 @@
 
 #include "pw_allocator/allocator.h"
 #include "pw_assert/assert.h"
-#include "pw_containers/internal/count_and_capacity.h"
 #include "pw_containers/internal/generic_deque.h"
 #include "pw_numeric/saturating_arithmetic.h"
 
 namespace pw {
+
+namespace containers::internal {
+template <typename, typename>
+class GenericQueue;
+}  // namespace containers::internal
+
+/// @module{pw_containers}
+
+/// @addtogroup pw_containers_queues
+/// @{
 
 /// Double-ended queue, similar to `std::deque`, but optimized for embedded.
 ///
@@ -48,16 +57,23 @@ namespace pw {
 /// - Compact representation when used with a `size_type` of `uint8_t` or
 ///   `uint16_t`.
 /// - Uses `pw::Allocator::Resize()` when possible to maximize efficiency.
+///
+/// @warning The container's allocator MUST outlive the container, unless one of
+/// the following steps is taken:
+/// - Call `reset()` to free all memory, including the underlying buffer, and
+///   make no further modifications to the container.
+/// - Assign from a container with a different allocator (e.g. `NullAllocator`)
+///   before the first allocator goes out of scope.
+///
+/// @warning Calling `clear()` is NOT sufficient; an empty container may still
+/// hold a pointer to an allocated buffer.
 template <typename ValueType, typename SizeType = uint16_t>
-class DynamicDeque : public containers::internal::GenericDeque<
-                         DynamicDeque<ValueType, SizeType>,
-                         ValueType,
-                         containers::internal::CountAndCapacity<SizeType>> {
+class DynamicDeque
+    : public containers::internal::
+          GenericDeque<DynamicDeque<ValueType, SizeType>, ValueType, SizeType> {
  private:
-  using Base = containers::internal::GenericDeque<
-      DynamicDeque<ValueType, SizeType>,
-      ValueType,
-      containers::internal::CountAndCapacity<SizeType>>;
+  using Base = containers::internal::
+      GenericDeque<DynamicDeque<ValueType, SizeType>, ValueType, SizeType>;
 
  public:
   using typename Base::const_iterator;
@@ -86,8 +102,8 @@ class DynamicDeque : public containers::internal::GenericDeque<
   /// construction/assignment is not supported. Can use
   /// `assign()`/`try_assign()` instead.
   constexpr DynamicDeque(DynamicDeque&& other) noexcept
-      : allocator_(other.allocator_), buffer_(other.buffer_) {
-    other.buffer_ = nullptr;  // clean other's buffer_, but not its allocator_
+      : Base(0), allocator_(other.allocator_), buffer_(other.buffer_) {
+    other.buffer_ = nullptr;  // clear other's buffer_, but not its allocator_
     Base::MoveAssignIndices(other);
   }
 
@@ -163,8 +179,23 @@ class DynamicDeque : public containers::internal::GenericDeque<
     PW_ASSERT(try_reserve_exact(new_capacity));
   }
 
-  /// Attempts to reduce `capacity()` to `size()`. Not guaranteed to succeed.
+  /// Attempts to reduce `capacity()` to `size()`. Always succeeds when the
+  /// container is empty, but is not guaranteed to succeed otherwise.
   void shrink_to_fit();
+
+  /// @brief Clears the deque and deallocates its buffer.
+  ///
+  /// `reset()` destroys all elements and deallocates the underlying buffer,
+  /// returning the container to a state where it uses no memory. This is
+  /// equivalent to calling `clear()` and `shrink_to_fit()`.
+  ///
+  /// After calling `reset()`, the container can be reused, but if the
+  /// allocator has been destroyed, it must not be used for any operations
+  /// that require allocation (including destruction if it still held items).
+  void reset() {
+    Base::clear();
+    DeallocateBuffer();
+  }
 
   constexpr size_type max_size() const noexcept {
     return std::numeric_limits<size_type>::max();
@@ -184,9 +215,21 @@ class DynamicDeque : public containers::internal::GenericDeque<
   friend Base;
 
   template <typename, typename>
+  friend class containers::internal::GenericQueue;
+
+  template <typename, typename>
   friend class DynamicVector;  // Allow direct access to data()
 
   static constexpr bool kFixedCapacity = false;  // uses dynamic allocation
+
+  // Hide full() since the capacity can grow.
+  using Base::full;
+
+  // Hide overwrite methods since capacity can grow.
+  using Base::emplace_back_overwrite;
+  using Base::emplace_front_overwrite;
+  using Base::push_back_overwrite;
+  using Base::push_front_overwrite;
 
   pointer data() { return std::launder(reinterpret_cast<pointer>(buffer_)); }
   const_pointer data() const {
@@ -207,6 +250,12 @@ class DynamicDeque : public containers::internal::GenericDeque<
 
   bool ReallocateBuffer(size_type new_capacity);
 
+  void DeallocateBuffer() {
+    allocator_->Deallocate(buffer_);
+    buffer_ = nullptr;
+    Base::HandleShrunkBuffer(0);
+  }
+
   Allocator* allocator_;
   std::byte* buffer_;  // raw array for in-place construction and destruction
 };
@@ -214,12 +263,11 @@ class DynamicDeque : public containers::internal::GenericDeque<
 template <typename ValueType, typename SizeType>
 DynamicDeque<ValueType, SizeType>& DynamicDeque<ValueType, SizeType>::operator=(
     DynamicDeque&& other) noexcept {
-  Base::clear();
+  Base::DestroyAll();
   allocator_->Deallocate(buffer_);
 
   allocator_ = other.allocator_;  // The other deque keeps its allocator
-  buffer_ = other.buffer_;
-  other.buffer_ = nullptr;
+  buffer_ = std::exchange(other.buffer_, nullptr);
 
   Base::MoveAssignIndices(other);
   return *this;
@@ -227,7 +275,7 @@ DynamicDeque<ValueType, SizeType>& DynamicDeque<ValueType, SizeType>::operator=(
 
 template <typename ValueType, typename SizeType>
 DynamicDeque<ValueType, SizeType>::~DynamicDeque() {
-  Base::clear();
+  Base::DestroyAll();
   allocator_->Deallocate(buffer_);
 }
 
@@ -259,9 +307,7 @@ void DynamicDeque<ValueType, SizeType>::shrink_to_fit() {
   }
 
   if (Base::empty()) {  // Empty deque, but a buffer_ is allocated; free it
-    allocator_->Deallocate(buffer_);
-    buffer_ = nullptr;
-    Base::HandleShrunkBuffer(0);
+    DeallocateBuffer();
     return;
   }
 
@@ -273,6 +319,7 @@ void DynamicDeque<ValueType, SizeType>::shrink_to_fit() {
       allocator_->Resize(buffer_, Base::size() * sizeof(value_type))) {
     Base::HandleShrunkBuffer(Base::size());
   } else {
+    // TODO: b/498348047 - Consider dering + resize or simply giving up.
     ReallocateBuffer(Base::size());
   }
 }

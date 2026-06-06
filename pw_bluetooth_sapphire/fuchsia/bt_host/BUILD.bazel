@@ -31,6 +31,7 @@ load(
     "fuchsia_licenses_collection",
     "fuchsia_licenses_spdx",
 )
+load("//pw_bluetooth_sapphire/fuchsia:cipd.bzl", "CIPD_ROOT")
 load("//pw_bluetooth_sapphire/fuchsia:fuchsia_api_level.bzl", "FUCHSIA_API_LEVEL")
 load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
 
@@ -120,7 +121,20 @@ fuchsia_structured_config_values(
     values = {
         "device_path": "/dev/class/bt-hci/000",
         "enable_suspend": False,
+        "hci_command_timeout_seconds": 10,
+        "le_active_scan_interval": 0,
+        "le_active_scan_window": 0,
+        "le_fast_adv_interval_max": 0,
+        "le_fast_adv_interval_min": 0,
+        "le_fast_adv_max_tx_power": 127,  # 127 (0x7F) indicates no preference.
+        "le_slow_adv_interval_max": 0,
+        "le_slow_adv_interval_min": 0,
+        "le_slow_adv_max_tx_power": 127,  # 127 (0x7F) indicates no preference.
+        "le_very_fast_adv_interval_max": 0,
+        "le_very_fast_adv_interval_min": 0,
+        "le_very_fast_adv_max_tx_power": 127,  # 127 (0x7F) indicates no preference.
         "legacy_pairing_enabled": False,
+        "override_vendor_capabilites_version": 0,
         "sco_offload_path_index": 6,
     },
 )
@@ -235,7 +249,7 @@ fuchsia_licenses_spdx(
 
 fuchsia_cipd_releases(
     name = "bt_host_x64_cipd",
-    cipd_prefix = "fuchsia/prebuilt/bt-host",
+    cipd_prefix = CIPD_ROOT + "/prebuilt/bt-host",
     extra_content = {
         ":README.fuchsia.md": "README.fuchsia",
         ":bt_host_x64_licenses.spdx.json": "licenses.spdx.json",
@@ -248,7 +262,7 @@ fuchsia_cipd_releases(
 
 fuchsia_cipd_releases(
     name = "bt_host_arm64_cipd",
-    cipd_prefix = "fuchsia/prebuilt/bt-host",
+    cipd_prefix = CIPD_ROOT + "/prebuilt/bt-host",
     extra_content = {
         ":README.fuchsia.md": "README.fuchsia",
         ":bt_host_arm64_licenses.spdx.json": "licenses.spdx.json",
@@ -261,7 +275,7 @@ fuchsia_cipd_releases(
 
 fuchsia_cipd_releases(
     name = "bt_host_riscv64_cipd",
-    cipd_prefix = "fuchsia/prebuilt/bt-host",
+    cipd_prefix = CIPD_ROOT + "/prebuilt/bt-host",
     extra_content = {
         ":README.fuchsia.md": "README.fuchsia",
         ":bt_host_riscv64_licenses.spdx.json": "licenses.spdx.json",

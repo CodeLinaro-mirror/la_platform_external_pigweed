@@ -12,92 +12,179 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+import path from 'path';
+import fs from 'fs';
 import * as vscode from 'vscode';
 import { checkExtensionsAndGetStatus } from './extensionManagement';
+import { restartClangd, setTargetWithClangd } from './clangd';
+import { initBazelClangdPath } from './clangd/bazel';
 import logging, { output } from './logging';
 import { getSettingsData } from './configParsing';
 import getCipdReport from './clangd/report';
-import { existsSync, mkdirSync } from 'fs';
+import { availableTargets } from './clangd/paths';
+import {
+  ClangdActiveFilesCache,
+  parseForSourceFiles,
+} from './clangd/activeFilesCache';
+import { existsSync } from 'fs';
 import {
   createBazelInterceptorFile,
   deleteBazelInterceptorFile,
   getBazelInterceptorPath,
 } from './clangd/compileCommandsUtils';
 import { LoggerUI } from './clangd/compileCommandsGeneratorUI';
-import path from 'path';
 import { spawn } from 'child_process';
 
 import { getReliableBazelExecutable } from './bazel';
 import { settings, workingDir } from './settings/vscode';
-import { saveLastBazelCommandInUserSettings } from './clangd/compileCommandsGenerator';
+import { CDB_FILE_DIR, LAST_BAZEL_COMMAND_FILE_NAME } from './clangd/paths';
+
+function saveLastBazelCommand(
+  cwd: string,
+  bazelCmd: string,
+  logger?: LoggerUI,
+) {
+  try {
+    const compileCommandsDir = path.join(cwd, CDB_FILE_DIR);
+    if (!fs.existsSync(compileCommandsDir)) {
+      fs.mkdirSync(compileCommandsDir, { recursive: true });
+    }
+    const filePath = path.join(
+      compileCommandsDir,
+      LAST_BAZEL_COMMAND_FILE_NAME,
+    );
+    fs.writeFileSync(filePath, bazelCmd, 'utf-8');
+    logger?.addStdout(
+      `Saved last bazel command to ${CDB_FILE_DIR}/${LAST_BAZEL_COMMAND_FILE_NAME}.`,
+    );
+  } catch (e: unknown) {
+    logger?.addStderr('Failed to save last bazel command: ' + String(e));
+  }
+}
+
+function spawnAsync(
+  command: string,
+  args: string[],
+  cwd: string,
+  logger?: LoggerUI,
+  bazelBinary?: string,
+): Promise<number> {
+  return new Promise((resolve) => {
+    bazelBinary = getReliableBazelExecutable();
+    logger?.addStdout(`Running command: ${command} ${args.join(' ')}\n`);
+    const env = bazelBinary
+      ? {
+          ...process.env,
+          PATH: `${path.dirname(bazelBinary)}:${process.env?.PATH || ''}`,
+          BAZELISK_SKIP_WRAPPER: '1',
+          BAZEL_REAL: bazelBinary,
+        }
+      : process.env;
+    const child = spawn(command, args, { cwd, env });
+
+    child.stdout.on('data', (data) => logger?.addStdout(data.toString()));
+    child.stderr.on('data', (data) => logger?.addStderr(data.toString()));
+    child.on('close', (code) => resolve(code ?? -1));
+  });
+}
+
+export async function generateAspectCompileCommands(
+  bazelBinary: string,
+  buildCmd: string,
+  cwd: string,
+  logger?: LoggerUI,
+) {
+  // Aspect-based generator
+  logger?.addStdout('Building with compile commands aspect...\n');
+  const exitCode = await spawnAsync(
+    bazelBinary,
+    [
+      'run',
+      '@pigweed//pw_ide/bazel:update_compile_commands',
+      '--',
+      '--',
+      'build',
+      buildCmd,
+    ],
+    cwd,
+    logger,
+    bazelBinary,
+  );
+
+  if (exitCode !== 0) {
+    logger?.finishWithError(
+      `❌ Updating compile commands failed with exit code ${exitCode}.`,
+    );
+    return;
+  }
+
+  logger?.finish('✅ Compile commands generated successfully.');
+  saveLastBazelCommand(cwd, `build ${buildCmd}`, logger);
+}
 
 export async function executeRefreshCompileCommandsManually(buildCmd: string) {
   const bazelBinary = getReliableBazelExecutable();
   const cwd = workingDir.get();
   logging.info(`Generating compile commands for ${buildCmd}`);
+
   if (buildCmd.trim() === '' || !bazelBinary) {
     vscode.window.showWarningMessage(
       'Build command is empty or Bazel binary not found.',
     );
     return;
   }
+
   output.show();
   const logger = new LoggerUI(logging);
   await settings.bazelCompileCommandsManualBuildCommand(buildCmd);
 
-  const usePythonGenerator = settings.usePythonCompileCommandsGenerator();
-  const generatorTarget = usePythonGenerator
-    ? '@pigweed//pw_ide/py:compile_commands_generator_binary'
-    : '@pigweed//pw_ide/ts/pigweed_vscode:compile_commands_generator_binary';
-
-  const args = [
-    'run',
-    generatorTarget,
-    '--',
-    '--target',
-    `build ${buildCmd}`,
-    '--cwd',
-    cwd,
-    '--bazelCmd',
-    bazelBinary,
-  ];
-
-  const child = spawn(bazelBinary, args, { cwd });
-  logger.addStdout(`Running command: ${bazelBinary} ${args.join(' ')}\n`);
-
-  child.stdout.on('data', (data) => {
-    logger.addStdout(data.toString());
-  });
-
-  child.stderr.on('data', (data) => {
-    logger.addStderr(data.toString());
-  });
-
-  child.on('close', (code) => {
-    if (code === 0) {
-      logger.finish('✅ Compile commands generated successfully.');
-      saveLastBazelCommandInUserSettings(cwd, `build ${buildCmd}`, logger);
-    } else {
-      logger.finishWithError(
-        `❌ Compile commands generation failed with exit code ${code}.`,
-      );
-    }
-  });
+  generateAspectCompileCommands(bazelBinary, buildCmd, cwd, logger);
 }
 
 export class WebviewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'pigweed.webview';
 
   private _view?: vscode.WebviewView;
+  private _isExtensionDisabled = false;
+  private _isGenerating = false;
+  private _activeGeneratingTarget?: string;
+  private _generatingTimeout: NodeJS.Timeout | undefined;
 
-  constructor(private readonly _extensionUri: vscode.Uri) {}
+  constructor(
+    private readonly _extensionUri: vscode.Uri,
+    private readonly _activeFilesCache: ClangdActiveFilesCache,
+  ) {}
+
+  public async refresh() {
+    if (this._view) {
+      await this.sendCipdReport();
+    }
+  }
+
+  public setExtensionDisabled(disabled: boolean) {
+    this._isExtensionDisabled = disabled;
+    this._view?.webview.postMessage({
+      type: 'extensionDisabled',
+      data: disabled,
+    });
+  }
 
   public resolveWebviewView(
     webviewView: vscode.WebviewView,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     _context: vscode.WebviewViewResolveContext,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     _token: vscode.CancellationToken,
   ) {
     this._view = webviewView;
+
+    // Send the disabled state immediately upon resolution
+    if (this._isExtensionDisabled) {
+      webviewView.webview.postMessage({
+        type: 'extensionDisabled',
+        data: this._isExtensionDisabled,
+      });
+    }
 
     webviewView.webview.options = {
       // Allow scripts in the webview
@@ -117,6 +204,10 @@ export class WebviewProvider implements vscode.WebviewViewProvider {
             type: 'extensionData',
             data: report,
           });
+          this._view?.webview.postMessage({
+            type: 'extensionDisabled',
+            data: this._isExtensionDisabled,
+          });
           break;
         }
         case 'getCipdReport': {
@@ -128,7 +219,13 @@ export class WebviewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'restartClangd': {
-          vscode.commands.executeCommand('clangd.restart');
+          await restartClangd();
+          break;
+        }
+        case 'retryClangdPath': {
+          output.show();
+          await initBazelClangdPath();
+          await this.sendCipdReport();
           break;
         }
         case 'openExtension': {
@@ -186,19 +283,74 @@ export class WebviewProvider implements vscode.WebviewViewProvider {
           await this.sendCipdReport();
           break;
         }
-        case 'setUsePythonCompileCommandsGenerator': {
-          const enabled = data.data;
-          await settings.usePythonCompileCommandsGenerator(enabled);
-          if (!settings.disableBazelInterceptor()) {
-            await createBazelInterceptorFile();
-          }
-          await this.sendCipdReport();
-          break;
-        }
 
         case 'refreshCompileCommandsManually': {
           const buildCmd = data.data;
           await executeRefreshCompileCommandsManually(buildCmd);
+          break;
+        }
+        case 'runPreconfiguredTarget': {
+          const target = data.data;
+          const bazelBinary = getReliableBazelExecutable();
+          if (!bazelBinary) {
+            vscode.window.showErrorMessage('Bazel binary not found.');
+            break;
+          }
+          const cwd = workingDir.get();
+
+          logging.info(`Running ${bazelBinary} run ${target}`);
+
+          // We use `bazel run` to execute the target.
+          // The target is expected to be a `pw_compile_commands_generator` target.
+          let terminal = vscode.window.activeTerminal;
+          if (!terminal) {
+            terminal = vscode.window.createTerminal();
+          }
+          terminal.show();
+          terminal.sendText(`cd "${cwd}" && ${bazelBinary} run ${target}`);
+
+          this._isGenerating = true;
+          this._activeGeneratingTarget = target;
+          this.sendCipdReport();
+
+          if (this._generatingTimeout) {
+            clearTimeout(this._generatingTimeout);
+          }
+          this._generatingTimeout = setTimeout(() => {
+            if (this._isGenerating) {
+              this._isGenerating = false;
+              this._activeGeneratingTarget = undefined;
+              this.sendCipdReport();
+            }
+          }, 15000); // 15 seconds timeout
+
+          break;
+        }
+        case 'openDocs': {
+          vscode.env.openExternal(
+            vscode.Uri.parse('https://pigweed.dev/pw_ide/guide/vscode/'),
+          );
+          break;
+        }
+        case 'fileBug': {
+          vscode.env.openExternal(
+            vscode.Uri.parse('https://issues.pigweed.dev/issues?q=status:open'),
+          );
+          break;
+        }
+        case 'selectTarget': {
+          const targetName = data.data;
+          const targets = await availableTargets();
+          const target = targets.find((t) => t.name === targetName);
+
+          if (target) {
+            await setTargetWithClangd(
+              target,
+              this._activeFilesCache.writeToSettings,
+            );
+          }
+
+          break;
         }
       }
     });
@@ -206,15 +358,50 @@ export class WebviewProvider implements vscode.WebviewViewProvider {
 
   private async sendCipdReport() {
     let report = await getCipdReport();
+
+    if (report.isGenerating) {
+      this._isGenerating = false;
+      if (this._generatingTimeout) {
+        clearTimeout(this._generatingTimeout);
+        this._generatingTimeout = undefined;
+      }
+    }
+
     const pathForBazelBuildInterceptor = getBazelInterceptorPath();
     if (!pathForBazelBuildInterceptor) return;
     const bazelInterceptorExists = existsSync(pathForBazelBuildInterceptor);
-    const usePythonCompileCommandsGenerator =
-      settings.usePythonCompileCommandsGenerator();
+
+    const targets = await availableTargets();
+    const lastBuildPlatformCount = targets.length;
+
+    let activeFileCount = 0;
+    if (report.targetSelected) {
+      const selectedTarget = targets.find(
+        (t) => t.name === report.targetSelected,
+      );
+      if (selectedTarget) {
+        const files = await parseForSourceFiles(selectedTarget);
+        activeFileCount = files.size;
+      }
+    }
+
+    const isGenerating = this._isGenerating || report.isGenerating;
+    if (!isGenerating) {
+      this._activeGeneratingTarget = undefined;
+    }
+
     report = {
       ...report,
+      isGenerating,
+      activeGeneratingTarget: this._activeGeneratingTarget,
       isBazelInterceptorEnabled: bazelInterceptorExists,
-      usePythonCompileCommandsGenerator,
+      lastBuildPlatformCount,
+      activeFileCount,
+      availableTargets: targets.map((t) => ({
+        name: t.name,
+        displayName: t.displayName,
+        lastGeneratedAt: t.lastGeneratedAt,
+      })),
     };
     logging.info('getCipdReport reported: ' + JSON.stringify(report));
     this._view?.webview.postMessage({

@@ -175,6 +175,16 @@ pw_add_facade(pw_sync.interrupt_spin_lock STATIC
     interrupt_spin_lock.cc
 )
 
+pw_add_library(pw_sync.scoped_locker INTERFACE
+  HEADERS
+    public/pw_sync/scoped_locker.h
+  PUBLIC_INCLUDES
+    public
+  PUBLIC_DEPS
+    pw_sync.lock_annotations
+    pw_sync.lock_traits
+)
+
 pw_add_facade(pw_sync.thread_notification INTERFACE
   BACKEND
     pw_sync.thread_notification_BACKEND
@@ -223,13 +233,6 @@ pw_add_library(pw_sync.binary_semaphore_timed_thread_notification_backend INTERF
   PUBLIC_DEPS
     pw_chrono.system_clock
     pw_sync.binary_semaphore_thread_notification_backend
-)
-
-pw_add_library(pw_sync.yield_core INTERFACE
-  HEADERS
-    public/pw_sync/yield_core.h
-  PUBLIC_INCLUDES
-    public
 )
 
 pw_add_facade(pw_sync.condition_variable INTERFACE
@@ -284,6 +287,8 @@ pw_add_library(pw_sync.lock_testing STATIC
 pw_add_library(pw_sync.borrow_testing INTERFACE
   HEADERS
     public/pw_sync/test/borrow_testing.h
+  PUBLIC_INCLUDES
+    public
   PUBLIC_DEPS
     pw_sync.borrow
     pw_sync.lock_traits
@@ -292,6 +297,8 @@ pw_add_library(pw_sync.borrow_testing INTERFACE
 pw_add_library(pw_sync.timed_borrow_testing INTERFACE
   HEADERS
     public/pw_sync/test/timed_borrow_testing.h
+  PUBLIC_INCLUDES
+    public
   PUBLIC_DEPS
     pw_sync.borrow_testing
     pw_sync.timed_borrow
@@ -401,6 +408,19 @@ if(NOT "${pw_sync.interrupt_spin_lock_BACKEND}" STREQUAL "")
       pw_preprocessor
       pw_sync.interrupt_spin_lock
       pw_sync.borrow_testing
+    GROUPS
+      modules
+      pw_sync
+  )
+endif()
+
+if(NOT "${pw_chrono.system_clock_BACKEND}" STREQUAL "")
+  pw_add_test(pw_sync.scoped_locker_test
+    SOURCES
+      scoped_locker_test.cc
+    PRIVATE_DEPS
+      pw_sync.lock_testing
+      pw_sync.scoped_locker
     GROUPS
       modules
       pw_sync

@@ -85,7 +85,7 @@ search box containing all main menu item actions.
 Words separated by spaces are used to narrow down the match results. The order
 each word is entered does not matter.
 
-.. figure:: https://storage.googleapis.com/pigweed-media/pw_console/command_runner_main_menu.svg
+.. figure:: https://www.gstatic.com/pigweed/pw_console/command_runner_main_menu.svg
   :alt: Main menu item search dialog.
 
 ============================================  =====================
@@ -112,6 +112,11 @@ Function                                      Keys
 ============================================  =====================
 Switch focus to the next window or tab        :kbd:`Ctrl-Alt-n`
 Switch focus to the previous window or tab    :kbd:`Ctrl-Alt-p`
+
+Switch window or tab focus up.                :kbd:`Ctrl-w k`
+Switch window or tab focus down.              :kbd:`Ctrl-w j`
+Switch window or tab focus left.              :kbd:`Ctrl-w h`
+Switch window or tab focus right.             :kbd:`Ctrl-w l`
 
 Switch focus to the next UI element           :kbd:`Shift-Tab`
                                               :kbd:`Ctrl-Right`
@@ -631,8 +636,45 @@ Example Config
    # Default: dark
    ui_theme: high-contrast-dark
 
+   # Optional user defined UI themes.
+   # These are common color values that map to various TUI elements defined in:
+   # https://cs.opensource.google/pigweed/pigweed/+/main:pw_console/py/pw_console/style.py?q=pw_console_styles
+   #
+   # Colors values are strings of prompt_toolkit colors. Either hex '#RRGGBB' or
+   # values like 'ansired'. These strings should omit 'fg:' or 'bg:' as shown in
+   # prompt_toolkit documentation.
+   #
+   # See the docs page for more color examples:
+   # https://python-prompt-toolkit.readthedocs.io/en/latest/pages/advanced_topics/styling.html#style-strings
+   ui_themes:
+     # Unique theme name.
+     dark:
+       # Optional display name for use in the main menu.
+       display_name: 'dark'
+       default_bg: '#2e2e2e'
+       default_fg: '#eeeeee'
+       dim_bg: '#262626'
+       dim_fg: '#dfdfdf'
+       button_active_bg: '#626262'
+       button_inactive_bg: '#525252'
+       active_bg: '#525252'
+       active_fg: '#dfdfdf'
+       inactive_bg: '#3f3f3f'
+       inactive_fg: '#bfbfbf'
+       line_highlight_bg: '#525252'
+       selected_line_bg: '#626262'
+       dialog_bg: '#3c3c3c'
+       red_accent: '#ff6c6b'
+       orange_accent: '#da8548'
+       yellow_accent: '#ffcc66'
+       green_accent: '#98be65'
+       cyan_accent: '#66cccc'
+       blue_accent: '#6699cc'
+       purple_accent: '#a9a1e1'
+       magenta_accent: '#c678dd'
+
    # Default: pigweed-code
-   code_theme: material
+   code_theme: pigweed-code
 
    # Default: False
    swap_light_and_dark: False
@@ -669,10 +711,11 @@ Example Config
    # Default: False
    show_source_file: True
 
-   # Custom Column Ordering
+   # Default Column Ordering (global setting).
    # By default columns are ordered as:
    #   time, level, metadata1, metadata2, ..., message
    # The log 'message' is always the last value and not required in this list.
+   # This can be overridden on a per-window basis.
    column_order:
      # Column name lowercase
      - time
@@ -681,13 +724,14 @@ Example Config
      - metadata2
      - file
 
-   # Set default character widths for columns.
+   # Default character widths for columns (global setting).
+   # This can be overridden on a per-window basis.
    column_width:
      metadata1: 20
      metadata2: 15
 
-   # Set the default column visibility.
-   # Column name: Visible?
+   # Default column visibility (global setting).
+   # This can be overridden on a per-window basis.
    column_visibility:
      metadata1: True
      metadata2: false
@@ -695,17 +739,11 @@ Example Config
      py_logger: False
      file: False
 
-   # Deprecated option, please use 'column_visibility' instead.
-   #
-   # If True, any field not listed above in 'column_order'
-   # will be hidden in table view. Note it is better to use
-   # Default: False
-   column_order_omit_unspecified_columns: False
-
-   # Apply custom colors for column values
+   # Apply custom colors to specific column values.
    #   Color format: 'bg:#BG-HEX #FG-HEX STYLE'
    # All parts are optional.
    # Empty strings will leave styling unchanged.
+   # This can be overridden on a per-window basis.
    column_colors:
      # Column name
      time:
@@ -740,15 +778,18 @@ Example Config
        Device Logs:
          height: 33  # Weighted value for window height
          hidden: False  # Hide this window if True
+
        # Window 2
        Python Repl:
          height: 67
+
        # Window 3
        Host Logs:
          hidden: True
 
      # Second window group
      Group 2 tabbed:
+       # Window 1
        # This is a duplicate of the existing 'Device Logs' window.
        # The title is 'NEW DEVICE'
        NEW DEVICE:
@@ -763,14 +804,26 @@ Example Config
            module:
              # An inverted match will remove matching log lines
              regex-inverted: 'keyboard'
+
+       # Window 2
        NEW HOST:
          duplicate_of: Host Logs
          filters:
            all:
              string: 'FLASH'
+         # Custom window options may be applied to each window individually.
+         # Any of these may be overridden:
+         #
+         #   column_order
+         #   column_width
+         #   column_visibility
+         #   column_colors
+         #   table_mode: True
+         #   wrap_lines: False
 
      # Third window group
      Group 3 tabbed:
+       # Window 1
        # This is a brand new log Window
        Keyboard Logs - IBM:
          loggers:
@@ -786,10 +839,12 @@ Example Config
            all:
              regex: 'IBM Model M'
 
+       # Window 2
        # New log window that is populated by running a shell command.
        Android Logs:
          command: 'adb logcat'
 
+       # Window 3
        # New log window that is populated by running a shell command.
        Fuchsia Logs:
          command: 'ffx --machine json log'

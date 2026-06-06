@@ -15,11 +15,13 @@
 
 #include "pw_allocator/deallocator.h"
 #include "pw_allocator/pool.h"
-#include "pw_async2/context.h"
 #include "pw_async2/poll.h"
+#include "pw_async2/task.h"
 #include "pw_async2/waker.h"
 
 namespace pw::allocator {
+
+/// @submodule{pw_allocator,concrete}
 
 /// A wrapper around a Pool that allows for asynchronous allocation.
 ///
@@ -34,15 +36,18 @@ class AsyncPool : public Pool {
   /// pool.
   async2::Poll<void*> PendAllocate(async2::Context& context);
 
- private:
+ protected:
   /// @copydoc Pool::Allocate
   void* DoAllocate() override;
 
   /// @copydoc Deallocator::Deallocate
   void DoDeallocate(void* ptr) override;
 
+ private:
   Pool& pool_;
   async2::Waker waker_;
 };
+
+/// @}
 
 }  // namespace pw::allocator

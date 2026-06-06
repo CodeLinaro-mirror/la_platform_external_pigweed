@@ -369,10 +369,8 @@ class FakeSearchResults : public fidlbredr::testing::SearchResults_TestBase {
     peer_id_ = peer_id;
     attributes_ = std::move(attributes);
     if (result_cb_) {
-      result_cb_();
+      result_cb_(std::move(callback));
     }
-    callback(fidlbredr::SearchResults_ServiceFound_Result::WithResponse(
-        fidlbredr::SearchResults_ServiceFound_Response()));
   }
 
   bool closed() const { return closed_; }
@@ -384,7 +382,20 @@ class FakeSearchResults : public fidlbredr::testing::SearchResults_TestBase {
     return attributes_;
   }
 
-  void set_result_cb(fit::function<void()> cb) { result_cb_ = std::move(cb); }
+  using ResultCallback = fit::function<void(ServiceFoundCallback)>;
+  void set_result_cb(ResultCallback cb) { result_cb_ = std::move(cb); }
+  void set_result_cb(fit::function<void()> cb) {
+    result_cb_ = [result_cb =
+                      std::move(cb)](ServiceFoundCallback service_found_cb) {
+      if (result_cb) {
+        result_cb();
+      }
+      service_found_cb(
+          fidlbredr::SearchResults_ServiceFound_Result::WithResponse(
+              fidlbredr::SearchResults_ServiceFound_Response()));
+      return;
+    };
+  }
 
  private:
   bool closed_ = false;
@@ -392,7 +403,7 @@ class FakeSearchResults : public fidlbredr::testing::SearchResults_TestBase {
   std::optional<fuchsia::bluetooth::PeerId> peer_id_;
   std::optional<std::vector<fidlbredr::Attribute>> attributes_;
   size_t service_found_count_ = 0;
-  fit::function<void()> result_cb_;
+  ResultCallback result_cb_;
 
   void NotImplemented_(const std::string& name) override {
     FAIL() << name << " is not implemented";
@@ -2377,6 +2388,78 @@ TEST_F(ProfileServerTestFakeAdapter,
 }
 
 TEST_F(ProfileServerTestFakeAdapter,
+       L2capParametersExtRequestParametersFlushTimeoutCallbackOnChannelClosed) {
+  const bt::PeerId kPeerId;
+  const fuchsia::bluetooth::PeerId kFidlPeerId{kPeerId.value()};
+
+  FakeChannel::WeakPtr last_channel;
+  adapter()->fake_bredr()->set_l2cap_channel_callback(
+      [&](FakeChannel::WeakPtr chan) { last_channel = chan; });
+
+  // Set L2CAP channel parameters
+  fidlbredr::L2capParameters l2cap_params;
+  fidlbredr::ConnectParameters conn_params;
+  l2cap_params.set_psm(fidlbredr::PSM_AVDTP);
+  conn_params.set_l2cap(std::move(l2cap_params));
+
+  std::optional<fidlbredr::Channel> response_channel;
+  client()->Connect(kFidlPeerId,
+                    std::move(conn_params),
+                    [&](fidlbredr::Profile_Connect_Result result) {
+                      ASSERT_TRUE(result.is_response());
+                      response_channel = std::move(result.response().channel);
+                    });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(last_channel.is_alive());
+  ASSERT_TRUE(response_channel.has_value());
+
+  fidlbredr::L2capParametersExtPtr l2cap_client =
+      response_channel->mutable_ext_l2cap()->Bind();
+  bool l2cap_client_closed = false;
+  l2cap_client.set_error_handler(
+      [&](zx_status_t /*status*/) { l2cap_client_closed = true; });
+
+  bt::hci::ResultCallback<> pending_flush_timeout_cb;
+  last_channel->set_flush_timeout_callback(
+      [&](auto /*flush_timeout*/, bt::hci::ResultCallback<> callback) {
+        pending_flush_timeout_cb = std::move(callback);
+      });
+
+  // Send a request with a flush timeout so that it executes the lambda callback
+  // asynchronously.
+  fbt::ChannelParameters request_chan_params;
+  request_chan_params.set_flush_timeout(100);
+  std::optional<fbt::ChannelParameters> result_chan_params;
+  l2cap_client->RequestParameters(
+      std::move(request_chan_params),
+      [&](fidlbredr::L2capParametersExt_RequestParameters_Result new_params) {
+        result_chan_params = new_params.response().ResultValue_();
+      });
+
+  // Process RequestParameters message
+  RunLoopUntilIdle();
+  ASSERT_TRUE(pending_flush_timeout_cb);
+
+  // Closing the channel should close l2cap_client.
+  last_channel->Close();
+  // Destroy the channel (like the real LogicalLink would) while the async
+  // SetBrEdrAutomaticFlushTimeout callback is still pending.
+  EXPECT_TRUE(adapter()->fake_bredr()->DestroyChannel(last_channel->id()));
+
+  // Execute the pending callback. It should gracefully handle the dead pointer
+  // and return without crashing.
+  pending_flush_timeout_cb(fit::ok());
+
+  // Process the channel closure and the error handler logic asynchronously.
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(l2cap_client_closed);
+  EXPECT_FALSE(result_chan_params.has_value());
+  l2cap_client.Unbind();
+  RunLoopUntilIdle();
+}
+
+TEST_F(ProfileServerTestFakeAdapter,
        AudioDirectionExtRequestParametersClosedOnChannelClosed) {
   const bt::PeerId kPeerId;
   const fuchsia::bluetooth::PeerId kFidlPeerId{kPeerId.value()};
@@ -2450,7 +2533,7 @@ TEST_F(ProfileServerTestFakeAdapter,
   params.view().version_supported().minor_number().Write(98);
   params.view().a2dp_source_offload_capability_mask().aac().Write(true);
   adapter()->mutable_state().android_vendor_capabilities =
-      bt::gap::AndroidVendorCapabilities::New(params.view());
+      bt::gap::AndroidVendorCapabilities::New(params.view(), 0);
 
   // Set L2CAP channel parameters
   fidlbredr::L2capParameters l2cap_params;
@@ -2527,7 +2610,7 @@ TEST_P(ProfileServerInvalidSamplingFrequencyTest, SbcInvalidSamplingFrequency) {
   params.view().version_supported().minor_number().Write(98);
   params.view().a2dp_source_offload_capability_mask().sbc().Write(true);
   adapter()->mutable_state().android_vendor_capabilities =
-      bt::gap::AndroidVendorCapabilities::New(params.view());
+      bt::gap::AndroidVendorCapabilities::New(params.view(), 0);
 
   // set up a fake channel and connection
   FakeChannel::WeakPtr fake_channel;
@@ -2613,27 +2696,32 @@ class AndroidSupportedFeaturesTest
           std::pair<bool /*android_vendor_support*/,
                     uint32_t /*android_vendor_capabilities*/>> {};
 
+void AddAndroidVendorExtSupport(bt::gap::testing::FakeAdapter* adapter,
+                                const uint32_t a2dp_offload_capabilities) {
+  adapter->mutable_state().controller_features |=
+      FeaturesBits::kAndroidVendorExtensions;
+
+  bt::StaticPacket<
+      android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
+      params;
+  params.SetToZeros();
+  params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
+  params.view().version_supported().major_number().Write(0);
+  params.view().version_supported().minor_number().Write(98);
+  params.view()
+      .a2dp_source_offload_capability_mask()
+      .BackingStorage()
+      .UncheckedWriteUInt(a2dp_offload_capabilities);
+  adapter->mutable_state().android_vendor_capabilities =
+      bt::gap::AndroidVendorCapabilities::New(params.view(), 0);
+}
+
 TEST_P(AndroidSupportedFeaturesTest, AudioOffloadExtGetSupportedFeatures) {
   const bool android_vendor_ext_support = GetParam().first;
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -2704,22 +2792,7 @@ TEST_P(AndroidSupportedFeaturesTest, AudioOffloadExtStartAudioOffloadSuccess) {
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -2811,22 +2884,7 @@ TEST_P(AndroidSupportedFeaturesTest, AudioOffloadExtStartAudioOffloadFail) {
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -2924,22 +2982,7 @@ TEST_P(AndroidSupportedFeaturesTest,
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -3033,22 +3076,7 @@ TEST_P(AndroidSupportedFeaturesTest,
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -3132,22 +3160,7 @@ TEST_P(AndroidSupportedFeaturesTest, AudioOffloadControllerStopSuccess) {
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -3252,22 +3265,7 @@ TEST_P(AndroidSupportedFeaturesTest, AudioOffloadControllerStopFail) {
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -3375,22 +3373,7 @@ TEST_P(AndroidSupportedFeaturesTest,
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -3507,22 +3490,7 @@ TEST_P(AndroidSupportedFeaturesTest,
   const uint32_t a2dp_offload_capabilities = GetParam().second;
 
   if (android_vendor_ext_support) {
-    adapter()->mutable_state().controller_features |=
-        FeaturesBits::kAndroidVendorExtensions;
-
-    bt::StaticPacket<
-        android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
-        params;
-    params.SetToZeros();
-    params.view().status().Write(pw::bluetooth::emboss::StatusCode::SUCCESS);
-    params.view().version_supported().major_number().Write(0);
-    params.view().version_supported().minor_number().Write(98);
-    params.view()
-        .a2dp_source_offload_capability_mask()
-        .BackingStorage()
-        .UncheckedWriteUInt(a2dp_offload_capabilities);
-    adapter()->mutable_state().android_vendor_capabilities =
-        bt::gap::AndroidVendorCapabilities::New(params.view());
+    AddAndroidVendorExtSupport(adapter(), a2dp_offload_capabilities);
   }
 
   const bt::PeerId peer_id(1);
@@ -3728,6 +3696,126 @@ TEST_F(ProfileServerTestFakeAdapter, FullUuidSearchResultRelayedToFidlClient) {
   EXPECT_EQ(search_results.attributes().value()[0].id(), attr_id);
   EXPECT_EQ(search_results.attributes().value()[0].element().url(),
             std::string("https://foobar.dev"));
+}
+
+TEST_F(ProfileServerTestFakeAdapter, SearchResultsFlowControl) {
+  fidlbredr::SearchResultsHandle search_results_handle;
+  FakeSearchResults search_results(search_results_handle.NewRequest(),
+                                   dispatcher());
+
+  std::deque<FakeSearchResults::ServiceFoundCallback> result_cbs;
+  search_results.set_result_cb([this, &result_cbs](auto&& cb) {
+    EXPECT_NE(lease_provider().lease_count(), 0u);
+    result_cbs.push_back(std::move(cb));
+  });
+
+  auto complete_one_cb = [&result_cbs] {
+    ASSERT_FALSE(result_cbs.empty());
+    auto cb = std::move(result_cbs.front());
+    result_cbs.pop_front();
+    cb(fidlbredr::SearchResults_ServiceFound_Result::WithResponse(
+        fidlbredr::SearchResults_ServiceFound_Response()));
+  };
+
+  fidlbredr::ServiceClassProfileIdentifier search_uuid =
+      fidlbredr::ServiceClassProfileIdentifier::AUDIO_SINK;
+
+  EXPECT_EQ(adapter()->fake_bredr()->registered_searches().size(), 0u);
+  EXPECT_EQ(search_results.service_found_count(), 0u);
+
+  // FIDL client registers a service search.
+  fidlbredr::ProfileSearchRequest request;
+  request.set_service_uuid(search_uuid);
+  request.set_attr_ids({});
+  request.set_results(std::move(search_results_handle));
+  client()->Search(std::move(request));
+  RunLoopUntilIdle();
+  EXPECT_EQ(lease_provider().lease_count(), 0u);
+  EXPECT_EQ(adapter()->fake_bredr()->registered_searches().size(), 1u);
+
+  // Trigger a match on the service search with some data. Should be received by
+  // the FIDL client.
+  bt::PeerId peer_id = bt::PeerId{10};
+  bt::UUID uuid(static_cast<uint32_t>(search_uuid));
+
+  // Send max unacked results.
+  for (size_t i = 0; i < ProfileServer::kMaxUnackedSearchResults; ++i) {
+    bt::sdp::AttributeId attr_id = 50 + i;  // Random Attribute ID
+    bt::sdp::DataElement elem = bt::sdp::DataElement();
+    elem.SetUrl("https://foobar.dev/" + std::to_string(i));
+    auto attributes = std::map<bt::sdp::AttributeId, bt::sdp::DataElement>();
+    attributes.emplace(attr_id, std::move(elem));
+
+    adapter()->fake_bredr()->TriggerServiceFound(
+        peer_id, uuid, std::move(attributes));
+    RunLoopUntilIdle();
+
+    EXPECT_EQ(result_cbs.size(), i + 1);
+    EXPECT_EQ(search_results.service_found_count(), i + 1);
+    EXPECT_EQ(search_results.attributes().value()[0].id(), attr_id);
+    EXPECT_EQ(search_results.attributes().value()[0].element().url(),
+              "https://foobar.dev/" + std::to_string(i));
+  }
+
+  // Send two more results. These should be queued and not sent to the client.
+  bt::sdp::AttributeId attr_id_excess_1 = 100;
+  bt::sdp::DataElement elem_excess_1 = bt::sdp::DataElement();
+  elem_excess_1.SetUrl("https://foobar.dev/excess_1");
+  auto attributes_excess_1 =
+      std::map<bt::sdp::AttributeId, bt::sdp::DataElement>();
+  attributes_excess_1.emplace(attr_id_excess_1, std::move(elem_excess_1));
+  adapter()->fake_bredr()->TriggerServiceFound(
+      peer_id, uuid, std::move(attributes_excess_1));
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(result_cbs.size(), ProfileServer::kMaxUnackedSearchResults);
+  EXPECT_EQ(search_results.service_found_count(),
+            ProfileServer::kMaxUnackedSearchResults);
+
+  bt::sdp::AttributeId attr_id_excess_2 = 101;
+  bt::sdp::DataElement elem_excess_2 = bt::sdp::DataElement();
+  elem_excess_2.SetUrl("https://foobar.dev/excess_2");
+  auto attributes_excess_2 =
+      std::map<bt::sdp::AttributeId, bt::sdp::DataElement>();
+  attributes_excess_2.emplace(attr_id_excess_2, std::move(elem_excess_2));
+  adapter()->fake_bredr()->TriggerServiceFound(
+      peer_id, uuid, std::move(attributes_excess_2));
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(result_cbs.size(), ProfileServer::kMaxUnackedSearchResults);
+  EXPECT_EQ(search_results.service_found_count(),
+            ProfileServer::kMaxUnackedSearchResults);
+
+  // Ack one result. The first excess result should now be sent.
+  complete_one_cb();
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(result_cbs.size(), ProfileServer::kMaxUnackedSearchResults);
+  EXPECT_EQ(search_results.service_found_count(),
+            ProfileServer::kMaxUnackedSearchResults + 1);
+  EXPECT_EQ(search_results.attributes().value()[0].id(), attr_id_excess_1);
+  EXPECT_EQ(search_results.attributes().value()[0].element().url(),
+            "https://foobar.dev/excess_1");
+
+  // Ack another result. The second excess result should now be sent.
+  complete_one_cb();
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(result_cbs.size(), ProfileServer::kMaxUnackedSearchResults);
+  EXPECT_EQ(search_results.service_found_count(),
+            ProfileServer::kMaxUnackedSearchResults + 2);
+  EXPECT_EQ(search_results.attributes().value()[0].id(), attr_id_excess_2);
+  EXPECT_EQ(search_results.attributes().value()[0].element().url(),
+            "https://foobar.dev/excess_2");
+
+  // Ack all remaining results.
+  while (!result_cbs.empty()) {
+    complete_one_cb();
+    RunLoopUntilIdle();
+  }
+
+  EXPECT_EQ(search_results.service_found_count(),
+            ProfileServer::kMaxUnackedSearchResults + 2);
 }
 
 TEST_F(ProfileServerTestFakeAdapter, SearchWithMissingUuidFails) {

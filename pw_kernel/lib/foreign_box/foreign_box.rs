@@ -11,38 +11,17 @@
 // WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 // License for the specific language governing permissions and limitations under
 // the License.
-
-// This module uses the std test harness to allow catching of panics.
-#![cfg_attr(not(test), no_std)]
+#![no_std]
+#![cfg_attr(test, no_main)]
 
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, offset_of};
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use pw_atomic::AtomicUsize;
-
-macro_rules! local_panic {
-    ($msg:literal $(,)?) => {{
-        if cfg!(feature = "core_panic") {
-            panic!($msg);
-        } else {
-            pw_assert::panic!($msg);
-        }
-
-    }};
-
-    ($msg:literal, $($args:expr),* $(,)?) => {{
-        #[allow(clippy::unnecessary_cast)]
-        if cfg!(feature = "core_panic") {
-            panic!($msg, $($args),*);
-        } else {
-            pw_assert::panic!($msg, $($args),*);
-        }
-    }};
-}
 
 pub struct ForeignBox<T: ?Sized> {
     inner: NonNull<T>,
@@ -88,7 +67,7 @@ impl<T: ?Sized> ForeignBox<T> {
     #[must_use]
     pub unsafe fn new_from_ptr(ptr: *mut T) -> Self {
         let Some(ptr) = NonNull::new(ptr) else {
-            local_panic!("Null pointer");
+            pw_assert::panic!("Null pointer");
         };
         unsafe { Self::new(ptr) }
     }
@@ -121,7 +100,7 @@ impl<T: ?Sized> ForeignBox<T> {
 impl<T: ?Sized> Drop for ForeignBox<T> {
     fn drop(&mut self) {
         if !self.consumed {
-            local_panic!(
+            pw_assert::panic!(
                 "ForeignBox@{:08x} dropped before being consumed!",
                 self.inner.as_ptr().cast::<()>() as usize
             );
@@ -222,10 +201,53 @@ impl<A: AtomicUsize, T: ?Sized> ForeignRcState<A, T> {
         // lifecycle.
         ForeignRc { state: self }
     }
+
+    pub fn ref_count(&self) -> &A {
+        &self.ref_count
+    }
+}
+
+impl<A: AtomicUsize, T: Sized> ForeignRcState<A, T> {
+    /// Return a new [`ForeignRc`] from a reference to a [`ForeignRcState`]'s
+    /// inner storage.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `inner: &T` is a reference storage that
+    /// is contained inside a [`ForeignRcState<A, T>`].
+    pub unsafe fn create_ref_from_inner(inner: &T) -> ForeignRc<A, T> {
+        let inner = NonNull::from_ref(inner);
+        let state: &Self = unsafe { inner.byte_sub(offset_of!(Self, inner)).cast().as_ref() };
+        state.ref_count.fetch_add(1, Ordering::SeqCst);
+        ForeignRc { state }
+    }
 }
 
 pub struct ForeignRc<A: AtomicUsize + 'static, T: ?Sized + 'static> {
     state: &'static ForeignRcState<A, T>,
+}
+
+impl<A: AtomicUsize, T: ?Sized> ForeignRc<A, T> {
+    #[must_use]
+    pub fn state(&self) -> &ForeignRcState<A, T> {
+        self.state
+    }
+
+    #[doc(hidden)]
+    /// Map a `ForeignRc` into a compatible type.
+    ///
+    /// # Safety
+    /// The caller must guarantee that the `map` closure returns a reference
+    /// pointing to the same address and byte range as was passed in.
+    pub unsafe fn map<U: ?Sized>(
+        self,
+        map: impl Fn(&ForeignRcState<A, T>) -> &ForeignRcState<A, U>,
+    ) -> ForeignRc<A, U> {
+        // Ensure the destructor is not run to avoid decrementing the refcount.
+        let this = core::mem::ManuallyDrop::new(self);
+        ForeignRc {
+            state: map(this.state),
+        }
+    }
 }
 
 impl<A: AtomicUsize, T: ?Sized> Deref for ForeignRc<A, T> {
@@ -275,78 +297,178 @@ impl<A: AtomicUsize, T: ?Sized> Drop for ForeignRc<A, T> {
     }
 }
 
+/// Upcasts a [`ForeignRc`] from a concrete type to a `dyn Trait` that the concrete
+/// type implements
+#[macro_export]
+macro_rules! upcast_foreign_rc {
+    ($rc:expr => dyn $trait:ident $(<$($trait_tyvar:ident),*>)? ) => {{
+        use $crate::ForeignRcState;
+        let rc = $rc;
+        // SAFETY: The closure passed to `.map()` fulfils the precondition that
+        // the returned reference points to the same place as the passed in reference.
+        unsafe {
+            rc.map(|inner: &ForeignRcState<_, _>|
+                -> &ForeignRcState<_, dyn $trait $(<$($trait_tyvar),*>)?> { inner })
+        }
+    }};
+}
+
+/// Helper type to declare a static value with runtime initialization.
+///
+/// # Safety
+/// The user must ensure that [`StaticStorage::init()`] is only called once.
+#[doc(hidden)]
+pub struct StaticStorage<T> {
+    inner: UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+
+impl<T> StaticStorage<T> {
+    /// Initialize a new `StaticStorage`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inner: UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+
+    /// Initialize the value in the `StaticStorage` and return a mutable
+    /// reference to it.
+    ///
+    /// # Safety
+    /// The user must ensure that this method is only called once.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn init(&self, val: T) -> &mut T {
+        unsafe { (*self.inner.get()).write(val) }
+    }
+
+    /// Return the address of the underlying storage as an untyped pointer.
+    ///
+    /// There are circumstances where the address of the static storage needs to
+    /// be known at `const` time. One example of this is adding debug annotation
+    /// to an image.
+    ///
+    /// # Safety
+    ///
+    /// It is up to the caller to ensure that all uses of the returned addresses
+    /// are safe and sound with respect to uses of `init()`
+    pub const unsafe fn address(&self) -> *const () {
+        self.inner.get() as *const ()
+    }
+}
+
+// SAFETY: By contract, the user will only call `init()` once therefore only
+// creating a single reference to the inner data.
+unsafe impl<T> Sync for StaticStorage<T> {}
+
+/// Declare a [`ForeignBox`] in static storage that is runtime initialized.
+///
+/// # Safety
+/// Caller must ensure that the macro is executed only once.
+#[macro_export]
+macro_rules! static_foreign_box {
+    ($ty:ty, $init:expr) => {{
+        unsafe fn declare_static(val: $ty) -> &'static mut $ty {
+            use $crate::StaticStorage;
+
+            static STORAGE: StaticStorage<$ty> = StaticStorage::new();
+            unsafe { STORAGE.init(val) }
+        }
+        let r = declare_static($init);
+
+        // ForeignBox created outside of function to allow type coercion.
+        $crate::ForeignBox::new(NonNull::from_ref(r))
+    }};
+}
+
+/// Declare a [`ForeignRc`] in static storage that is runtime initialized.
+///
+/// # Safety
+/// Caller must ensure that the macro is executed only once.
+#[macro_export]
+macro_rules! static_foreign_rc {
+    ($atomic_usize:ty, $ty:ty, $init:expr) => {{
+        unsafe fn declare_static(val: $ty) -> $crate::ForeignRc<$atomic_usize, $ty> {
+            use $crate::{ForeignRcState, StaticStorage};
+
+            static STORAGE: StaticStorage<ForeignRcState<$atomic_usize, $ty>> =
+                StaticStorage::new();
+            unsafe {
+                let r = STORAGE.init(ForeignRcState::new(val));
+                r.create_first_ref()
+            }
+        }
+
+        declare_static($init)
+    }};
+}
+
 #[cfg(test)]
 mod tests {
-    // Ensure that the console backend (needed for pw_log) is linked.
-    use console_backend as _;
+    use unittest::test;
 
     use super::*;
+
     #[test]
-    fn consume_returns_the_same_pointer() {
+    fn consume_returns_the_same_pointer() -> unittest::Result<()> {
         let mut value = 0xdecafbad_u32;
         let ptr = &raw mut value;
         let foreign_box = unsafe { ForeignBox::new(NonNull::new_unchecked(ptr)) };
         let consumed_ptr = foreign_box.consume();
 
-        assert_eq!(ptr, consumed_ptr.as_ptr());
-    }
-
-    #[should_panic]
-    #[test]
-    fn non_consumed_box_panics_when_dropped() {
-        let mut value = 0xdecafbad_u32;
-        let ptr = &raw mut value;
-        let _foreign_box = unsafe { ForeignBox::new(NonNull::new_unchecked(ptr)) };
-
-        // Should panic when foreign_box is dropped as it goes out of scope.
+        unittest::assert_eq!(ptr, consumed_ptr.as_ptr());
+        Ok(())
     }
 
     #[test]
-    fn value_can_be_read_through_as_ref() {
+    fn value_can_be_read_through_as_ref() -> unittest::Result<()> {
         let mut value = 0xdecafbad_u32;
         let ptr = &raw mut value;
         let foreign_box = unsafe { ForeignBox::new(NonNull::new_unchecked(ptr)) };
-        assert_eq!(value, *(foreign_box.as_ref()));
+        unittest::assert_eq!(value, *(foreign_box.as_ref()));
 
         // Prevent foreign_box from being dropped.
         let _ = foreign_box.consume();
+        Ok(())
     }
 
     #[test]
-    fn value_can_be_modified_through_as_mut() {
+    fn value_can_be_modified_through_as_mut() -> unittest::Result<()> {
         let mut value = 0xdecafbad_u32;
         let ptr = &raw mut value;
         let mut foreign_box = unsafe { ForeignBox::new(NonNull::new_unchecked(ptr)) };
         *(foreign_box.as_mut()) = 0xcafecafe;
 
-        assert_eq!(unsafe { ptr.read_volatile() }, 0xcafecafe);
+        unittest::assert_eq!(unsafe { ptr.read_volatile() }, 0xcafecafe);
 
         // Prevent foreign_box from being dropped.
         let _ = foreign_box.consume();
+        Ok(())
     }
 
     #[test]
-    fn value_can_be_read_through_deref() {
+    fn value_can_be_read_through_deref() -> unittest::Result<()> {
         let mut value = 0xdecafbad_u32;
         let ptr = &raw mut value;
         let foreign_box = unsafe { ForeignBox::new(NonNull::new_unchecked(ptr)) };
-        assert_eq!(value, *foreign_box);
+        unittest::assert_eq!(value, *foreign_box);
 
         // Prevent foreign_box from being dropped.
         let _ = foreign_box.consume();
+        Ok(())
     }
 
     #[test]
-    fn value_can_be_modified_through_deref_mut() {
+    fn value_can_be_modified_through_deref_mut() -> unittest::Result<()> {
         let mut value = 0xdecafbad_u32;
         let ptr = &raw mut value;
         let mut foreign_box = unsafe { ForeignBox::new(NonNull::new_unchecked(ptr)) };
         *foreign_box = 0xcafecafe;
 
-        assert_eq!(unsafe { ptr.read_volatile() }, 0xcafecafe);
+        unittest::assert_eq!(unsafe { ptr.read_volatile() }, 0xcafecafe);
 
         // Prevent foreign_box from being dropped.
         let _ = foreign_box.consume();
+        Ok(())
     }
 
     trait TestDynTrait {
@@ -380,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_dynamic_dispatch() {
+    fn supports_dynamic_dispatch() -> unittest::Result<()> {
         let mut times_one_val = TimesOne { val: 10 };
         let ptr = &raw mut times_one_val;
         let times_one_box = unsafe { ForeignBox::<dyn TestDynTrait>::new_from_ptr(ptr) };
@@ -389,45 +511,32 @@ mod tests {
         let ptr = &raw mut times_two_val;
         let times_two_box = unsafe { ForeignBox::<dyn TestDynTrait>::new_from_ptr(ptr) };
 
-        assert_eq!(get_number(&times_one_box), 10);
-        assert_eq!(get_number(&times_two_box), 20);
+        unittest::assert_eq!(get_number(&times_one_box), 10);
+        unittest::assert_eq!(get_number(&times_two_box), 20);
 
         times_one_box.consume();
         times_two_box.consume();
+        Ok(())
     }
 
     #[test]
-    fn rc_box_ref_count_is_correct() {
-        let state = ForeignRcState::<core::sync::atomic::AtomicUsize, _>::new(0xdecafbad_u32);
-        let state = Box::leak(Box::new(state));
-        assert_eq!(state.ref_count.load(Ordering::SeqCst), 1);
-
-        // SAFETY: We haven't called any methods on `state` (okay, we loaded the
-        // `ref_count`, but that doesn't modify anything).
-        let rc = unsafe { state.create_first_ref() };
-
-        assert_eq!(rc.state.ref_count.load(Ordering::SeqCst), 1);
-
-        let r1 = rc.clone();
-        assert_eq!(rc.state.ref_count.load(Ordering::SeqCst), 2);
-
-        let r2 = rc.clone();
-        assert_eq!(rc.state.ref_count.load(Ordering::SeqCst), 3);
-
-        drop(r1);
-        assert_eq!(rc.state.ref_count.load(Ordering::SeqCst), 2);
-
-        drop(r2);
-        assert_eq!(rc.state.ref_count.load(Ordering::SeqCst), 1);
+    fn static_foreign_box_can_be_created_and_consumed() -> unittest::Result<()> {
+        let b = unsafe { static_foreign_box!(u32, 42) };
+        unittest::assert_eq!(*b, 42);
+        let ptr = b.consume();
+        unittest::assert_eq!(unsafe { ptr.read() }, 42);
+        Ok(())
     }
 
     #[test]
-    fn rc_box_can_be_read_through_deref() {
-        let state = ForeignRcState::<core::sync::atomic::AtomicUsize, _>::new(0xdecafbad_u32);
-        let state = Box::leak(Box::new(state));
-        // SAFETY: We haven't called any methods on `state`.
-        let rc = unsafe { state.create_first_ref() };
-
-        assert_eq!(*rc, 0xdecafbad_u32);
+    fn static_foreign_rc_ref_count_is_correct() -> unittest::Result<()> {
+        let rc = unsafe { static_foreign_rc!(core::sync::atomic::AtomicUsize, u32, 42) };
+        unittest::assert_eq!(*rc, 42);
+        unittest::assert_eq!(rc.state.ref_count.load(Ordering::SeqCst), 1);
+        let rc2 = rc.clone();
+        unittest::assert_eq!(rc.state.ref_count.load(Ordering::SeqCst), 2);
+        drop(rc2);
+        unittest::assert_eq!(rc.state.ref_count.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 }

@@ -45,7 +45,7 @@ if (current_toolchain != default_toolchain) {
       "PW_BOOT_CODE_SIZE=0x30000",
 
       # TODO: b/235348465 - Currently "pw_tokenizer/detokenize_test" requires at
-      # least 6K bytes in heap when using pw_malloc:bucket_block_allocator.
+      # least 6K bytes in heap when using pw_malloc:bucket_allocator.
       # The heap size required for tests should be investigated.
       "PW_BOOT_HEAP_SIZE=4M",
 
@@ -74,7 +74,7 @@ if (current_toolchain != default_toolchain) {
       "PW_BOOT_FLASH_SIZE=0x30000",
 
       # TODO: b/235348465 - Currently "pw_tokenizer/detokenize_test" requires at
-      # least 6K bytes in heap when using pw_malloc:bucket_block_allocator.
+      # least 6K bytes in heap when using pw_malloc:bucket_allocator.
       # The heap size required for tests should be investigated.
       "PW_BOOT_HEAP_SIZE=4M",
 
@@ -100,11 +100,11 @@ if (current_toolchain != default_toolchain) {
       "$dir_pw_boot",
       "$dir_pw_boot_cortex_m",
       "$dir_pw_malloc",
+      "$dir_pw_memory:busy_wait_forever",
       "$dir_pw_preprocessor",
       "$dir_pw_string",
       "$dir_pw_sys_io_emcraft_sf2",
       "$dir_pw_system",
-      "$dir_pw_toolchain:infinite_loop",
       "$pw_external_freertos",
       "$pw_external_freertos:support",
     ]

@@ -19,13 +19,13 @@
 #include <utility>
 
 #include "pw_allocator/capability.h"
+#include "pw_allocator/deallocator.h"
 #include "pw_allocator/hardening.h"
 
 namespace pw {
 
 // Forward declarations.
 class Allocator;
-class Deallocator;
 
 namespace allocator::internal {
 
@@ -35,14 +35,14 @@ struct Empty {};
 
 /// This class simply provides type-erased static methods to check capabilities
 /// and manage memory in a managed pointer. This allows `ManagedPtr<T>` to
-/// be declared without a complete declaration of `Allocator` or
-/// `Deallocator`, breaking the dependency cycle between `ManagedPtr<T>` and
-/// `Allocator`methods including `MakeUnique<T>()` and `MakeShared<T>()`.
+/// be declared without a complete declaration of `Allocator`, breaking the
+/// dependency cycle between `ManagedPtr<T>` and `Allocator`methods including
+/// `MakeUnique<T>()` and `MakeShared<T>()`.
 class BaseManagedPtr {
  protected:
-  static bool HasCapability(Deallocator* deallocator, Capability capability);
-  static void Deallocate(Deallocator* deallocator, void* ptr);
-  static bool Resize(Allocator* deallocator, void* ptr, size_t new_size);
+  static bool HasCapability(pw::Allocator* deallocator, Capability capability);
+  static void Deallocate(pw::Allocator* deallocator, void* ptr);
+  static bool Resize(pw::Allocator* deallocator, void* ptr, size_t new_size);
 };
 
 /// This class extends `BaseManagerPtr` to provide type checking for methods
@@ -56,13 +56,7 @@ class WeakManagedPtr : public BaseManagedPtr {
                                           T>;
 
   template <typename U>
-  constexpr void CheckAssignable() {
-    static_assert(
-        std::is_assignable_v<element_type*&,
-                             typename WeakManagedPtr<U>::element_type*>,
-        "Attempted to construct a WeakManagedPtr<T> from a WeakManagedPtr<U> "
-        "where U* is not assignable to T*.");
-  }
+  constexpr void CheckAssignable();
 
  private:
   // Allow WeakManagedPtr<T> to access WeakManagedPtr<U> and vice versa.
@@ -84,8 +78,7 @@ class ManagedPtr : public WeakManagedPtr<T> {
   using element_type = typename Base::element_type;
 
  public:
-  // Derived classes must explicitly provide any copy- and/or move- constructors
-  // and assignment operators they intend to support.
+  // Not copyable.
   ManagedPtr(const ManagedPtr&) = delete;
   ManagedPtr& operator=(const ManagedPtr&) = delete;
 
@@ -95,101 +88,70 @@ class ManagedPtr : public WeakManagedPtr<T> {
   /// `nullptr` checking should instead use `if (foo == nullptr)`.
   explicit operator bool() const = delete;
 
-  /// Returns whether this `ManagedPtr` is in an "empty" (`nullptr`) state.
-  bool operator==(std::nullptr_t) const { return value_ == nullptr; }
-
-  /// Returns whether this `ManagedPtr` is not in an "empty" (`nullptr`)
-  /// state.
-  bool operator!=(std::nullptr_t) const { return value_ != nullptr; }
-
   /// Returns the underlying (possibly null) pointer.
-  constexpr element_type* get() const noexcept { return value_; }
+  constexpr element_type* get() const noexcept { return ptr_; }
 
   /// Permits accesses to members of `T` via `ptr->Member`.
   ///
   /// The behavior of this operation is undefined if this `ManagedPtr` is in
   /// an "empty" (`nullptr`) state.
-  constexpr element_type* operator->() const noexcept {
-    if constexpr (Hardening::kIncludesRobustChecks) {
-      PW_ASSERT(value_ != nullptr);
-    }
-    return value_;
-  }
+  constexpr element_type* operator->() const noexcept;
 
-  /// Returns a reference to any underlying value.
+  /// Returns a reference to any underlying object.
   ///
   /// The behavior of this operation is undefined if this `ManagedPtr` is in
   /// an "empty" (`nullptr`) state.
-  constexpr element_type& operator*() const {
-    if constexpr (Hardening::kIncludesRobustChecks) {
-      PW_ASSERT(value_ != nullptr);
-    }
-    return *value_;
-  }
+  constexpr element_type& operator*() const;
 
   /// Returns a reference to the element at the given index.
   ///
   /// The behavior of this operation is undefined if this `ManagedPtr` is in
   /// an "empty" (`nullptr`) state.
-  constexpr element_type& operator[](size_t index) const {
-    static_assert(std::is_array_v<T>,
-                  "operator[] cannot be called with non-array types");
-    if constexpr (Hardening::kIncludesRobustChecks) {
-      PW_ASSERT(value_ != nullptr);
-    }
-    return value_[index];
-  }
+  constexpr element_type& operator[](size_t index) const;
 
  protected:
   constexpr ManagedPtr() = default;
 
-  /// Constructs a `ManagedPtr` from an already-allocated value and size.
-  constexpr explicit ManagedPtr(element_type* value) : value_(value) {}
+  /// Constructs a `ManagedPtr` from an already-allocated object and size.
+  constexpr explicit ManagedPtr(element_type* ptr) : ptr_(ptr) {}
+
+  /// Returns whether this `ManagedPtr` is in an "empty" (`nullptr`) state.
+  [[nodiscard]] bool Equals(std::nullptr_t) const { return ptr_ == nullptr; }
+
+  /// Returns whether this `ManagedPtr` points at the same object.
+  [[nodiscard]] bool Equals(const ManagedPtr& other) const {
+    return ptr_ == other.ptr_;
+  }
 
   /// Copies details from another object without releasing it.
   template <typename U>
-  void CopyFrom(const ManagedPtr<U>& other) {
-    Base::template CheckAssignable<U>();
-    value_ = other.value_;
-  }
+  void CopyFrom(const ManagedPtr<U>& other);
 
-  /// Releases a value from the `ManagedPtr`.
+  /// Releases an object from being managed by the `ManagedPtr`.
   ///
-  /// After this call, the object will have an "empty" (`nullptr`) value.
-  element_type* Release() {
-    element_type* value = value_;
-    value_ = nullptr;
-    return value;
-  }
+  /// After this call, the object will have an "empty" (`nullptr`) pointer.
+  element_type* Release();
 
   /// Swaps the managed pointer and deallocator of this and another object.
-  void Swap(ManagedPtr& other) noexcept { std::swap(value_, other.value_); }
+  void Swap(ManagedPtr& other) noexcept;
 
   /// Destroys the objects in this object's memory without deallocating it.
   ///
   /// This will fail to compile if it is called with an array type.
-  void Destroy() {
-    static_assert(!std::is_array_v<T>,
-                  "Destroy() cannot be called with array types");
-    std::destroy_at(value_);
-  }
+  void Destroy();
 
   /// Destroys the objects in this object's memory without deallocating it.
   ///
   /// This will fail to compile if it is called with a non-array type.
-  void Destroy(size_t size) {
-    static_assert(std::is_array_v<T>,
-                  "Destrot(size_t) cannot be called with non-array types");
-    std::destroy_n(value_, size);
-  }
+  void Destroy(size_t size);
 
  private:
   // Allow ManagedPtr<T> to access ManagedPtr<U> and vice versa.
   template <typename>
   friend class ManagedPtr;
 
-  /// A pointer to the contained value.
-  element_type* value_ = nullptr;
+  /// A pointer to the managed object.
+  element_type* ptr_ = nullptr;
 };
 
 }  // namespace allocator::internal
@@ -209,3 +171,78 @@ bool operator!=(std::nullptr_t,
                 const pw::allocator::internal::ManagedPtr<T>& ptr) {
   return ptr != nullptr;
 }
+
+namespace pw::allocator::internal {
+
+// Template method implementations.
+
+template <typename T>
+template <typename U>
+constexpr void WeakManagedPtr<T>::CheckAssignable() {
+  static_assert(
+      std::is_assignable_v<element_type*&,
+                           typename WeakManagedPtr<U>::element_type*>,
+      "Attempted to construct a WeakManagedPtr<T> from a WeakManagedPtr<U> "
+      "where U* is not assignable to T*.");
+}
+
+template <typename T>
+constexpr auto ManagedPtr<T>::operator->() const noexcept -> element_type* {
+  if constexpr (Hardening::kIncludesRobustChecks) {
+    PW_ASSERT(ptr_ != nullptr);
+  }
+  return ptr_;
+}
+
+template <typename T>
+constexpr auto ManagedPtr<T>::operator*() const -> element_type& {
+  if constexpr (Hardening::kIncludesRobustChecks) {
+    PW_ASSERT(ptr_ != nullptr);
+  }
+  return *ptr_;
+}
+
+template <typename T>
+constexpr auto ManagedPtr<T>::operator[](size_t index) const -> element_type& {
+  static_assert(std::is_array_v<T>,
+                "operator[] cannot be called with non-array types");
+  if constexpr (Hardening::kIncludesRobustChecks) {
+    PW_ASSERT(ptr_ != nullptr);
+  }
+  return ptr_[index];
+}
+
+template <typename T>
+template <typename U>
+void ManagedPtr<T>::CopyFrom(const ManagedPtr<U>& other) {
+  Base::template CheckAssignable<U>();
+  ptr_ = other.ptr_;
+}
+
+template <typename T>
+auto ManagedPtr<T>::Release() -> element_type* {
+  element_type* ptr = ptr_;
+  ptr_ = nullptr;
+  return ptr;
+}
+
+template <typename T>
+void ManagedPtr<T>::Swap(ManagedPtr& other) noexcept {
+  std::swap(ptr_, other.ptr_);
+}
+
+template <typename T>
+void ManagedPtr<T>::Destroy() {
+  static_assert(!std::is_array_v<T>,
+                "Destroy() cannot be called with array types");
+  std::destroy_at(ptr_);
+}
+
+template <typename T>
+void ManagedPtr<T>::Destroy(size_t size) {
+  static_assert(std::is_array_v<T>,
+                "Destroy(size_t) cannot be called with non-array types");
+  std::destroy_n(ptr_, size);
+}
+
+}  // namespace pw::allocator::internal

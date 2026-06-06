@@ -18,6 +18,9 @@
 #include <pw_bluetooth/hci_events.emb.h>
 #include <pw_function/function.h>
 
+#include <optional>
+
+#include "pw_bluetooth_sapphire/internal/host/common/identifier.h"
 #include "pw_bluetooth_sapphire/internal/host/common/weak_self.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/constants.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
@@ -115,6 +118,56 @@ class CigCisIdentifier {
  private:
   hci_spec::CigIdentifier cig_id_;
   hci_spec::CisIdentifier cis_id_;
+};
+
+enum class CigFraming {
+  kUnframed = 0x00,
+  kFramed = 0x01,
+};
+
+enum class CigPacking {
+  kSequential = 0x00,
+  kInterleaved = 0x01,
+};
+
+struct CigParams {
+  uint32_t sdu_interval_c_to_p;
+  uint32_t sdu_interval_p_to_c;
+  CigPacking packing;
+  CigFraming framing;
+  uint16_t max_transport_latency_c_to_p;
+  uint16_t max_transport_latency_p_to_c;
+
+  /// The worst-case sleep clock accuracy range to use. If not supplied,
+  /// the system will assume the worst possible value as required by spec.
+  std::optional<pw::bluetooth::emboss::LESleepClockAccuracyRange>
+      worst_case_sca;
+};
+
+struct CisConfigParams {
+  hci_spec::CisIdentifier cis_id;
+  uint16_t max_sdu_c_to_p;
+  uint16_t max_sdu_p_to_c;
+};
+
+struct CigCisParams {
+  CisConfigParams config;
+  CisEstablishedCallback on_established_cb;
+};
+
+// An interface for types which can create streams for an isochronous group. In
+// production this is IsoStreamManager to centralize ISO stream management.
+class CigStreamCreator {
+ public:
+  virtual ~CigStreamCreator() = default;
+
+  virtual WeakSelf<IsoStream>::WeakPtr CreateCisConfiguration(
+      CigCisIdentifier id,
+      hci_spec::ConnectionHandle cis_handle,
+      CisEstablishedCallback on_established_cb,
+      pw::Callback<void()> on_closed_cb) = 0;
+
+  using WeakPtr = WeakSelf<CigStreamCreator>::WeakPtr;
 };
 
 }  // namespace bt::iso

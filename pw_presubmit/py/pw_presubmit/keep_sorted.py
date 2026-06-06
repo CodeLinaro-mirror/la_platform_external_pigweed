@@ -23,18 +23,23 @@ import sys
 from typing import (
     Callable,
     Collection,
+    Iterable,
     Pattern,
     Sequence,
 )
+import warnings
 
 import pw_cli
+import pw_cli.log
 from pw_cli.collect_files import (
     add_file_collection_arguments,
     collect_files_in_current_repo,
 )
 from pw_cli.diff import colorize_diff
 from pw_cli.plural import plural
-from . import git_repo, presubmit, presubmit_context, tools
+from pw_presubmit.v2 import Step, Context, PresubmitFailure
+from pw_presubmit import git_repo, presubmit, tools
+from pw_presubmit.presubmit_context import Failure
 
 DEFAULT_PATH = Path('out', 'presubmit', 'keep_sorted')
 
@@ -61,11 +66,15 @@ keep-sorted: end
 
 @dataclasses.dataclass
 class KeepSortedContext:
+    """Context for keep-sorted check."""
+
     paths: Sequence[Path]
-    fix: bool
     output_dir: Path
-    failure_summary_log: Path
-    failed: bool = False
+    _failures: list[Failure] = dataclasses.field(default_factory=list)
+
+    @property
+    def failed(self) -> bool:
+        return bool(self._failures)
 
     def fail(
         self,
@@ -73,24 +82,21 @@ class KeepSortedContext:
         path: Path | None = None,
         line: int | None = None,
     ) -> None:
-        if not self.fix:
-            self.failed = True
-
         line_part: str = ''
         if line is not None:
             line_part = f'{line}:'
 
         log = _LOG.error
-        if self.fix:
-            log = _LOG.warning
 
         if path:
             log('%s:%s %s', path, line_part, description)
         else:
             log('%s', description)
 
+        self._failures.append(Failure(description, path, line))
 
-class KeepSortedParsingError(presubmit.PresubmitFailure):
+
+class KeepSortedParsingError(PresubmitFailure):
     pass
 
 
@@ -127,7 +133,7 @@ class _Block:
 class _FileSorter:
     def __init__(
         self,
-        ctx: presubmit.PresubmitContext | KeepSortedContext,
+        ctx: presubmit.PresubmitContext | KeepSortedContext | Context,
         path: Path,
         errors: dict[Path, Sequence[str]] | None = None,
     ):
@@ -354,9 +360,9 @@ def _print_howto_fix(paths: Sequence[Path]) -> None:
 
 
 def _process_files(
-    ctx: presubmit.PresubmitContext | KeepSortedContext,
+    ctx: presubmit.PresubmitContext | KeepSortedContext | Context,
+    fix: bool = False,
 ) -> dict[Path, Sequence[str]]:
-    fix = getattr(ctx, 'fix', False)
     errors: dict[Path, Sequence[str]] = {}
 
     for path in ctx.paths:
@@ -374,36 +380,55 @@ def _process_files(
         except KeepSortedParsingError as exc:
             ctx.fail(str(exc))
 
-    if not errors:
+    if not errors or fix:
         return errors
 
     ctx.fail(f'Found {plural(errors, "file")} with keep-sorted errors:')
 
-    with ctx.failure_summary_log.open('w') as outs:
-        for path, diffs in errors.items():
-            diff = ''.join(
-                [
-                    f'--- {path} (original)\n',
-                    f'+++ {path} (sorted)\n',
-                    *diffs,
-                ]
-            )
+    all_diffs = []
+    for path, diffs in errors.items():
+        diff = ''.join(
+            [
+                f'--- {path} (original)\n',
+                f'+++ {path} (sorted)\n',
+                *diffs,
+            ]
+        )
+        all_diffs.append(diff)
+        print(colorize_diff(diff))
 
-            outs.write(diff)
-            print(colorize_diff(diff))
+    for diff in all_diffs:
+        ctx.fail(diff)
 
     return errors
 
 
-@presubmit.check(name='keep_sorted')
-def presubmit_check(ctx: presubmit.PresubmitContext) -> None:
+class KeepSorted(Step):
     """Presubmit check that ensures specified lists remain sorted."""
 
-    ctx.paths = presubmit_context.apply_exclusions(ctx)
-    errors = _process_files(ctx)
+    def __init__(self) -> None:
+        super().__init__()
 
-    if errors:
-        _print_howto_fix(list(errors.keys()))
+    def run(self, ctx: Context) -> None:
+        errors = _process_files(ctx)
+
+        if errors:
+            _print_howto_fix(list(errors.keys()))
+
+    def fix(self, ctx: Context) -> None:
+        _process_files(ctx, fix=True)
+
+    def with_filter(
+        self, *, exclude: Iterable[Pattern[str] | str]
+    ) -> 'KeepSorted':
+        warnings.warn(
+            "with_filter() is deprecated; use concat_filter() instead.",
+            DeprecationWarning,
+        )
+        return self.concat_filter(exclude=exclude)
+
+
+presubmit_check = KeepSorted()
 
 
 def parse_args() -> argparse.Namespace:
@@ -454,11 +479,16 @@ def keep_sorted_in_repo(
 
     ctx = KeepSortedContext(
         paths=files,
-        fix=fix,
         output_dir=outdir,
-        failure_summary_log=outdir / 'failure-summary.log',
     )
-    errors = _process_files(ctx)
+    errors = _process_files(ctx, fix=fix)
+
+    # pylint: disable=protected-access
+    if ctx._failures:
+        with open(outdir / 'failure-summary.log', 'w') as outs:
+            for failure in ctx._failures:
+                outs.write(f'{str(failure)}\n')
+    # pylint: enable=protected-access
 
     if not fix and errors:
         _print_howto_fix(list(errors.keys()))

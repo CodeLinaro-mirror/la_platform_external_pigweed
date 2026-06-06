@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -27,6 +28,9 @@
 
 // Returns true if |url| is a valid URI.
 bool IsValidUrl(const std::string& url) {
+  if (url.empty()) {
+    return false;
+  }
   // Pulled from [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986).
   // See Section 2.2 for the set of reserved characters.
   // See Section 2.3 for the set of unreserved characters.
@@ -695,6 +699,13 @@ const DataElement* DataElement::At(size_t idx) const {
     return nullptr;
   }
   return &aggregate_[idx];
+}
+
+std::optional<size_t> DataElement::ElementCount() const {
+  if ((type_ != Type::kSequence && type_ != Type::kAlternative)) {
+    return std::nullopt;
+  }
+  return aggregate_.size();
 }
 
 std::string DataElement::ToString() const {

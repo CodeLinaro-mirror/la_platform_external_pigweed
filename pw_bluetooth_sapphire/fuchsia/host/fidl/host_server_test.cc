@@ -151,7 +151,8 @@ class HostServerTest : public bthost::testing::AdapterTestFixture {
                                      adapter()->AsWeakPtr(),
                                      gatt_->GetWeakPtr(),
                                      lease_provider(),
-                                     sco_offload_index);
+                                     sco_offload_index,
+                                     dispatcher());
     host_.Bind(std::move(host_handle));
   }
 
@@ -1139,11 +1140,34 @@ TEST_F(HostServerTest, WatchPeersUpdatedThenRemoved) {
   client->GetNext([&](fhost::PeerWatcher_GetNext_Result result) {
     ASSERT_TRUE(result.is_response());
     ASSERT_TRUE(result.response().is_removed());
-    EXPECT_EQ(1u, result.response().removed().size());
+    ASSERT_EQ(1u, result.response().removed().size());
     EXPECT_TRUE(
         fidl::Equals(fbt::PeerId{id.value()}, result.response().removed()[0]));
     replied = true;
   });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(replied);
+}
+
+TEST_F(HostServerTest, WatchPeersUpdatedNonConnectable) {
+  fidl::InterfacePtr<fhost::PeerWatcher> client = SetPeerWatcher();
+  RunLoopUntilIdle();
+
+  // Add a non-connectable peer. It should be reported.
+  bool replied = false;
+  bt::gap::Peer* peer =
+      adapter()->peer_cache()->NewPeer(kLeTestAddr, /*connectable=*/false);
+  bt::PeerId id = peer->identifier();
+
+  client->GetNext([&](fhost::PeerWatcher_GetNext_Result result) {
+    ASSERT_TRUE(result.is_response());
+    ASSERT_TRUE(result.response().is_updated());
+    ASSERT_EQ(1u, result.response().updated().size());
+    EXPECT_TRUE(fidl::Equals(fbt::PeerId{id.value()},
+                             result.response().updated()[0].id()));
+    replied = true;
+  });
+
   RunLoopUntilIdle();
   EXPECT_TRUE(replied);
 }
@@ -1429,6 +1453,41 @@ TEST_F(HostServerTest, RestoreBondsDualModeSuccess) {
   EXPECT_EQ(bt::DeviceAddress::Type::kBREDR, peer->address().type());
 }
 
+TEST_F(HostServerTest, RestoreBondsDeviceClass) {
+  fhost::BondingDelegatePtr delegate;
+  host_server()->SetBondingDelegate(delegate.NewRequest());
+
+  fsys::BondingData bond;
+  bond.set_identifier(fbt::PeerId{kTestId.value()});
+  bond.set_address(kTestFidlAddrPublic);
+  bond.set_name("peer-with-device-class");
+  bond.set_device_class(fuchsia::bluetooth::DeviceClass(0x200101));
+
+  fsys::BredrBondData bredr;
+  bredr.set_link_key(fsys::PeerKey{
+      .security =
+          fsys::SecurityProperties{
+              .authenticated = true,
+              .secure_connections = true,
+              .encryption_key_size = 16,
+          },
+      .data =
+          fsys::Key{
+              .value = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+          },
+  });
+  bond.set_bredr_bond(std::move(bredr));
+
+  TestRestoreBonds(
+      delegate, MakeClonedVector(bond), {} /* no errors expected */);
+
+  auto* peer = adapter()->peer_cache()->FindById(kTestId);
+  ASSERT_TRUE(peer);
+  ASSERT_TRUE(peer->bredr());
+  ASSERT_TRUE(peer->bredr()->device_class());
+  EXPECT_EQ(bt::DeviceClass(0x200101), *peer->bredr()->device_class());
+}
+
 TEST_F(HostServerTest, SetHostData) {
   EXPECT_FALSE(adapter()->le()->irk());
 
@@ -1638,7 +1697,8 @@ class HostServerTestFakeAdapter
                                      adapter()->AsWeakPtr(),
                                      gatt_->GetWeakPtr(),
                                      lease_provider_,
-                                     sco_offload_index);
+                                     sco_offload_index,
+                                     dispatcher());
     host_.Bind(std::move(host_handle));
   }
 

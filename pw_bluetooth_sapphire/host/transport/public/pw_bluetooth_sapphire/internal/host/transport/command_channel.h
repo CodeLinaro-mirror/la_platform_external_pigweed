@@ -16,6 +16,7 @@
 #include <lib/fit/function.h>
 #include <pw_async/dispatcher.h>
 #include <pw_async/task.h>
+#include <pw_result/result.h>
 
 #include <list>
 #include <memory>
@@ -23,6 +24,7 @@
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "pw_bluetooth/controller.h"
 #include "pw_bluetooth_sapphire/internal/host/common/byte_buffer.h"
@@ -36,6 +38,7 @@
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
 #include "pw_bluetooth_sapphire/internal/host/transport/control_packets.h"
 #include "pw_bluetooth_sapphire/lease.h"
+#include "pw_multibuf/v2/multibuf.h"
 
 namespace bt::hci {
 
@@ -82,7 +85,8 @@ class CommandChannel final {
   explicit CommandChannel(
       pw::bluetooth::Controller* hci,
       pw::async::Dispatcher& dispatcher,
-      pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider);
+      pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider,
+      pw::chrono::SystemClock::duration command_timeout);
 
   ~CommandChannel();
 
@@ -119,9 +123,9 @@ class CommandChannel final {
   // |complete_event_code| cannot be a code that has been registered for events
   // via AddEventHandler or its related methods.
   //
-  // Returns a ID unique to the command transaction, or zero if the parameters
-  // are invalid.  This ID will be supplied to |callback| in its |id| parameter
-  // to identify the transaction.
+  // Returns a ID unique to the command transaction, or an error if the
+  // parameters are invalid.  This ID will be supplied to |callback| in its |id|
+  // parameter to identify the transaction.
   //
   // NOTE: Commands queued are not guaranteed to be finished or sent in order,
   // although commands with the same opcode will be sent in order, and commands
@@ -133,10 +137,11 @@ class CommandChannel final {
   // Control" for more information about the HCI command flow control.
   using CommandCallback =
       fit::function<void(TransactionId id, const EventPacket& event_packet)>;
-  TransactionId SendCommand(CommandPacket command_packet,
-                            CommandCallback callback,
-                            hci_spec::EventCode complete_event_code =
-                                hci_spec::kCommandCompleteEventCode);
+  pw::Result<TransactionId> SendCommand(
+      CommandPacket command_packet,
+      CommandCallback callback,
+      hci_spec::EventCode complete_event_code =
+          hci_spec::kCommandCompleteEventCode);
 
   // As SendCommand, but the transaction completes on the LE Meta Event.
   // |le_meta_subevent_code| is a LE Meta Event subevent code as described in
@@ -144,16 +149,17 @@ class CommandChannel final {
   //
   // |le_meta_subevent_code| cannot be a code that has been registered for
   // events via AddLEMetaEventHandler.
-  TransactionId SendLeAsyncCommand(CommandPacket command_packet,
-                                   CommandCallback callback,
-                                   hci_spec::EventCode le_meta_subevent_code);
+  pw::Result<TransactionId> SendLeAsyncCommand(
+      CommandPacket command_packet,
+      CommandCallback callback,
+      hci_spec::EventCode le_meta_subevent_code);
 
   // As SendCommand, but will wait to run this command until there are no
   // commands with with opcodes specified in |exclude| from executing. This is
   // useful to prevent running different commands that cannot run concurrently
   // (i.e. Inquiry and Connect). Two commands with the same opcode will never
   // run simultaneously.
-  TransactionId SendExclusiveCommand(
+  pw::Result<TransactionId> SendExclusiveCommand(
       CommandPacket command_packet,
       CommandCallback callback,
       hci_spec::EventCode complete_event_code =
@@ -162,7 +168,7 @@ class CommandChannel final {
 
   // As SendExclusiveCommand, but the transaction completes on the LE Meta Event
   // with subevent code |le_meta_subevent_code|.
-  TransactionId SendLeAsyncExclusiveCommand(
+  pw::Result<TransactionId> SendLeAsyncExclusiveCommand(
       CommandPacket command_packet,
       CommandCallback callback,
       std::optional<hci_spec::EventCode> le_meta_subevent_code,
@@ -267,7 +273,7 @@ class CommandChannel final {
   WeakPtr AsWeakPtr() { return weak_ptr_factory_.GetWeakPtr(); }
 
  private:
-  TransactionId SendExclusiveCommandInternal(
+  pw::Result<TransactionId> SendExclusiveCommandInternal(
       CommandPacket command_packet,
       CommandCallback callback,
       hci_spec::EventCode complete_event_code,
@@ -358,6 +364,8 @@ class CommandChannel final {
     // Always zero if this transaction is synchronous.
     EventHandlerId handler_id_;
 
+    pw::chrono::SystemClock::time_point start_time_;
+
     BT_DISALLOW_COPY_ASSIGN_AND_MOVE(TransactionData);
   };
 
@@ -439,10 +447,16 @@ class CommandChannel final {
   void UpdateTransaction(std::unique_ptr<EventPacket> event);
 
   // Event handler.
+  void OnEvent(pw::multibuf::v2::MultiBuf::Instance&& buffer);
   void OnEvent(pw::span<const std::byte> buffer);
+  void OnEvent(std::unique_ptr<EventPacket> event);
 
   // Called when a command times out. Notifies upper layers of the error.
   void OnCommandTimeout(TransactionId transaction_id);
+
+  const pw::chrono::SystemClock::duration command_timeout() const {
+    return command_timeout_;
+  }
 
   // True if CommandChannel is still processing packets. Set to false upon fatal
   // errors.
@@ -504,6 +518,25 @@ class CommandChannel final {
   pw::async::Dispatcher& dispatcher_;
 
   pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider_;
+
+  pw::chrono::SystemClock::duration command_timeout_;
+
+  // Metrics for command response times.
+  uint64_t command_count_ = 0;
+  uint64_t total_command_response_time_ms_ = 0;
+  uint64_t total_command_response_time_squared_ms_ = 0;
+  std::list<uint64_t> outlier_response_times_ms_;
+
+  static constexpr const char* kResponseStatsInspectNodeName =
+      "command_response_stats";
+  inspect::Node response_stats_node_;
+  UintInspectable<uint64_t> avg_command_response_time_ms_;
+  UintInspectable<uint64_t> p95_command_response_time_ms_;
+  UintInspectable<uint64_t> p99_command_response_time_ms_;
+  UintInspectable<uint64_t> variance_command_response_time_ms_;
+  StringInspectable<std::string> command_response_outliers_;
+
+  void RecordCommandResponseTime(pw::chrono::SystemClock::duration duration);
 
   // As events can arrive in the event thread at any time, we should invalidate
   // our weak pointers early.

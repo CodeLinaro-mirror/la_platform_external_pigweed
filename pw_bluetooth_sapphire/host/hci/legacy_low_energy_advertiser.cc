@@ -105,6 +105,7 @@ std::optional<LowEnergyAdvertiser::SetAdvertisingParams>
 LegacyLowEnergyAdvertiser::BuildSetAdvertisingParams(
     const DeviceAddress&,
     const AdvertisingEventProperties& properties,
+    const AdvertisingOptions&,
     pwemb::LEOwnAddressType own_address_type,
     const AdvertisingIntervalRange& interval) {
   auto packet =
@@ -277,8 +278,10 @@ void LegacyLowEnergyAdvertiser::StartAdvertising(
                                std::move(staged_params.result_callback));
     };
 
-    hci()->command_channel()->SendCommand(BuildReadAdvertisingTxPower(),
-                                          std::move(power_cb));
+    hci()
+        ->command_channel()
+        ->SendCommand(BuildReadAdvertisingTxPower(), std::move(power_cb))
+        .IgnoreError();
     return;
   }
 

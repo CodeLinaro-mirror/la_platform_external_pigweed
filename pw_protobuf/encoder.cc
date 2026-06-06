@@ -40,10 +40,10 @@ namespace pw::protobuf {
 
 using internal::VarintType;
 
-Status StreamEncoder::DoWriteNestedMessage(
+Status StreamEncoder::WriteNestedMessage(
     uint32_t field_number,
-    AnyMessageWriter const& write_message,
-    bool write_when_empty) {
+    FunctionRef<Status(StreamEncoder&)> write_message,
+    EmptyEncoderBehavior empty_encoder_behavior) {
   PW_CHECK(!nested_encoder_open());
   PW_TRY(status_);
 
@@ -69,7 +69,18 @@ Status StreamEncoder::DoWriteNestedMessage(
   // Now we know the exact size of the submessage.
   const size_t num_bytes = count_stream.bytes_written();
 
-  if (num_bytes > 0 || write_when_empty) {
+  if (num_bytes > 0 ||
+      empty_encoder_behavior == EmptyEncoderBehavior::kWriteFieldNumber) {
+    const Result<size_t> field_size =
+        SizeOfField(field_number, WireType::kDelimited, num_bytes);
+    status_.Update(field_size.status());
+    PW_TRY(status_);
+
+    if (field_size.value() > writer_.ConservativeWriteLimit()) {
+      status_ = Status::ResourceExhausted();
+      return status_;
+    }
+
     // With the field size known, we can write the header.
     status_ = WriteLengthDelimitedKeyAndLengthPrefix(
         field_number, num_bytes, writer_);
@@ -207,6 +218,28 @@ Status StreamEncoder::WriteLengthDelimitedField(uint32_t field_number,
   return status_;
 }
 
+Status StreamEncoder::WriteLengthDelimitedFieldFromCallback(
+    uint32_t field_number,
+    size_t num_bytes,
+    FunctionRef<Status(stream::Writer&)> write_func) {
+  if (num_bytes == 0) {
+    return OkStatus();
+  }
+
+  PW_TRY(UpdateStatusForWrite(field_number, WireType::kDelimited, num_bytes));
+  status_.Update(
+      WriteLengthDelimitedKeyAndLengthPrefix(field_number, num_bytes, writer_));
+
+  stream::LimitedStreamWriter write_stream(writer_, num_bytes);
+  status_.Update(write_func(write_stream));
+
+  if (write_stream.bytes_written() != num_bytes) {
+    status_.Update(Status::DataLoss());
+  }
+
+  return status_;
+}
+
 Status StreamEncoder::WriteLengthDelimitedFieldFromStream(
     uint32_t field_number,
     stream::Reader& bytes_reader,
@@ -270,15 +303,16 @@ Status StreamEncoder::WritePackedFixed(uint32_t field_number,
   WriteVarint(values.size_bytes())
       .IgnoreError();  // TODO: b/242598609 - Handle Status properly
 
+  auto element_size = static_cast<span<std::byte>::difference_type>(elem_size);
   for (auto val_start = values.begin(); val_start != values.end();
-       val_start += elem_size) {
+       val_start += element_size) {
     // Allocates 8 bytes so both 4-byte and 8-byte types can be encoded as
     // little-endian for serialization.
     std::array<std::byte, sizeof(uint64_t)> data;
-    if (endian::native == endian::little) {
-      std::copy(val_start, val_start + elem_size, std::begin(data));
+    if constexpr (endian::native == endian::little) {
+      std::copy(val_start, val_start + element_size, std::begin(data));
     } else {
-      std::reverse_copy(val_start, val_start + elem_size, std::begin(data));
+      std::reverse_copy(val_start, val_start + element_size, std::begin(data));
     }
     status_.Update(writer_.Write(span(data).first(elem_size)));
     PW_TRY(status_);
@@ -512,7 +546,7 @@ Status StreamEncoder::Write(span<const std::byte> message,
               }
               value = field.varint_type() == VarintType::kZigZag
                           ? varint::ZigZagEncode(optional->value())
-                          : optional->value();
+                          : static_cast<uint64_t>(optional->value());
             }
           } else if (field.elem_size() == sizeof(uint32_t)) {
             if (field.varint_type() == VarintType::kUnsigned) {
@@ -532,7 +566,7 @@ Status StreamEncoder::Write(span<const std::byte> message,
               }
               value = field.varint_type() == VarintType::kZigZag
                           ? varint::ZigZagEncode(optional->value())
-                          : optional->value();
+                          : static_cast<uint64_t>(optional->value());
             }
           } else if (field.elem_size() == sizeof(bool)) {
             const auto* optional =
@@ -557,7 +591,7 @@ Status StreamEncoder::Write(span<const std::byte> message,
               value = varint::ZigZagEncode(
                   *reinterpret_cast<const int64_t*>(values.data()));
             } else if (field.varint_type() == VarintType::kNormal) {
-              value = *reinterpret_cast<const int64_t*>(values.data());
+              value = *reinterpret_cast<const uint64_t*>(values.data());
             } else {
               value = *reinterpret_cast<const uint64_t*>(values.data());
             }
@@ -569,7 +603,8 @@ Status StreamEncoder::Write(span<const std::byte> message,
               value = varint::ZigZagEncode(
                   *reinterpret_cast<const int32_t*>(values.data()));
             } else if (field.varint_type() == VarintType::kNormal) {
-              value = *reinterpret_cast<const int32_t*>(values.data());
+              value = static_cast<uint64_t>(
+                  *reinterpret_cast<const int32_t*>(values.data()));
             } else {
               value = *reinterpret_cast<const uint32_t*>(values.data());
             }

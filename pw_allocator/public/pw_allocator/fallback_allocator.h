@@ -22,27 +22,26 @@
 
 namespace pw::allocator {
 
+/// @submodule{pw_allocator,forwarding}
+
 /// This class simply dispatches between a primary and secondary allocator. Any
 /// attempt to allocate memory will first be handled by the primary allocator.
 /// If it cannot allocate memory, e.g. because it is out of memory, the
 /// secondary alloator will try to allocate memory instead.
-class FallbackAllocator : public Allocator {
+class FallbackAllocator : public pw::Allocator {
  public:
   /// Constructor.
   ///
   /// @param[in]  primary     Allocator tried first. Must implement `Query`.
   /// @param[in]  secondary   Allocator tried if `primary` fails a request.
-  FallbackAllocator(Allocator& primary, Allocator& secondary);
+  FallbackAllocator(pw::Allocator& primary, pw::Allocator& secondary);
 
- private:
+ protected:
   /// @copydoc Allocator::Allocate
   void* DoAllocate(Layout layout) override;
 
   /// @copydoc Allocator::Deallocate
   void DoDeallocate(void* ptr) override;
-
-  /// @copydoc Allocator::Deallocate
-  void DoDeallocate(void* ptr, Layout) override;
 
   /// @copydoc Allocator::Resize
   bool DoResize(void* ptr, size_t new_size) override;
@@ -50,11 +49,17 @@ class FallbackAllocator : public Allocator {
   /// @copydoc Allocator::GetAllocated
   size_t DoGetAllocated() const override;
 
+  /// @copydoc Allocator::DoMeasureFragmentation
+  std::optional<Fragmentation> DoMeasureFragmentation() const override;
+
   /// @copydoc Deallocator::GetInfo
   Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) const override;
 
-  Allocator& primary_;
-  Allocator& secondary_;
+ private:
+  pw::Allocator& primary_;
+  pw::Allocator& secondary_;
 };
+
+/// @}
 
 }  // namespace pw::allocator

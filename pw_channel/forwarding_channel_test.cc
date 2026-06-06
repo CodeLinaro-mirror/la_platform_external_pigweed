@@ -18,8 +18,9 @@
 #include <array>
 
 #include "pw_allocator/testing.h"
-#include "pw_multibuf/header_chunk_region_tracker.h"
+#include "pw_async2/dispatcher_for_test.h"
 #include "pw_multibuf/simple_allocator.h"
+#include "pw_multibuf/v1/header_chunk_region_tracker.h"
 #include "pw_string/string.h"
 #include "pw_unit_test/framework.h"
 
@@ -41,7 +42,7 @@ class InitializedMultiBuf {
  public:
   InitializedMultiBuf(std::string_view contents) {
     std::optional<pw::multibuf::OwnedChunk> chunk =
-        pw::multibuf::HeaderChunkRegionTracker::AllocateRegionAsChunk(
+        pw::multibuf::v1::HeaderChunkRegionTracker::AllocateRegionAsChunk(
             allocator_, contents.size());
     std::memcpy(chunk.value().data(), contents.data(), contents.size());
     buf_.PushFrontChunk(std::move(*chunk));
@@ -87,7 +88,7 @@ class TestChannelPair {
 // TODO: b/330788671 - Have the test tasks run in multiple stages to ensure that
 //     wakers are stored / woken properly by ForwardingChannel.
 TEST(ForwardingDatagramChannel, ForwardsEmptyDatagrams) {
-  pw::async2::Dispatcher dispatcher;
+  pw::async2::DispatcherForTest dispatcher;
 
   class : public pw::async2::Task {
    public:
@@ -138,12 +139,12 @@ TEST(ForwardingDatagramChannel, ForwardsEmptyDatagrams) {
 
   dispatcher.Post(test_task);
 
-  EXPECT_TRUE(dispatcher.RunUntilStalled().IsReady());
+  dispatcher.RunToCompletion();
   EXPECT_EQ(test_task.test_completed, 1);
 }
 
 TEST(ForwardingDatagramChannel, ForwardsNonEmptyDatagrams) {
-  pw::async2::Dispatcher dispatcher;
+  pw::async2::DispatcherForTest dispatcher;
 
   class : public pw::async2::Task {
    public:
@@ -185,12 +186,12 @@ TEST(ForwardingDatagramChannel, ForwardsNonEmptyDatagrams) {
 
   dispatcher.Post(test_task);
 
-  EXPECT_TRUE(dispatcher.RunUntilStalled().IsReady());
+  dispatcher.RunToCompletion();
   EXPECT_EQ(test_task.test_completed, 1);
 }
 
 TEST(ForwardingDatagramChannel, ForwardsDatagrams) {
-  pw::async2::Dispatcher dispatcher;
+  pw::async2::DispatcherForTest dispatcher;
 
   class : public pw::async2::Task {
    public:
@@ -241,7 +242,7 @@ TEST(ForwardingDatagramChannel, ForwardsDatagrams) {
 
   dispatcher.Post(test_task);
 
-  EXPECT_TRUE(dispatcher.RunUntilStalled().IsReady());
+  dispatcher.RunToCompletion();
   EXPECT_EQ(test_task.test_completed, 1);
 }
 
@@ -274,43 +275,45 @@ TEST(ForwardingDatagramchannel, PendCloseAwakensAndClosesPeer) {
     DatagramReader& reader_;
   };
 
-  pw::async2::Dispatcher dispatcher;
+  pw::async2::DispatcherForTest dispatcher;
   TestChannelPair<pw::channel::DataType::kDatagram> pair;
   TryToReadUntilClosed read_task(pair->first());
   dispatcher.Post(read_task);
 
-  EXPECT_EQ(dispatcher.RunUntilStalled(), Pending());
-  EXPECT_EQ(dispatcher.RunUntilStalled(), Pending());
+  EXPECT_TRUE(dispatcher.RunUntilStalled());
+  EXPECT_TRUE(dispatcher.RunUntilStalled());
 
-  Waker empty_waker;
-  Context empty_cx(dispatcher, empty_waker);
+  class WriteAndCloseTask : public Task {
+   public:
+    WriteAndCloseTask(decltype(pair->second()) writer) : writer_(writer) {}
 
-  // Write a datagram, but close before the datagram is read.
-  EXPECT_EQ(pair->second().PendReadyToWrite(empty_cx), Ready(pw::OkStatus()));
-  PW_TEST_EXPECT_OK(pair->second().StageWrite({}));
-  EXPECT_EQ(pair->second().PendClose(empty_cx), Ready(pw::OkStatus()));
+   private:
+    Poll<> DoPend(Context& cx) override {
+      EXPECT_EQ(writer_.PendReadyToWrite(cx), Ready(pw::OkStatus()));
+      PW_TEST_EXPECT_OK(writer_.StageWrite({}));
+      EXPECT_EQ(writer_.PendClose(cx), Ready(pw::OkStatus()));
+      return Ready();
+    }
+    decltype(pair->second()) writer_;
+  };
+
+  WriteAndCloseTask write_task(pair->second());
+  dispatcher.Post(write_task);
+
+  EXPECT_TRUE(dispatcher.RunUntilStalled());
+
   EXPECT_FALSE(pair->second().is_read_or_write_open());
-
-  // Closed second, so first is closed for writes, but still open for reads.
-  EXPECT_TRUE(pair->first().is_read_open());
-  EXPECT_FALSE(pair->first().is_write_open());
-
-  // First should read the packet and immediately be marked closed.
-  EXPECT_EQ(read_task.packets_read, 0);
-  EXPECT_EQ(dispatcher.RunUntilStalled(), Pending());
   EXPECT_EQ(read_task.packets_read, 1);
 
-  EXPECT_FALSE(pair->first().is_read_or_write_open());
-
-  std::move(read_task.waker).Wake();  // wake the task so it runs again
-  EXPECT_EQ(dispatcher.RunUntilStalled(), Ready());  // runs to completion
+  read_task.waker.Wake();        // wake the task so it runs again
+  dispatcher.RunToCompletion();  // runs to completion
 
   EXPECT_FALSE(pair->first().is_read_or_write_open());
   EXPECT_EQ(read_task.packets_read, 1);
 }
 
 TEST(ForwardingByteChannel, IgnoresEmptyWrites) {
-  pw::async2::Dispatcher dispatcher;
+  pw::async2::DispatcherForTest dispatcher;
 
   class : public pw::async2::Task {
    public:
@@ -349,7 +352,7 @@ TEST(ForwardingByteChannel, IgnoresEmptyWrites) {
 
   dispatcher.Post(test_task);
 
-  EXPECT_TRUE(dispatcher.RunUntilStalled().IsReady());
+  dispatcher.RunToCompletion();
   EXPECT_EQ(test_task.test_completed, 1);
 }
 
@@ -398,18 +401,18 @@ TEST(ForwardingByteChannel, WriteData) {
   ReadTask read_task(*pair);
   WriteTask write_task(*pair, data.Take());
 
-  pw::async2::Dispatcher dispatcher;
+  pw::async2::DispatcherForTest dispatcher;
 
   dispatcher.Post(read_task);
-  ASSERT_FALSE(dispatcher.RunUntilStalled().IsReady());
-  ASSERT_FALSE(dispatcher.RunUntilStalled().IsReady());
+  EXPECT_TRUE(dispatcher.RunUntilStalled());
+  EXPECT_TRUE(dispatcher.RunUntilStalled());
 
   dispatcher.Post(write_task);
-  ASSERT_TRUE(dispatcher.RunUntilStalled().IsReady());
+  dispatcher.RunToCompletion();
 }
 
 TEST(ForwardingByteChannel, WriteDataInMultiplePieces) {
-  pw::async2::Dispatcher dispatcher;
+  pw::async2::DispatcherForTest dispatcher;
 
   class : public pw::async2::Task {
    public:
@@ -461,7 +464,7 @@ TEST(ForwardingByteChannel, WriteDataInMultiplePieces) {
 
   dispatcher.Post(test_task);
 
-  EXPECT_TRUE(dispatcher.RunUntilStalled().IsReady());
+  dispatcher.RunToCompletion();
   EXPECT_EQ(test_task.test_completed, 1);
 }
 
@@ -494,38 +497,41 @@ TEST(ForwardingByteChannel, PendCloseAwakensAndClosesPeer) {
     ByteReader& reader_;
   };
 
-  pw::async2::Dispatcher dispatcher;
+  pw::async2::DispatcherForTest dispatcher;
   TestChannelPair<pw::channel::DataType::kByte> pair;
   TryToReadUntilClosed read_task(pair->first());
   dispatcher.Post(read_task);
 
-  EXPECT_EQ(dispatcher.RunUntilStalled(), Pending());
-  EXPECT_EQ(dispatcher.RunUntilStalled(), Pending());
+  EXPECT_TRUE(dispatcher.RunUntilStalled());
+  EXPECT_TRUE(dispatcher.RunUntilStalled());
 
-  Waker empty_waker;
-  Context empty_cx(dispatcher, empty_waker);
+  class WriteAndCloseTask : public Task {
+   public:
+    WriteAndCloseTask(decltype(pair->second()) writer, MultiBuf&& data)
+        : writer_(writer), data_(std::move(data)) {}
+
+   private:
+    Poll<> DoPend(Context& cx) override {
+      EXPECT_EQ(writer_.PendReadyToWrite(cx), Ready(pw::OkStatus()));
+      EXPECT_EQ(writer_.StageWrite(std::move(data_)), pw::OkStatus());
+      EXPECT_EQ(writer_.PendClose(cx), Ready(pw::OkStatus()));
+      return Ready();
+    }
+    decltype(pair->second()) writer_;
+    MultiBuf data_;
+  };
 
   InitializedMultiBuf data("hello");
+  WriteAndCloseTask write_task(pair->second(), data.Take());
+  dispatcher.Post(write_task);
 
-  // Write a datagram, but close before the datagram is read.
-  EXPECT_EQ(pair->second().PendReadyToWrite(empty_cx), Ready(pw::OkStatus()));
-  EXPECT_EQ(pair->second().StageWrite(data.Take()), pw::OkStatus());
-  EXPECT_EQ(pair->second().PendClose(empty_cx), Ready(pw::OkStatus()));
+  EXPECT_TRUE(dispatcher.RunUntilStalled());
+
   EXPECT_FALSE(pair->second().is_read_or_write_open());
-
-  // Closed second, so first is closed for writes, but still open for reads.
-  EXPECT_TRUE(pair->first().is_read_open());
-  EXPECT_FALSE(pair->first().is_write_open());
-
-  // First should read the packet and immediately be marked closed.
-  EXPECT_EQ(read_task.bytes_read, 0);
-  EXPECT_EQ(dispatcher.RunUntilStalled(), Pending());
   EXPECT_EQ(read_task.bytes_read, 5);
 
-  EXPECT_FALSE(pair->second().is_read_or_write_open());
-
-  std::move(read_task.waker).Wake();  // wake the task so it runs again
-  EXPECT_EQ(dispatcher.RunUntilStalled(), Ready());  // runs to completion
+  read_task.waker.Wake();        // wake the task so it runs again
+  dispatcher.RunToCompletion();  // runs to completion
 
   EXPECT_FALSE(pair->first().is_read_or_write_open());
   EXPECT_EQ(read_task.bytes_read, 5);

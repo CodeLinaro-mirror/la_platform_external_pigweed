@@ -21,11 +21,26 @@
 
 namespace pw {
 
+/// @module{pw_containers}
+
+/// @defgroup pw_containers_queues Queues
+/// @{
+
 /// A queue implementation backed by `pw::DynamicDeque`.
 ///
 /// This class provides a `std::queue`-like interface but uses a Pigweed
 /// allocator for dynamic memory management. It includes fallible `try_*`
 /// operations for scenarios where allocation failure may be handled gracefully.
+///
+/// @warning The container's allocator MUST outlive the container, unless one of
+/// the following steps is taken:
+/// - Call `reset()` to free all memory, including the underlying buffer, and
+///   make no further modifications to the container.
+/// - Assign from a container with a different allocator (e.g. `NullAllocator`)
+///   before the first allocator goes out of scope.
+///
+/// @warning Calling `clear()` is NOT sufficient; an empty container may still
+/// hold a pointer to an allocated buffer.
 ///
 /// @tparam T The type of elements stored in the queue.
 template <typename T, typename SizeType = uint16_t>
@@ -34,6 +49,7 @@ class DynamicQueue
                                                 DynamicDeque<T, SizeType>> {
  private:
   using Deque = DynamicDeque<T, SizeType>;
+  using Base = containers::internal::GenericQueue<DynamicQueue, Deque>;
 
  public:
   using const_iterator = typename Deque::const_iterator;
@@ -57,9 +73,6 @@ class DynamicQueue
   /// Move operations are supported and incur no allocations.
   constexpr DynamicQueue(DynamicQueue&&) = default;
   DynamicQueue& operator=(DynamicQueue&&) = default;
-
-  /// Removes all elements from the queue.
-  void clear() { deque_.clear(); }
 
   /// Attempts to add an element to the back of the queue.
   [[nodiscard]] bool try_push(const value_type& value) {
@@ -97,12 +110,21 @@ class DynamicQueue
   /// Reduces memory usage by releasing unused capacity, if possible.
   void shrink_to_fit() { deque_.shrink_to_fit(); }
 
+  /// @copydoc DynamicDeque::reset
+  void reset() { deque_.reset(); }
+
   /// Swaps the contents with another queue.
   void swap(DynamicQueue& other) { deque_.swap(other.deque_); }
 
  private:
-  template <typename, typename>
-  friend class containers::internal::GenericQueue;
+  friend Base;
+
+  // Hide full() since the capacity can grow.
+  using Base::full;
+
+  // Hide overwrite methods since capacity can grow.
+  using Base::emplace_overwrite;
+  using Base::push_overwrite;
 
   Deque& deque() { return deque_; }
   const Deque& deque() const { return deque_; }

@@ -51,6 +51,7 @@ cc_library(
     deps = [
         ":connection",
         ":uuid",
+        "//pw_async2:value_future",
         "//pw_bluetooth:pw_bluetooth2",
         "//pw_bluetooth_sapphire/host/gap",
         "//pw_multibuf:allocator",
@@ -73,6 +74,7 @@ cc_library(
     visibility = ["//visibility:private"],
     deps = [
         ":uuid",
+        "//pw_async2:value_future",
         "//pw_bluetooth:pw_bluetooth2",
         "//pw_bluetooth_sapphire/host/gap",
     ],
@@ -191,7 +193,8 @@ pw_cc_test(
         ":discovery_filter",
         ":uuid",
         "//pw_async:fake_dispatcher",
-        "//pw_async2:pend_func_task",
+        "//pw_async2",
+        "//pw_async2:testing",
         "//pw_bluetooth_sapphire/host/gap:testing",
         "//pw_multibuf:testing",
     ],
@@ -205,6 +208,7 @@ cc_library(
     includes = ["public"],
     tags = ["noclangtidy"],
     deps = [
+        "//pw_async2:value_future",
         "//pw_bluetooth:pw_bluetooth2",
         "//pw_bluetooth_sapphire/host/gap",
         "//pw_sync:mutex",
@@ -219,7 +223,8 @@ pw_cc_test(
     deps = [
         ":peripheral",
         "//pw_async:fake_dispatcher",
-        "//pw_async2:pend_func_task",
+        "//pw_async2",
+        "//pw_async2:testing",
         "//pw_bluetooth_sapphire/host/gap:testing",
     ],
 )
@@ -242,11 +247,11 @@ sphinx_docs_library(
     srcs = [
         "docs.rst",
         "fuchsia.rst",
-        "reference.rst",
         "size_report.rst",
         "//pw_bluetooth_sapphire/host/att:docs",
         "//pw_bluetooth_sapphire/host/gap:docs",
         "//pw_bluetooth_sapphire/host/l2cap:docs",
+        "//pw_bluetooth_sapphire/size_report:host_size_report",
     ],
     prefix = "pw_bluetooth_sapphire/",
     target_compatible_with = incompatible_with_mcu(),

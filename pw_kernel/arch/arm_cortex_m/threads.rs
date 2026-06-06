@@ -13,32 +13,48 @@
 // the License.
 
 use core::arch::asm;
-use core::mem::{self, MaybeUninit};
+use core::mem;
+#[cfg(feature = "user_space")]
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use cortex_m::peripheral::{SCB, *};
-use kernel::memory::{MemoryConfig as _, MemoryRegionType};
+use kernel::interrupt_controller::InterruptController;
 use kernel::scheduler::thread::Stack;
 use kernel::scheduler::{self, SchedulerState, ThreadLocalState};
 use kernel::sync::spinlock::SpinLockGuard;
 use kernel::{Arch, Kernel};
 use log_if::debug_if;
+#[cfg(feature = "user_space")]
+use memory_config::{MemoryConfig as _, MemoryRegionType};
 use pw_cast::CastInto as _;
 use pw_log::info;
+#[cfg(feature = "user_space")]
 use pw_status::{Error, Result};
+use syscall_defs::ExitStatus;
 
 use crate::exceptions::{
     ExcReturn, ExcReturnFrameType, ExcReturnMode, ExcReturnRegisterStacking, ExcReturnStack,
     ExceptionFrame, KernelExceptionFrame, RetPsrVal, exception,
 };
-use crate::in_interrupt_handler;
 use crate::protection::MemoryConfig;
+use crate::regs::Regs;
 use crate::regs::msr::{ControlVal, Spsel};
 use crate::spinlock::BareSpinLock;
+use crate::{in_interrupt_handler, nvic};
 
 const LOG_THREAD_CREATE: bool = false;
+const LOG_CONTEXT_SWITCH: bool = false;
 
 const STACK_ALIGNMENT: usize = 8;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum InterruptPriority {
+    PendSv = 0b1111_1111,
+    SvcCall = 0b1011_1111,
+    Interrupt = 0b0111_1111,
+}
 
 // Remember the thread that the cpu is currently running off of.
 // NOTE this may lag behind the Scheduler's notion of current_thread due to the way
@@ -67,7 +83,9 @@ pub struct ArchThreadState {
 
 impl ArchThreadState {
     #[inline(never)]
-    fn initialize_frame(
+    #[expect(clippy::too_many_arguments)]
+    #[allow(unused_variables)]
+    fn initialize(
         &mut self,
         user_frame: *mut ExceptionFrame,
         kernel_frame: *mut KernelExceptionFrame,
@@ -77,6 +95,8 @@ impl ArchThreadState {
         initial_pc: usize,
         (r0, r1, r2, r3): (usize, usize, usize, usize),
     ) {
+        self.local = ThreadLocalState::new();
+
         // Clear the stack and set up the exception frame such that it would
         // return to the function passed in with arg0 and arg1 passed in the
         // first two argument slots.
@@ -89,9 +109,12 @@ impl ArchThreadState {
             (*user_frame).pc = initial_pc.cast_into();
             (*user_frame).psr = RetPsrVal(0).with_t(true);
             (*kernel_frame) = mem::zeroed();
-            (*kernel_frame).psp = psp;
-            (*kernel_frame).control = control;
             (*kernel_frame).return_address = return_address.bits().cast_into();
+            #[cfg(feature = "user_space")]
+            {
+                (*kernel_frame).psp = psp;
+                (*kernel_frame).control = control;
+            }
         }
         self.frame = kernel_frame;
     }
@@ -107,14 +130,18 @@ impl Arch for crate::Arch {
     type ThreadState = ArchThreadState;
     type BareSpinLock = BareSpinLock;
     type Clock = super::timer::Clock;
+    type AtomicBool = core::sync::atomic::AtomicBool;
     type AtomicUsize = core::sync::atomic::AtomicUsize;
+    #[cfg(feature = "user_space")]
+    type SyscallArgs<'a> = crate::syscall::CortexMSyscallArgs<'a>;
+    type InterruptController = nvic::Nvic;
 
     unsafe fn context_switch<'a>(
         self,
         mut sched_state: SpinLockGuard<'a, Self, SchedulerState<Self>>,
         old_thread_state: *mut ArchThreadState,
         new_thread_state: *mut ArchThreadState,
-    ) -> SpinLockGuard<'a, Self, SchedulerState<Self>> {
+    ) -> (SpinLockGuard<'a, Self, SchedulerState<Self>>, bool) {
         pw_assert::assert!(unsafe {
             new_thread_state == sched_state.get_current_arch_thread_state()
         });
@@ -123,7 +150,7 @@ impl Arch for crate::Arch {
         // Remember active_thread only if it wasn't already set and trigger
         // a pendsv only the first time
         unsafe {
-            if get_active_thread() == core::ptr::null_mut() {
+            if get_active_thread().is_null() {
                 set_active_thread(old_thread_state);
 
                 // Queue a PendSV
@@ -139,7 +166,17 @@ impl Arch for crate::Arch {
 
             // TODO: make sure this always drops interrupts, may need to force a cpsid here.
             drop(sched_state);
-            pw_assert::debug_assert!(crate::Arch.interrupts_enabled());
+
+            // Ensure that the next instructions happen after the interrupts are enabled.
+            // This prevents pipelining/out-of-order execution from preventing PendSV from
+            // firing before we disable interrupts again.
+            unsafe {
+                core::arch::asm!("isb sy", options(nostack, preserves_flags));
+            }
+
+            pw_assert::debug_assert!(
+                <crate::Arch as kernel::Arch>::InterruptController::interrupts_enabled()
+            );
 
             // PendSV should fire and a context switch will happen.
 
@@ -149,11 +186,16 @@ impl Arch for crate::Arch {
             // old thread is context switched back to.
 
             sched_state = crate::Arch::get_scheduler(crate::Arch).lock(crate::Arch);
+            (sched_state, true)
         } else {
-            // in interrupt context the pendsv should have already triggered it
-            pw_assert::assert!(SCB::is_pendsv_pending());
+            // In interrupt context, a PendSV is queued but will happen at a
+            // lower priority. Previously we asserted that it was pending
+            // (`SCB::is_pendsv_pending()`).  However an interrupt may fire
+            // between when PendSV is vectored and when it disables interrupts
+            // resulting in a state where `ACTIVE_THREAD` is set but PendSV
+            // is not pending.
+            (sched_state, false)
         }
-        sched_state
     }
 
     fn thread_local_state(self) -> &'static ThreadLocalState<Self> {
@@ -168,32 +210,12 @@ impl Arch for crate::Arch {
         super::timer::Clock::now()
     }
 
-    fn enable_interrupts(self) {
-        unsafe {
-            cortex_m::interrupt::enable();
-        }
-    }
-
-    fn disable_interrupts(self) {
-        cortex_m::interrupt::disable();
-    }
-
-    fn interrupts_enabled(self) -> bool {
-        // It's a complicated concept in cortex-m:
-        // If PRIMASK is inactive, then interrupts are 100% disabled otherwise
-        // if the current interrupt priority level is not zero (BASEPRI register) interrupts
-        // at that level are not allowed. For now we're treating nonzero as full disabled.
-        let primask = cortex_m::register::primask::read();
-        let basepri = cortex_m::register::basepri::read();
-        primask.is_active() && (basepri == 0)
-    }
-
     fn idle(self) {
         cortex_m::asm::wfi();
     }
 
     fn early_init(self) {
-        info!("arch early init");
+        info!("Cortex-M early initialization");
         // TODO: set up the cpu here:
         //  --interrupt vector table--
         //  irq priority levels
@@ -206,12 +228,21 @@ impl Arch for crate::Arch {
         if let Some(val) = Peripherals::take() {
             p = val;
         } else {
-            pw_assert::panic!("Could not take peripherals.")
+            pw_assert::panic!("Peripherals already taken")
         }
+
+        let cpu_id = Regs::get().scb.cpu_id.read();
+        info!(
+            "CPUID: revision={:#x}, part_number={:#x}, architecture={:#x}, variant={:#x}, implementor={:#x}",
+            cpu_id.revision() as u32,
+            cpu_id.part_no() as u32,
+            cpu_id.architecture() as u32,
+            cpu_id.variant() as u32,
+            cpu_id.implementer() as u32
+        );
+
         let mut r = crate::regs::Regs::get();
-        let cpuid = p.CPUID.base.read();
-        info!("CPUID 0x{:x}", cpuid as u32);
-        info!("Num MPU Regions: {}", get_num_mpu_regions(&mut r.mpu) as u8);
+        info!("MPU regions: {}", get_num_mpu_regions(&mut r.mpu) as u8);
 
         unsafe {
             // Set the VTOR (assumes it exists)
@@ -229,25 +260,30 @@ impl Arch for crate::Arch {
             // Note: Higher values have lower priority
             let mut scb = p.SCB;
 
-            // Set SVCall (system calls) to the lowest priority.
-            scb.set_priority(scb::SystemHandler::SVCall, 0b1111_1111);
+            // Set PendSV (used by context switching) to the lowest priority.
+            // This is necessary so that context switches do not happen while
+            // anything is executing in handler mode.
+            scb.set_priority(scb::SystemHandler::PendSV, InterruptPriority::PendSv as u8);
 
-            // Set PendSV (used by context switching) to just above SVCall so
-            // that system calls can context switch.
-            scb.set_priority(scb::SystemHandler::PendSV, 0b1011_1111);
+            // Set SVCall (system calls) to between PendSV and SysTick to
+            // give interrupts a higher priority than the system call preamble.
+            // Note: the system call iteself does not execute in handler mode
+            // and this priority just affects the trampoline preamble.
+            scb.set_priority(scb::SystemHandler::SVCall, InterruptPriority::SvcCall as u8);
 
-            // Set IRQs to a priority above SVCall and PendSV so that they
-            // can preempt them.
-            scb.set_priority(scb::SystemHandler::SysTick, 0b0111_1111);
+            // Set SysTick to a priority above SVCall and PendSV
+            scb.set_priority(
+                scb::SystemHandler::SysTick,
+                InterruptPriority::Interrupt as u8,
+            );
 
-            // TODO: set all of the NVIC external irqs to medium as well
+            // External IRQ priorities are set by the interrupt controller.
 
             scb.enable(scb::Exception::MemoryManagement);
             // TODO: configure BASEPRI, FAULTMASK
         } // unsafe
 
         // Set up PMP attr registers so that all PMP configs can reference them.
-        #[cfg(feature = "user_space")]
         crate::protection::init();
 
         crate::timer::systick_early_init();
@@ -267,7 +303,7 @@ impl Arch for crate::Arch {
     }
 
     fn init(self) {
-        info!("arch init");
+        info!("Cortex-M initialization");
         crate::timer::systick_init();
     }
 
@@ -275,6 +311,7 @@ impl Arch for crate::Arch {
         unsafe {
             asm!("bkpt");
         }
+        #[expect(clippy::empty_loop)]
         loop {}
     }
 }
@@ -288,7 +325,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
         local: ThreadLocalState::new(),
     };
 
-    fn initialize_kernel_frame(
+    unsafe fn initialize_kernel_state(
         &mut self,
         kernel_stack: Stack,
         memory_config: *const MemoryConfig,
@@ -296,6 +333,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
         args: (usize, usize, usize),
     ) {
         self.memory_config = memory_config;
+
         let user_frame: *mut ExceptionFrame =
             Stack::aligned_stack_allocation_mut(unsafe { kernel_stack.end_mut() }, STACK_ALIGNMENT);
 
@@ -310,7 +348,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
         // TODO: This is unsound: `user_frame` and `kernel_frame` need to be
         // `*mut` to preserve the ability to mutate their referents in the Rust
         // memory model.
-        self.initialize_frame(
+        self.initialize(
             user_frame,
             kernel_frame.cast::<KernelExceptionFrame>(),
             ControlVal::default()
@@ -323,13 +361,13 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
                 ExcReturnFrameType::Standard,
                 ExcReturnMode::ThreadSecure,
             ),
-            trampoline as usize,
+            trampoline as *const () as usize,
             (initial_function as usize, args.0, args.1, args.2),
         );
     }
 
     #[cfg(feature = "user_space")]
-    fn initialize_user_frame(
+    unsafe fn initialize_user_state(
         &mut self,
         kernel_stack: Stack,
         memory_config: *const MemoryConfig,
@@ -355,7 +393,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
         let kernel_frame: *mut KernelExceptionFrame =
             Stack::aligned_stack_allocation_mut(unsafe { kernel_stack.end_mut() }, STACK_ALIGNMENT);
 
-        self.initialize_frame(
+        self.initialize(
             user_frame,
             kernel_frame,
             ControlVal::default()
@@ -391,7 +429,7 @@ extern "C" fn trampoline(
         arg2 as usize,
     );
 
-    pw_assert::assert!(crate::Arch.interrupts_enabled());
+    pw_assert::assert!(<crate::Arch as kernel::Arch>::InterruptController::interrupts_enabled());
 
     // Call the actual initial function of the thread.
     initial_function(arg0, arg1, arg2);
@@ -399,7 +437,7 @@ extern "C" fn trampoline(
     // Get a pointer to the current thread and call exit.
     // Note: must let the scope of the lock guard close,
     // since exit_thread() does not return.
-    scheduler::exit_thread(crate::Arch);
+    scheduler::exit_thread(crate::Arch, ExitStatus::Success(0));
 
     // Does not reach.
 }
@@ -419,18 +457,19 @@ extern "C" fn pendsv_swap_sp(frame: *mut KernelExceptionFrame) -> *mut KernelExc
     unsafe { asm!("clrex") };
 
     pw_assert::assert!(in_interrupt_handler());
-    pw_assert::assert!(!crate::Arch.interrupts_enabled());
+    pw_assert::assert!(!<crate::Arch as kernel::Arch>::InterruptController::interrupts_enabled());
 
     // Save the incoming frame to the current active thread's arch state, that will function
     // as the context switch frame for when it is returned to later. Clear active thread
     // afterwards.
     let active_thread = unsafe { get_active_thread() };
-    // info!(
-    //     "inside pendsv: currently active thread {:08x}",
-    //     active_thread as usize
-    // );
+    log_if::info_if!(
+        LOG_CONTEXT_SWITCH,
+        "PendSV: active thread {:#010x}",
+        active_thread as usize
+    );
 
-    pw_assert::assert!(active_thread != core::ptr::null_mut());
+    pw_assert::assert!(!active_thread.is_null());
 
     unsafe {
         (*active_thread).frame = frame;
@@ -441,12 +480,13 @@ extern "C" fn pendsv_swap_sp(frame: *mut KernelExceptionFrame) -> *mut KernelExc
     // Return the arch frame for the current thread
     let mut sched_state = crate::Arch.get_scheduler().lock(crate::Arch);
     let new_thread = unsafe { sched_state.get_current_arch_thread_state() };
-    // info!(
-    //     "new frame {:08x}: pc {:08x}",
-    //     newframe as usize,
-    //     (*newframe).pc
-    // );
-    //   pw_log::info!("context switch {:08x}", new_thread as usize);
+
+    log_if::info_if!(
+        LOG_CONTEXT_SWITCH,
+        "Context switch to thread '{}' ({:#010x})",
+        sched_state.current_thread_name() as &str,
+        sched_state.current_thread_id() as usize
+    );
 
     // Memory context switch overhead is avoided for threads in the same
     // memory config space.

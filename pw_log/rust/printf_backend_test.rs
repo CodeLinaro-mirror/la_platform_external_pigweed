@@ -11,7 +11,6 @@
 // WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 // License for the specific language governing permissions and limitations under
 // the License.
-#![cfg_attr(feature = "nightly", feature(type_alias_impl_trait))]
 
 mod backend_tests;
 
@@ -48,10 +47,11 @@ fn flush_stdout() {
 fn run_with_capture<F: FnOnce()>(action: F) -> String {
     // Use statements here instead of at the module level to scope them to the
     // above #[cfg(test)]
-    use nix::unistd::{dup, dup2, pipe};
     use std::fs::File;
-    use std::io::{stdout, Read};
+    use std::io::{Read, stdout};
     use std::os::fd::AsRawFd;
+
+    use nix::unistd::{dup, dup2, pipe};
 
     // Capture the output of printf by creating a pipe and replacing
     // `STDOUT_FILENO` with the write side of the pipe.  This only works on
@@ -98,4 +98,31 @@ fn run_with_capture<F: FnOnce()>(action: F) -> String {
     pipe_rx.read_to_string(&mut output).unwrap();
 
     output
+}
+
+#[cfg(test)]
+mod fmt_concat_tests {
+    use pw_log_backend::pw_log_backend;
+    use pw_log_backend_api::LogLevel;
+
+    use super::*;
+
+    #[test]
+    fn fmt_concat_prints_to_stdout() {
+        assert_eq!(
+            run_with_capture(|| pw_log_backend!(LogLevel::Info, "Hello " PW_FMT_CONCAT "Pigweed")),
+            "[INF] Hello Pigweed\n"
+        );
+    }
+
+    #[test]
+    fn fmt_concat_with_arg_prints_to_stdout() {
+        assert_eq!(
+            run_with_capture(
+                #[allow(clippy::unnecessary_cast)]
+                || pw_log_backend!(LogLevel::Info, "The answer is " PW_FMT_CONCAT "{}", 42 as i32)
+            ),
+            "[INF] The answer is 42\n"
+        );
+    }
 }

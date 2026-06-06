@@ -31,15 +31,13 @@ import {
   enableInactiveFileCodeIntelligence,
   getTarget,
   initBazelClangdPath,
-  refreshCompileCommandsAndSetTarget,
-  refreshNonBazelCompileCommands,
   setCompileCommandsTarget,
   setTargetWithClangd,
 } from './clangd';
 
 import { getSettingsData, syncSettingsSharedToProject } from './configParsing';
 import { Disposer } from './disposables';
-import { didInit, linkRefreshManagerToEvents } from './events';
+import { didChangeTarget, didInit, linkRefreshManagerToEvents } from './events';
 import { checkExtensions } from './extensionManagement';
 import { InactiveFileDecorationProvider } from './inactiveFileDecoration';
 import logger, { output } from './logging';
@@ -76,14 +74,13 @@ import { commandRegisterer, VscCommandCallback } from './utils';
 import { shouldSupportGn } from './gn';
 import { shouldSupportCmake } from './cmake';
 import { CompileCommandsWatcher } from './clangd/compileCommandsWatcher';
+import { LockfileWatcher } from './clangd/lockfileWatcher';
 import { existsSync, statSync } from 'node:fs';
-import {
-  createBazelInterceptorFile,
-  deleteBazelInterceptorFile,
-} from './clangd/compileCommandsUtils';
 import { checkClangdVersion } from './clangd/extensionChecker';
 import { handleInactiveFileCodeIntelligenceEnabled } from './clangd/activeFilesCache';
 import * as path from 'path';
+import { getPreconfiguredTargets } from './bazelQuery';
+import { manageBazelInterceptor } from './interceptorLogic';
 
 interface CommandEntry {
   name: string;
@@ -268,41 +265,8 @@ async function configureProject(
         });
     }
   } else {
-    vscode.window
-      .showErrorMessage(
-        "I couldn't automatically determine the location of the  Pigweed " +
-          'root directory. Enter it manually, or get more help.',
-        'Browse',
-        'Get Help',
-      )
-      .then((selection) => {
-        switch (selection) {
-          case 'Browse': {
-            vscode.window
-              .showOpenDialog({
-                canSelectFiles: false,
-                canSelectFolders: true,
-                canSelectMany: false,
-              })
-              .then((result) => {
-                // The user can cancel, making result undefined
-                if (result) {
-                  const [uri] = result;
-                  settings.projectRoot(uri.fsPath);
-                  vscode.window.showInformationMessage(
-                    `Set the Pigweed project root to: ${uri.fsPath}`,
-                  );
-                  tryAgain = true;
-                }
-              });
-            break;
-          }
-          case 'Get Help': {
-            launchTroubleshootingLink('project-root');
-            break;
-          }
-        }
-      });
+    // If we can't find the root, we silently fail and let the webview show the disabled state.
+    return undefined;
   }
 
   // This should only re-run if something has materially changed, e.g., the user
@@ -358,17 +322,12 @@ export async function activate(context: vscode.ExtensionContext) {
     );
     return;
   }
-  const provider = new WebviewProvider(context.extensionUri);
-
-  context.subscriptions.push(
-    vscode.window.registerWebviewViewProvider(
-      WebviewProvider.viewType,
-      provider,
-    ),
-  );
 
   logger.info('Extension loaded');
   logger.info('');
+
+  const preconfiguredTargets = await getPreconfiguredTargets(workingDir.get());
+  const isPreconfigured = preconfiguredTargets.length > 0;
 
   const useBazel = await shouldSupportBazel();
   const useCmake = await shouldSupportCmake();
@@ -439,6 +398,26 @@ export async function activate(context: vscode.ExtensionContext) {
     targetStatusBarItem: new TargetStatusBarItem(),
   });
 
+  const provider = new WebviewProvider(
+    context.extensionUri,
+    clangdActiveFilesCache,
+  );
+
+  disposer.add(new LockfileWatcher(provider));
+  disposer.add(didChangeTarget.event(() => provider.refresh()));
+
+  refreshManager.on(async () => {
+    await provider.refresh();
+    return OK;
+  }, 'didRefresh');
+
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(
+      WebviewProvider.viewType,
+      provider,
+    ),
+  );
+
   disposer.add(new ClangdFileWatcher(clangdActiveFilesCache));
   disposer.add(new InactiveFileDecorationProvider(clangdActiveFilesCache));
 
@@ -450,18 +429,7 @@ export async function activate(context: vscode.ExtensionContext) {
   );
 
   if (projectType === undefined) {
-    vscode.window
-      .showErrorMessage(
-        'A fatal error occurred while initializing the project. ' +
-          'This was unexpected. The Pigweed extension will not function. ' +
-          'Please file a bug with details about your project structure.',
-        'File Bug',
-        'Dismiss',
-      )
-      .then((selection) => {
-        if (selection === 'File Bug') fileBug();
-      });
-
+    provider.setExtensionDisabled(true);
     return;
   }
 
@@ -473,10 +441,6 @@ export async function activate(context: vscode.ExtensionContext) {
     // Don't do Bazel init if the user has explicitly disabled Bazel support.
     if (useBazel) {
       await initAsBazelProject(refreshManager);
-    }
-
-    if (!settings.disableBazelInterceptor()) {
-      await createBazelInterceptorFile();
     }
 
     registerCommands(
@@ -500,14 +464,19 @@ export async function activate(context: vscode.ExtensionContext) {
   }
 
   logger.info('Extension initialization complete');
+
+  if (projectType === 'bazel' || projectType === 'both') {
+    const allTargets = await availableTargets();
+    if (!isPreconfigured || allTargets.length === 0) {
+      vscode.commands.executeCommand(`${WebviewProvider.viewType}.focus`);
+    }
+  }
+
   didInit.fire();
   refreshManager.refresh();
 }
 
 export async function deactivate() {
-  // Clean up the Bazel interceptor script
-  deleteBazelInterceptorFile();
-
   // Clean up the .clangd file to a default state
   const rootClangdPath = path.join(workingDir.get(), '.clangd');
   const sharedClangdPath = path.join(workingDir.get(), '.clangd.shared');

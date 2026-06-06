@@ -84,24 +84,42 @@ bool BtHostComponent::Initialize(
     fidl::ClientEnd<fuchsia_hardware_bluetooth::Vendor> vendor_client_end,
     InitCallback init_cb,
     ErrorCallback error_cb,
-    bool legacy_pairing_enabled) {
+    Config config) {
   std::unique_ptr<bt::controllers::FidlController> controller =
       std::make_unique<bt::controllers::FidlController>(
           std::move(vendor_client_end), async_get_default_dispatcher());
 
   bt_log(INFO, "bt-host", "Create HCI transport layer");
   hci_ = std::make_unique<hci::Transport>(
-      std::move(controller), pw_dispatcher_, lease_provider());
+      std::move(controller),
+      pw_dispatcher_,
+      lease_provider(),
+      pw::chrono::SystemClock::for_at_least(
+          std::chrono::seconds(config.hci_command_timeout_seconds)));
 
   bt_log(INFO, "bt-host", "Create GATT layer");
   gatt_ = gatt::GATT::Create();
-  gap::Adapter::Config config = {
-      .legacy_pairing_enabled = legacy_pairing_enabled,
+  gap::Adapter::Config adapter_config = {
+      .legacy_pairing_enabled = config.legacy_pairing_enabled,
+      .override_vendor_capabilites_version =
+          config.override_vendor_capabilites_version,
+      .le_slow_adv_interval_min = config.le_slow_adv_interval_min,
+      .le_slow_adv_interval_max = config.le_slow_adv_interval_max,
+      .le_fast_adv_interval_min = config.le_fast_adv_interval_min,
+      .le_fast_adv_interval_max = config.le_fast_adv_interval_max,
+      .le_very_fast_adv_interval_min = config.le_very_fast_adv_interval_min,
+      .le_very_fast_adv_interval_max = config.le_very_fast_adv_interval_max,
+      .le_slow_adv_max_tx_power = config.le_slow_adv_max_tx_power,
+      .le_fast_adv_max_tx_power = config.le_fast_adv_max_tx_power,
+      .le_very_fast_adv_max_tx_power = config.le_very_fast_adv_max_tx_power,
+      .le_active_scan_interval = config.le_active_scan_interval,
+      .le_active_scan_window = config.le_active_scan_window,
   };
+
   gap_ = gap::Adapter::Create(pw_dispatcher_,
                               hci_->GetWeakPtr(),
                               gatt_->GetWeakPtr(),
-                              config,
+                              adapter_config,
                               lease_provider());
   if (!gap_) {
     bt_log(WARN, "bt-host", "GAP could not be created");
@@ -172,7 +190,8 @@ void BtHostComponent::BindToHostInterface(
                                               gap_->AsWeakPtr(),
                                               gatt_->GetWeakPtr(),
                                               lease_provider(),
-                                              sco_offload_index);
+                                              sco_offload_index,
+                                              pw_dispatcher_.native());
   host_server_->set_error_handler([this](zx_status_t status) {
     PW_DCHECK(host_server_);
     bt_log(WARN, "bt-host", "Host interface disconnected");

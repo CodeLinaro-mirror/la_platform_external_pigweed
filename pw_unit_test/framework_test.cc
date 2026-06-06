@@ -469,5 +469,22 @@ TEST_F(Interleaved, Test12) { ASSERT_EQ(suites_running, 1); }
 TEST_F(InterleavedB, Test2) { ASSERT_EQ(suites_running, 1); }
 TEST_F(InterleavedA, Test2) { ASSERT_EQ(suites_running, 1); }
 
+TEST(PigweedTest, ScopedTrace) {
+  // Verify we can call SCOPED_TRACE, even though it is a no-op.
+  // TODO: https://pwbug.dev/441096262 - Add SCOPED_TRACE support.
+  SCOPED_TRACE("text");
+}
+
+TEST(ExpectDeath, StatementIsNotEvaluated) {
+  int i = 0;
+  EXPECT_DEATH_IF_SUPPORTED(
+      {
+        i += 1;
+        PW_CRASH("This party's over.");
+      },
+      "This party's over");
+  EXPECT_EQ(i, 0);
+}
+
 }  // namespace
 }  // namespace pw

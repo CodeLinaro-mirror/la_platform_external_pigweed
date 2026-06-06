@@ -26,6 +26,7 @@ namespace {
 constexpr const char* kInspectPeerIdPropertyName = "peer_id";
 constexpr const char* kInspectPeerAddressPropertyName = "peer_address";
 constexpr const char* kInspectRefsPropertyName = "ref_count";
+constexpr const char* kInspectConnectionCompletedTimePropertyName = "@time";
 
 // Connection parameters to use when the peer's preferred connection parameters
 // are not known.
@@ -109,6 +110,7 @@ LowEnergyConnection::LowEnergyConnection(
       hci_(std::move(hci)),
       peer_disconnect_callback_(std::move(peer_disconnect_cb)),
       error_callback_(std::move(error_cb)),
+      create_time_(dispatcher.now()),
       refs_(/*convert=*/[](const auto& refs) { return refs.size(); }),
       weak_self_(this),
       weak_delegate_(this) {
@@ -125,8 +127,8 @@ LowEnergyConnection::LowEnergyConnection(
   // Only create an IsoStreamManager if the controller supports Isochronous
   // streams.
   if (low_energy_state.IsConnectedIsochronousStreamSupported()) {
-    iso_mgr_.emplace(
-        link_->handle(), hci_->GetWeakPtr(), wake_lease_provider, dispatcher);
+    iso_mgr_ = iso::IsoStreamManager::CreatePeripheral(
+        link_->handle(), hci_->GetWeakPtr(), dispatcher_, wake_lease_provider);
   }
 
   link_->set_peer_disconnect_callback(
@@ -175,13 +177,15 @@ LowEnergyConnection::AddRef() {
     return self->role();
   };
   std::unique_ptr<bt::gap::LowEnergyConnectionHandle> conn_ref(
-      new LowEnergyConnectionHandle(peer_id(),
-                                    handle(),
-                                    std::move(release_cb),
-                                    std::move(accept_cis_cb),
-                                    std::move(bondable_cb),
-                                    std::move(security_cb),
-                                    std::move(role_cb)));
+      new LowEnergyConnectionHandle(
+          peer_id(),
+          handle(),
+          std::move(release_cb),
+          std::move(accept_cis_cb),
+          std::move(bondable_cb),
+          std::move(security_cb),
+          std::move(role_cb),
+          conn_mgr_->transfer_periodic_advertising_sync_fn_.share()));
   PW_CHECK(conn_ref);
 
   refs_.Mutable()->insert(conn_ref.get());
@@ -337,6 +341,9 @@ void LowEnergyConnection::AttachInspect(inspect::Node& parent,
   inspect_properties_.peer_address = inspect_node_.CreateString(
       kInspectPeerAddressPropertyName,
       link_.get() ? link_->peer_address().ToString() : "");
+  int64_t time_ns = create_time_.time_since_epoch().count();
+  inspect_properties_.connected_time = inspect_node_.CreateInt(
+      kInspectConnectionCompletedTimePropertyName, time_ns);
   refs_.AttachInspect(inspect_node_, kInspectRefsPropertyName);
 }
 
@@ -598,7 +605,8 @@ void LowEnergyConnection::UpdateConnectionParams(
 
   cmd_->SendCommand(std::move(command),
                     std::move(status_cb_wrapper),
-                    hci_spec::kCommandStatusEventCode);
+                    hci_spec::kCommandStatusEventCode)
+      .IgnoreError();
 }
 
 void LowEnergyConnection::OnLEConnectionUpdateComplete(
@@ -626,21 +634,25 @@ void LowEnergyConnection::OnLEConnectionUpdateComplete(
     bt_log(WARN,
            "gap-le",
            "HCI LE Connection Update Complete event with error "
-           "(peer: %s, status: %#.2hhx, handle: %#.4x)",
+           "(peer: %s, status: %s, handle: %#.4x)",
            bt_str(peer_id()),
-           static_cast<unsigned char>(payload.status().Read()),
+           bt_str(ToResult(payload.status().Read())),
            handle);
 
     return;
   }
 
-  bt_log(
-      INFO, "gap-le", "conn. parameters updated (peer: %s)", bt_str(peer_id()));
-
   hci_spec::LEConnectionParameters params(
       payload.connection_interval().UncheckedRead(),
       payload.peripheral_latency().UncheckedRead(),
       payload.supervision_timeout().UncheckedRead());
+
+  bt_log(INFO,
+         "gap-le",
+         "conn. parameters updated (peer: %s, %s)",
+         bt_str(peer_id()),
+         bt_str(params));
+
   link_->set_low_energy_parameters(params);
 
   PW_CHECK(peer_.is_alive());

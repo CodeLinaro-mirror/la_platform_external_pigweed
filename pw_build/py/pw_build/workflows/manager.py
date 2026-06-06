@@ -16,6 +16,7 @@
 from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Sequence
+import glob
 import os
 from pathlib import Path
 import re
@@ -74,6 +75,14 @@ def expand_action(
     return expanded_args
 
 
+class StripPrefixError(ValueError):
+    pass
+
+
+class NoMatchingOutputsError(ValueError):
+    pass
+
+
 class WorkflowsManager:
     """A class for creating build recipes from a workflows.json file.
 
@@ -89,8 +98,10 @@ class WorkflowsManager:
         working_dir: Path,
         base_out_dir: Path,
         project_root: Path | None = None,
+        extra_build_args: dict[str, list[str]] | None = None,
     ):
-        self._workflow_suite = workflow_suite
+        self._workflow_suite = workflows_pb2.WorkflowSuite()
+        self._workflow_suite.CopyFrom(workflow_suite)
         self._build_drivers = build_drivers
         self._fragments_by_name: dict[str, Fragment] = {}
         self._all_fragments = collect_all_fragments(self._workflow_suite)
@@ -99,6 +110,9 @@ class WorkflowsManager:
         }
         self._shared_configs: dict[str, workflows_pb2.BuildConfig] = {
             config.name: config for config in self._workflow_suite.configs
+        }
+        self._shared_output_specs: dict[str, workflows_pb2.OutputGroupSpec] = {
+            spec.name: spec for spec in self._workflow_suite.output_specs
         }
         if project_root is not None:
             self._project_root = project_root
@@ -112,7 +126,57 @@ class WorkflowsManager:
             raise ValueError('Cannot locate project root')
         self._base_out_dir = base_out_dir
         self._working_dir = working_dir
+        self._extra_build_args = extra_build_args or {}
         Validator(workflow_suite, build_drivers).validate()
+        self._init_workflow_defaults()
+
+    def _init_workflow_defaults(self):
+        for build in self._workflow_suite.builds:
+            if not build.rerun_shortcut:
+                build.rerun_shortcut = f'build {build.name}'
+        for tool in self._workflow_suite.tools:
+            if not tool.rerun_shortcut:
+                tool.rerun_shortcut = f'check {tool.name}'
+
+    def get_build_names(self) -> Sequence[str]:
+        return list(
+            build.name
+            for build in self._fragments_by_name.values()
+            if isinstance(build, workflows_pb2.Build)
+        )
+
+    def get_group_names(self) -> Sequence[str]:
+        return list(
+            group.name
+            for group in self._fragments_by_name.values()
+            if isinstance(group, workflows_pb2.TaskGroup)
+        )
+
+    def get_group_build_names(self, group_name: str) -> Sequence[str]:
+        builds = []
+        group = self._get_group_fragment(group_name)
+
+        for build_name in group.builds:
+            build = self._fragments_by_name[build_name]
+            if isinstance(build, workflows_pb2.Build):
+                builds.append(build.name)
+        return builds
+
+    def get_group_analyzer_names(self, group_name: str) -> Sequence[str]:
+        group = self._get_group_fragment(group_name)
+
+        tools = []
+        for tool_name in group.analyzers:
+            tool = self._fragments_by_name[tool_name]
+            if isinstance(tool, workflows_pb2.Tool):
+                tools.append(tool.name)
+        return tools
+
+    def _get_group_fragment(self, group_name: str) -> workflows_pb2.TaskGroup:
+        group = self._fragments_by_name.get(group_name, None)
+        if not isinstance(group, workflows_pb2.TaskGroup):
+            raise TypeError(f'{group_name} is not a group.')
+        return group
 
     def _get_build_config(
         self,
@@ -127,15 +191,29 @@ class WorkflowsManager:
             return self._shared_configs[fragment.use_config]
         return fragment.build_config
 
+    def _build_dir(self, config: workflows_pb2.BuildConfig) -> Path:
+        return self._base_out_dir / config.name
+
     def _action_working_dir(
         self,
-        run_from: build_driver_pb2.Action.InvocationLocation.ValueType,
+        action: build_driver_pb2.Action,
         build_dir: Path,
     ) -> Path:
-        if run_from == build_driver_pb2.Action.InvocationLocation.PROJECT_ROOT:
+        if (
+            action.run_from
+            == build_driver_pb2.Action.InvocationLocation.PROJECT_ROOT
+        ):
             return self._project_root
-        if run_from == build_driver_pb2.Action.InvocationLocation.INVOKER_CWD:
+        if (
+            action.run_from
+            == build_driver_pb2.Action.InvocationLocation.INVOKER_CWD
+        ):
             return self._working_dir
+        if (
+            action.run_from
+            == build_driver_pb2.Action.InvocationLocation.PROJECT_SUBDIR
+        ):
+            return self._project_root / action.project_working_subdir
         return build_dir
 
     def _postprocess_job_response(
@@ -147,7 +225,7 @@ class WorkflowsManager:
         """Updates the incoming JobResponse to expand all variables."""
         for action in job_response.actions:
             working_dir = self._action_working_dir(
-                action.run_from,
+                action,
                 build_dir,
             )
             # TODO: https://pwbug.dev/428715231 - Define these elsewhere
@@ -174,6 +252,24 @@ class WorkflowsManager:
             expanded_args = expand_action(action, substitutions)
             action.ClearField('args')
             action.args.extend(expanded_args)
+
+    def create_build_recipes(
+        self,
+        fragment_names: list[str],
+        forwarded_args: Sequence[str] | None = None,
+    ) -> list[BuildRecipe]:
+        """Creates build recipes for fragments by name."""
+
+        fragments = []
+        for name in fragment_names:
+            fragment = self._fragments_by_name.get(name, None)
+            if not fragment:
+                raise TypeError(
+                    f'{name} is not a known configuration fragment.'
+                )
+            fragments.append(fragment)
+
+        return self._create_build_recipes(fragments, forwarded_args)
 
     def _create_build_recipes(
         self,
@@ -214,18 +310,18 @@ class WorkflowsManager:
         for build_type, request in build_driver_requests.items():
             driver = self._build_drivers[build_type]
             response = driver.generate_jobs(
-                self._prepare_driver_request(request)
+                self._prepare_driver_request(request, sanitize=True)
             )
             for job_request, job_response in zip(request.jobs, response.jobs):
-                build_dir = self._base_out_dir / config.name
                 fragment = (
                     job_request.tool
                     if job_request.WhichOneof('type') == 'tool'
                     else job_request.build
                 )
-                config = self._get_build_config(
+                request_config = self._get_build_config(
                     self._fragments_by_name[fragment.name]
                 )
+                build_dir = self._build_dir(request_config)
                 steps = []
                 self._postprocess_job_response(
                     job_response=job_response,
@@ -234,7 +330,7 @@ class WorkflowsManager:
                 )
                 for action in job_response.actions:
                     working_dir = self._action_working_dir(
-                        action.run_from,
+                        action,
                         build_dir,
                     )
                     targets = (
@@ -252,11 +348,17 @@ class WorkflowsManager:
                             targets=targets,
                         )
                     )
+
+                clean_globs: list[str] = []
+                for output_spec in fragment.output_spec:
+                    clean_globs.extend(output_spec.glob_patterns)
+
                 build_recipes.append(
                     BuildRecipe(
                         build_dir=build_dir,
-                        title=config.name,
+                        title=fragment.rerun_shortcut,
                         steps=steps,
+                        clean_globs=clean_globs,
                     )
                 )
         return build_recipes
@@ -264,6 +366,7 @@ class WorkflowsManager:
     def _prepare_driver_request(
         self,
         request: build_driver_pb2.BuildDriverRequest,
+        sanitize: bool,
     ) -> build_driver_pb2.BuildDriverRequest:
         """Prepares a build_driver_pb2.BuildDriverRequest.
 
@@ -278,26 +381,40 @@ class WorkflowsManager:
             A properly prepared copy of the incoming
                 build_driver_pb2.BuildDriverRequest.
         """
-        sanitized = build_driver_pb2.BuildDriverRequest()
+        final_request = build_driver_pb2.BuildDriverRequest()
         for job in request.jobs:
-            sanitized_job = build_driver_pb2.JobRequest()
-            sanitized_job.CopyFrom(job)
+            prepared_job = build_driver_pb2.JobRequest()
+            prepared_job.CopyFrom(job)
             fragment = (
-                sanitized_job.build
-                if sanitized_job.WhichOneof('type') == 'build'
-                else sanitized_job.tool
+                prepared_job.build
+                if prepared_job.WhichOneof('type') == 'build'
+                else prepared_job.tool
             )
             if fragment.WhichOneof('config') == 'use_config':
                 config = self._get_build_config(fragment)
                 fragment.ClearField('use_config')
                 fragment.build_config.CopyFrom(config)
+            if hasattr(fragment, "use_output"):
+                for spec_name in fragment.use_output:
+                    fragment.output_spec.append(
+                        self._shared_output_specs[spec_name],
+                    )
+                fragment.ClearField('use_output')
 
-            fragment.ClearField('name')
-            fragment.ClearField('description')
-            fragment.build_config.ClearField('name')
-            fragment.build_config.ClearField('description')
-            sanitized.jobs.append(sanitized_job)
-        return sanitized
+            build_type = fragment.build_config.build_type
+            if build_type in self._extra_build_args:
+                fragment.build_config.args.extend(
+                    self._extra_build_args[build_type]
+                )
+
+            if sanitize:
+                fragment.ClearField('name')
+                fragment.ClearField('description')
+                fragment.ClearField('rerun_shortcut')
+                fragment.build_config.ClearField('name')
+                fragment.build_config.ClearField('description')
+            final_request.jobs.append(prepared_job)
+        return final_request
 
     def program_tool(
         self,
@@ -360,14 +477,17 @@ class WorkflowsManager:
         Returns:
             A list of BuildRecipes that fulfill this request.
         """
-        group = self._fragments_by_name.get(group_name, None)
-        if not isinstance(group, workflows_pb2.TaskGroup):
-            raise TypeError(f'{group_name} is not a group.')
+        group = self._get_group_fragment(group_name)
+
+        recipes: list[BuildRecipe] = []
+
+        for sub_group_name in group.groups:
+            recipes.extend(self.program_group(sub_group_name))
 
         builds = [
             self._fragments_by_name[build_name] for build_name in group.builds
         ]
-        recipes = self._create_build_recipes(builds)
+        recipes.extend(self._create_build_recipes(builds))
 
         for tool_name in group.analyzers:
             tool = self._fragments_by_name[tool_name]
@@ -410,3 +530,103 @@ class WorkflowsManager:
             )
 
         raise TypeError(f'{name} is not a buildable unit')
+
+    def get_unified_driver_request(
+        self, buildable_names: Sequence[str], sanitize: bool = False
+    ) -> build_driver_pb2.BuildDriverRequest:
+        """Creates a BuildDriverRequest for a series of configuration fragments.
+
+        This produces a single, unified view of all the builds and tool
+        invocations that will be launched for the given requested builds/tools.
+
+        Args:
+            buildable_names: A list of build, tool, or group names.
+            sanitize: If true, strips fields that build drivers will not see.
+
+        Returns:
+            A BuildDriverRequest message containing jobs for all the resolved
+            fragments.
+        """
+        resolved_fragments: list[Fragment] = []
+        for name in buildable_names:
+            fragment = self._fragments_by_name.get(name)
+            if isinstance(fragment, workflows_pb2.TaskGroup):
+                for build_name in fragment.builds:
+                    resolved_fragments.append(
+                        self._fragments_by_name[build_name]
+                    )
+                for analyzer_name in fragment.analyzers:
+                    resolved_fragments.append(
+                        self._fragments_by_name[analyzer_name]
+                    )
+            elif isinstance(
+                fragment, (workflows_pb2.Build, workflows_pb2.Tool)
+            ):
+                resolved_fragments.append(fragment)
+            else:
+                raise AssertionError(
+                    f'No build, tool, or group named `{name}` found in this '
+                    'workflow configuration'
+                )
+
+        request = build_driver_pb2.BuildDriverRequest()
+        for fragment in resolved_fragments:
+            if isinstance(fragment, workflows_pb2.Build):
+                request.jobs.append(build_driver_pb2.JobRequest(build=fragment))
+            elif isinstance(fragment, workflows_pb2.Tool):
+                request.jobs.append(build_driver_pb2.JobRequest(tool=fragment))
+            else:
+                raise TypeError(
+                    f'Internal error: `{fragment.name}` is an unexpected type'
+                )
+        return self._prepare_driver_request(request, sanitize=sanitize)
+
+    def collect_artifacts(
+        self,
+        fragment_name: str,
+    ) -> workflows_pb2.BuildArtifacts:
+        """Collect matching artifacts."""
+        result = workflows_pb2.BuildArtifacts()
+
+        fragment = self._fragments_by_name[fragment_name]
+
+        if not hasattr(fragment, 'output_spec'):
+            raise TypeError(f'{fragment} does not have an output_spec member.')
+
+        config = self._get_build_config(fragment)
+
+        output_root = self._build_dir(config)
+        result.output_root = str(output_root)
+
+        for spec in fragment.output_spec:
+            outputs: list[str] = []
+            for pattern in spec.glob_patterns:
+                for match in glob.iglob(
+                    pattern,
+                    root_dir=output_root,
+                    recursive=True,
+                ):
+                    match = match.replace(os.sep, '/')
+                    outputs.append(match)
+
+                    if spec.strip_prefix:
+                        strip_prefix = spec.strip_prefix.replace(os.sep, '/')
+                        if not match.startswith(strip_prefix):
+                            raise StripPrefixError(
+                                f'{match} does not match strip_prefix '
+                                f'({strip_prefix})'
+                            )
+
+            if not outputs and not spec.allow_empty:
+                raise NoMatchingOutputsError(
+                    f'no matching outputs for output group spec {spec.name}',
+                )
+
+            if outputs:
+                group = workflows_pb2.OutputGroup()
+                group.matching_files.extend(outputs)
+                group.strip_prefix = spec.strip_prefix
+                group.add_prefix = spec.add_prefix
+                result.output_groups.append(group)
+
+        return result

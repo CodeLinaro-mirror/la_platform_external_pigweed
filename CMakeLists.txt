@@ -20,12 +20,14 @@ project(Pigweed)
 include(pw_build/pigweed.cmake)
 
 if(CONFIG_ZEPHYR_PIGWEED_MODULE)
-  pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_ASSERT
+  pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_ASSERT_ZEPHYR
       pw_assert.assert pw_assert_zephyr.assert pw_assert/backend.cmake)
-  pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_ASSERT
+  pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_ASSERT_ZEPHYR
       pw_assert.check pw_assert_zephyr.check pw_assert/backend.cmake)
-  pw_set_zephyr_backend_ifdef(CONFIG_ZEPHYR_PIGWEED_MODULE
-      pw_async2.dispatcher pw_async2_basic.dispatcher_backend pw_async2/backend.cmake)
+  pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_ASSERT_TOKENIZED
+      pw_assert.assert pw_assert_tokenized.assert_backend pw_assert/backend.cmake)
+  pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_ASSERT_TOKENIZED
+      pw_assert.check pw_assert_tokenized.check_backend pw_assert/backend.cmake)
   pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_CHRONO_SYSTEM_CLOCK
       pw_chrono.system_clock pw_chrono_zephyr.system_clock pw_chrono/backend.cmake)
   pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_CHRONO_SYSTEM_TIMER
@@ -72,6 +74,8 @@ if(CONFIG_ZEPHYR_PIGWEED_MODULE)
       pw_sync.timed_thread_notification pw_sync_zephyr.timed_thread_notification_backend pw_sync/backend.cmake)
   pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_SYNC_MUTEX
       pw_sync.mutex pw_sync_zephyr.mutex_backend pw_sync/backend.cmake)
+  pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_SYNC_TIMED_MUTEX
+      pw_sync.timed_mutex pw_sync_zephyr.timed_mutex_backend pw_sync/backend.cmake)
   pw_set_zephyr_backend_ifdef(CONFIG_PIGWEED_SYS_IO
       pw_sys_io pw_sys_io_zephyr pw_sys_io/backend.cmake)
 
@@ -86,12 +90,11 @@ add_subdirectory(pw_assert EXCLUDE_FROM_ALL)
 add_subdirectory(pw_assert_basic EXCLUDE_FROM_ALL)
 add_subdirectory(pw_assert_fuchsia EXCLUDE_FROM_ALL)
 add_subdirectory(pw_assert_log EXCLUDE_FROM_ALL)
+add_subdirectory(pw_assert_tokenized EXCLUDE_FROM_ALL)
 add_subdirectory(pw_assert_zephyr EXCLUDE_FROM_ALL)
 add_subdirectory(pw_async EXCLUDE_FROM_ALL)
 add_subdirectory(pw_async_basic EXCLUDE_FROM_ALL)
 add_subdirectory(pw_async2 EXCLUDE_FROM_ALL)
-add_subdirectory(pw_async2_basic EXCLUDE_FROM_ALL)
-add_subdirectory(pw_async2_epoll EXCLUDE_FROM_ALL)
 add_subdirectory(pw_async_fuchsia EXCLUDE_FROM_ALL)
 add_subdirectory(pw_atomic EXCLUDE_FROM_ALL)
 add_subdirectory(pw_base64 EXCLUDE_FROM_ALL)
@@ -115,6 +118,7 @@ add_subdirectory(pw_digital_io EXCLUDE_FROM_ALL)
 add_subdirectory(pw_digital_io_zephyr EXCLUDE_FROM_ALL)
 add_subdirectory(pw_display EXCLUDE_FROM_ALL)
 add_subdirectory(pw_elf EXCLUDE_FROM_ALL)
+add_subdirectory(pw_enum EXCLUDE_FROM_ALL)
 add_subdirectory(pw_file EXCLUDE_FROM_ALL)
 add_subdirectory(pw_flatbuffers EXCLUDE_FROM_ALL)
 add_subdirectory(pw_function EXCLUDE_FROM_ALL)
@@ -130,6 +134,8 @@ add_subdirectory(pw_interrupt_zephyr EXCLUDE_FROM_ALL)
 add_subdirectory(pw_intrusive_ptr EXCLUDE_FROM_ALL)
 add_subdirectory(pw_json EXCLUDE_FROM_ALL)
 add_subdirectory(pw_kvs EXCLUDE_FROM_ALL)
+add_subdirectory(pw_libc EXCLUDE_FROM_ALL)
+add_subdirectory(pw_libcxx EXCLUDE_FROM_ALL)
 add_subdirectory(pw_log EXCLUDE_FROM_ALL)
 add_subdirectory(pw_log_basic EXCLUDE_FROM_ALL)
 add_subdirectory(pw_log_fuchsia EXCLUDE_FROM_ALL)
@@ -138,7 +144,8 @@ add_subdirectory(pw_log_string EXCLUDE_FROM_ALL)
 add_subdirectory(pw_log_tokenized EXCLUDE_FROM_ALL)
 add_subdirectory(pw_log_rpc EXCLUDE_FROM_ALL)
 add_subdirectory(pw_log_zephyr EXCLUDE_FROM_ALL)
-add_subdirectory(pw_minimal_cpp_stdlib EXCLUDE_FROM_ALL)
+add_subdirectory(pw_malloc EXCLUDE_FROM_ALL)
+add_subdirectory(pw_memory EXCLUDE_FROM_ALL)
 add_subdirectory(pw_metric EXCLUDE_FROM_ALL)
 add_subdirectory(pw_multibuf EXCLUDE_FROM_ALL)
 add_subdirectory(pw_multisink EXCLUDE_FROM_ALL)
@@ -203,16 +210,13 @@ add_custom_target(pw_apps)
 # pw_system example apps
 add_subdirectory(targets/host_device_simulator EXCLUDE_FROM_ALL)
 add_dependencies(pw_apps pw_system.system_example)
-add_dependencies(pw_apps pw_system.system_async_host_example)
 
 if(CONFIG_ZEPHYR_PIGWEED_MODULE)
   add_subdirectory(zephyr)
-  if(CONFIG_PIGWEED_MINIMAL_CPP_STDLIB)
-    # Add include path to pw_minimal_cpp_stdlib to compiler
-    zephyr_compile_options(-isystem ${ZEPHYR_PIGWEED_MODULE_DIR}/pw_minimal_cpp_stdlib/public)
-  endif()
 else()
   add_subdirectory(targets/host EXCLUDE_FROM_ALL)
 
-  add_dependencies(pw_apps pw_hdlc.rpc_example)
+  if(NOT "${dir_pw_third_party_nanopb}" STREQUAL "")
+    add_dependencies(pw_apps pw_hdlc.rpc_example)
+  endif()
 endif()

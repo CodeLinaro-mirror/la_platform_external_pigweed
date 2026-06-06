@@ -13,9 +13,9 @@
 # the License.
 
 load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
+load("@com_google_protobuf//bazel:py_proto_library.bzl", "py_proto_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_platform//platform_data:defs.bzl", "platform_data")
-load("@rules_python//python:proto.bzl", "py_proto_library")
 load("@rules_python//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
 load("//pw_build:compatibility.bzl", "host_backend_alias", "incompatible_with_mcu")
 load("//pw_build:pw_cc_binary.bzl", "pw_cc_binary")
@@ -28,7 +28,6 @@ load(
 )
 load("//pw_system/py:console.bzl", "device_console", "device_simulator_console")
 load("//pw_unit_test:pw_cc_test.bzl", "pw_cc_test")
-load("//targets/host_device_simulator:transition.bzl", "host_device_simulator_binary")
 load("//targets/rp2040:flash.bzl", "flash_rp2040", "flash_rp2350")
 
 package(
@@ -630,13 +629,12 @@ cc_library(
         ":thread_snapshot_service",
         ":transfer_service",
         ":work_queue",
-        "//pw_allocator:best_fit_block_allocator",
+        "//pw_allocator:best_fit",
         "//pw_allocator:synchronized_allocator",
         "//pw_assert:check",
-        "//pw_async2:allocate_task",
-        "//pw_async2:pend_func_task",
+        "//pw_async2",
+        "//pw_async2:basic_dispatcher",
         "//pw_hdlc:router",
-        "//pw_multibuf:simple_allocator",
         "//pw_rpc/pwpb:echo_service",
         "//pw_sync:interrupt_spin_lock",
         "//pw_thread:thread",
@@ -650,8 +648,8 @@ cc_library(
     strip_include_prefix = "public",
     tags = ["noclangtidy"],
     deps = [
-        "//pw_allocator:allocator",
-        "//pw_async2:dispatcher",
+        "//pw_allocator",
+        "//pw_async2",
         "//pw_channel",
         "//pw_rpc",
     ],
@@ -670,8 +668,8 @@ cc_library(
     visibility = ["//visibility:private"],
     deps = [
         ":config",
-        "//pw_allocator:allocator",
-        "//pw_async2:dispatcher",
+        "//pw_allocator",
+        "//pw_async2",
         "//pw_channel",
         "//pw_channel:forwarding_channel",
         "//pw_containers:inline_var_len_entry_queue",
@@ -709,38 +707,15 @@ pw_cc_test(
         ":async",
         "//pw_allocator:testing",
         "//pw_channel:loopback_channel",
-        "//pw_multibuf:testing",
+        "//pw_multibuf:simple_allocator",
     ],
 )
 
-pw_cc_binary(
-    name = "system_async_host_example",
-    testonly = True,
-    srcs = ["system_async_host_example.cc"],
-    features = [
-        "-conversion_warnings",
-        "-ctad_warnings",
-    ],
-    deps = [
-        ":async",
-        "//pw_assert:check",
-        "//pw_channel:epoll_channel",
-        "//pw_multibuf:testing",
-    ],
-)
-
-host_device_simulator_binary(
-    name = "system_async_host_simulator_example",
-    testonly = True,
-    binary = ":system_async_host_example",
-    features = ["-conversion_warnings"],
-)
-
-host_device_simulator_binary(
+platform_data(
     name = "simulator_system_example",
     testonly = True,
-    binary = ":system_example",
-    features = ["-conversion_warnings"],
+    platform = "//targets/host_device_simulator",
+    target = ":system_example",
 )
 
 platform_data(

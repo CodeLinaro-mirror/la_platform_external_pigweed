@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 
 #include "pw_allocator/allocator.h"
 #include "pw_allocator/block/basic.h"
@@ -42,7 +43,7 @@ namespace internal {
 ///
 /// This class should not be used directly. Instead, use ``BlockAllocator`` or
 /// one of its specializations.
-class GenericBlockAllocator : public Allocator {
+class GenericBlockAllocator : public pw::Allocator {
  public:
   // Not copyable or movable.
   GenericBlockAllocator(const GenericBlockAllocator&) = delete;
@@ -52,19 +53,10 @@ class GenericBlockAllocator : public Allocator {
 
  protected:
   template <typename BlockType>
-  static constexpr Capabilities GetCapabilities() {
-    Capabilities common = kImplementsGetUsableLayout |
-                          kImplementsGetAllocatedLayout |
-                          kImplementsGetCapacity | kImplementsRecognizes;
-    if constexpr (has_layout_v<BlockType>) {
-      return common | kImplementsGetRequestedLayout;
-    } else {
-      return common;
-    }
-  }
+  static constexpr Capabilities GetCapabilities();
 
   constexpr explicit GenericBlockAllocator(Capabilities capabilities)
-      : Allocator(capabilities) {}
+      : pw::Allocator(capabilities) {}
 
   /// Crashes with an informational message that a given block is allocated.
   ///
@@ -91,6 +83,8 @@ class BlockAllocatorTest;
 
 }  // namespace test
 
+/// @submodule{pw_allocator,concrete_block}
+
 /// A memory allocator that uses a list of blocks.
 ///
 /// This class does not implement `ChooseBlock` and cannot be used directly.
@@ -116,7 +110,7 @@ class BlockAllocator : public internal::GenericBlockAllocator {
   ~BlockAllocator() override;
 
   /// Returns a ``Range`` of blocks tracking the memory of this allocator.
-  Range blocks() const;
+  Range blocks() const { return Range(first_); }
 
   /// Sets the memory region to be used by this allocator.
   ///
@@ -131,7 +125,7 @@ class BlockAllocator : public internal::GenericBlockAllocator {
   /// state of the allocator.
   ///
   /// The largest allocation possible at any given time is the inner size of the
-  /// the largest free block. This method may be expensive to call if the block
+  /// largest free block. This method may be expensive to call if the block
   /// allocator implementation does not track its largest block. As a result, it
   /// should primarily be used for diagnostic purposes after an allocation
   /// failure, e.g.
@@ -149,11 +143,26 @@ class BlockAllocator : public internal::GenericBlockAllocator {
   /// available if that block cannot satisfy the alignment requirement.
   size_t GetMaxAllocatable() { return DoGetMaxAllocatable(); }
 
-  /// Returns fragmentation information for the block allocator's memory region.
-  Fragmentation MeasureFragmentation() const;
-
  protected:
   constexpr explicit BlockAllocator() : Base(kCapabilities) {}
+
+  /// @copydoc Allocator::Allocate
+  void* DoAllocate(Layout layout) override;
+
+  /// @copydoc Allocator::Deallocate
+  void DoDeallocate(void* ptr) override;
+
+  /// @copydoc Allocator::Resize
+  bool DoResize(void* ptr, size_t new_size) override;
+
+  /// @copydoc Allocator::GetAllocated
+  size_t DoGetAllocated() const override { return allocated_; }
+
+  /// @copydoc Allocator::DoMeasureFragmentation
+  std::optional<Fragmentation> DoMeasureFragmentation() const override;
+
+  /// @copydoc Deallocator::GetInfo
+  Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) const override;
 
   /// Sets the blocks to be used by this allocator.
   ///
@@ -172,15 +181,9 @@ class BlockAllocator : public internal::GenericBlockAllocator {
   ///
   /// @param  ptr           Pointer to an allocated block's usable space.
   ///
-  /// @returns @rst
-  ///
-  /// .. pw-status-codes::
-  ///
-  ///    OK: Result contains a pointer to the block.
-  ///
-  ///    OUT_OF_RANGE: Given pointer is outside the allocator's memory.
-  ///
-  /// @endrst
+  /// @returns
+  /// * @OK: Result contains a pointer to the block.
+  /// * @OUT_OF_RANGE: Given pointer is outside the allocator's memory.
   template <typename Ptr>
   internal::copy_const_ptr_t<Ptr, BlockType*> FromUsableSpace(Ptr ptr) const;
 
@@ -198,35 +201,16 @@ class BlockAllocator : public internal::GenericBlockAllocator {
   template <typename, size_t>
   friend class test::BlockAllocatorTest;
 
-  /// @copydoc Allocator::Allocate
-  void* DoAllocate(Layout layout) override;
-
-  /// @copydoc Allocator::Deallocate
-  void DoDeallocate(void* ptr) override;
-
-  /// @copydoc Allocator::Deallocate
-  void DoDeallocate(void* ptr, Layout) override { DoDeallocate(ptr); }
-
-  /// @copydoc Allocator::Resize
-  bool DoResize(void* ptr, size_t new_size) override;
-
-  /// @copydoc Allocator::GetAllocated
-  size_t DoGetAllocated() const override { return allocated_; }
-
-  /// @copydoc Deallocator::GetInfo
-  Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) const override;
-
   /// @copydoc BlockAllocator::GetMaxAllocatable
   virtual size_t DoGetMaxAllocatable() = 0;
 
   /// Selects a free block to allocate from.
   ///
   /// This method represents the allocator-specific strategy of choosing which
-  /// block should be used to satisfy allocation requests. If the returned
-  /// result indicates success, `block` will be replaced by the chosen block.
+  /// block should be used to satisfy allocation requests.
   ///
-  /// @param  block   Used to return the chosen block.
   /// @param  layout  Same as ``Allocator::Allocate``.
+  /// @returns The chosen block, or an error status.
   virtual BlockResult<BlockType> ChooseBlock(Layout layout) = 0;
 
   /// Indicates that a block will no longer be free.
@@ -235,7 +219,7 @@ class BlockAllocator : public internal::GenericBlockAllocator {
   /// bookkeeeping.
   ///
   /// @param  block   The block being freed.
-  virtual void ReserveBlock(BlockType&) {}
+  virtual void ReserveBlock([[maybe_unused]] BlockType& block) {}
 
   /// Indicates that a block is now free.
   ///
@@ -243,7 +227,7 @@ class BlockAllocator : public internal::GenericBlockAllocator {
   /// bookkeeeping.
   ///
   /// @param  block   The block being freed.
-  virtual void RecycleBlock(BlockType&) {}
+  virtual void RecycleBlock([[maybe_unused]] BlockType& block) {}
 
   /// Completes any pending deallocations.
   ///
@@ -283,7 +267,25 @@ class BlockAllocator : public internal::GenericBlockAllocator {
   uint16_t unpoisoned_ = 0;
 };
 
+/// @}
+
 // Template method implementations
+
+namespace internal {
+
+template <typename BlockType>
+constexpr Capabilities GenericBlockAllocator::GetCapabilities() {
+  Capabilities common = kImplementsGetUsableLayout |
+                        kImplementsGetAllocatedLayout | kImplementsGetCapacity |
+                        kImplementsRecognizes;
+  if constexpr (has_layout_v<BlockType>) {
+    return common | kImplementsGetRequestedLayout;
+  } else {
+    return common;
+  }
+}
+
+}  // namespace internal
 
 template <typename BlockType>
 BlockAllocator<BlockType>::~BlockAllocator() {
@@ -297,14 +299,9 @@ BlockAllocator<BlockType>::~BlockAllocator() {
 }
 
 template <typename BlockType>
-typename BlockAllocator<BlockType>::Range BlockAllocator<BlockType>::blocks()
-    const {
-  return Range(first_);
-}
-
-template <typename BlockType>
 void BlockAllocator<BlockType>::Init(ByteSpan region) {
   Result<BlockType*> result = BlockType::Init(region);
+  PW_ASSERT(result.ok());
   Init(*result);
 }
 
@@ -473,7 +470,8 @@ Result<Layout> BlockAllocator<BlockType>::DoGetInfo(InfoType info_type,
 }
 
 template <typename BlockType>
-Fragmentation BlockAllocator<BlockType>::MeasureFragmentation() const {
+std::optional<Fragmentation> BlockAllocator<BlockType>::DoMeasureFragmentation()
+    const {
   Fragmentation fragmentation;
   for (auto block : blocks()) {
     if (block->IsFree()) {

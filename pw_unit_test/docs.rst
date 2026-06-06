@@ -13,7 +13,6 @@ pw_unit_test
       .. code-block:: c++
 
          #include "mylib.h"
-
          #include "pw_unit_test/framework.h"
 
          namespace {
@@ -24,7 +23,7 @@ pw_unit_test
            EXPECT_STREQ(expected.c_str(), actual.c_str());
          }
 
-         }
+         }  // namespace
 
    .. tab-item:: BUILD.bazel
 
@@ -54,7 +53,6 @@ pw_unit_test
       .. code-block:: c++
 
          #include "mylib.h"
-
          #include "pw_string/string.h"
 
          namespace mylib {
@@ -64,7 +62,7 @@ pw_unit_test
            return textmoji;
          }
 
-         }
+         }  // namespace mylib
 
    .. tab-item:: mylib.h
 
@@ -211,7 +209,6 @@ Create test suites and test cases:
 .. code-block:: c++
 
    #include "mylib.h"
-
    #include "pw_unit_test/framework.h"
 
    namespace {
@@ -274,6 +271,35 @@ If the :ref:`subset <module-pw_unit_test-compatibility>` of GoogleTest that
 full upstream GoogleTest API through ``pw_unit_test:googletest``. See
 :ref:`module-pw_unit_test-upstream`.
 
+.. _module-pw_unit_test-compatibility:
+
+``pw_unit_test:light`` API compatibility
+----------------------------------------
+``pw_unit_test:light`` offers a number of primitives for test declaration,
+assertion, event handlers, and configuration.
+
+.. note::
+
+   The ``googletest_test_matchers`` target which provides Pigweed-specific
+   ``StatusIs``, ``IsOkAndHolds`` isn't part of the ``pw_unit_test:light``
+   backend. These matchers are only usable when including the full upstream
+   GoogleTest backend.
+
+Missing features include:
+
+* GoogleMock and matchers (e.g. ``EXPECT_THAT``).
+* Death tests (e.g. ``EXPECT_DEATH``). ``EXPECT_DEATH_IF_SUPPORTED``
+  does nothing but silently passes.
+* Value-parameterized tests.
+* Stream messages (e.g. ``EXPECT_TRUE(...) << "My message"``) will compile, but
+  no message will be logged.
+* SCOPED_TRACE will compile, but trace information will not be added to failure
+  messages.
+
+See :ref:`module-pw_unit_test-upstream` for guidance on using the
+upstream GoogleTest backend (``pw_unit_test:googletest``) instead of
+``pw_unit_test:light``.
+
 .. _module-pw_unit_test-main:
 
 Create a custom ``main`` function
@@ -322,8 +348,6 @@ To do more complex testing, such as on-device testing:
 
 Create event handlers
 =====================
-.. _//pw_unit_test/public/pw_unit_test/event_handler.h: https://cs.opensource.google/pigweed/pigweed/+/main:pw_unit_test/public/pw_unit_test/event_handler.h
-
 The ``pw::unit_test::EventHandler`` class defines the interface through which
 ``pw_unit_test:light`` communicates the results of its test runs. If you're
 using a :ref:`custom main function <module-pw_unit_test-main>` you need to
@@ -336,8 +360,8 @@ Predefined event handlers
 Pigweed provides some standard event handlers to simplify the process of
 getting started with ``pw_unit_test:light``. All event handlers provide for
 GoogleTest-style output using the shared
-:cpp:class:`pw::unit_test::GoogleTestStyleEventHandler` base. Example
-output:
+:cc:`GoogleTestStyleEventHandler
+<pw::unit_test::GoogleTestStyleEventHandler>` base. Example output:
 
 .. code-block::
 
@@ -365,11 +389,9 @@ output:
 
 Run a subset of test suites
 ===========================
-.. _//pw_unit_test/light_public_overrides/pw_unit_test/framework_backend.h: https://cs.opensource.google/pigweed/pigweed/+/main:pw_unit_test/light_public_overrides/pw_unit_test/framework_backend.h
-
 To run only a subset of registered test suites, use the
 ``pw::unit_test::SetTestSuitesToRun`` function. See
-`//pw_unit_test/light_public_overrides/pw_unit_test/framework_backend.h`_.
+:cs:`pw_unit_test/light_public_overrides/pw_unit_test/framework_backend.h`.
 
 This is useful when you've got a lot of test suites bundled up into a
 :ref:`single test binary <module-pw_unit_test-main>` and you only need
@@ -395,12 +417,98 @@ skipped when :ref:`using upstream GoogleTest <module-pw_unit_test-upstream>`:
        }),
    )
 
+Constexpr unit tests
+====================
+The :cc:`PW_CONSTEXPR_TEST` macro defines a test that is executed both at
+compile time in a ``static_assert`` and as a regular GoogleTest-style
+``TEST()``. This offers the advantages of compile-time testing in a structured,
+familiar API, without sacrificing anything from GoogleTest-style tests. The
+framework uses the standard GoogleTest macros at run time, and is compatible
+with GoogleTest or Pigweed's ``pw_unit_test:light`` framework.
+
+To create a ``constexpr`` test:
+
+#. Include ``"pw_unit_test/constexpr.h"`` alongside the test framework
+   (``"pw_unit_test/framework.h"`` or ``"gtest/gtest.h"``).
+#. Use the macro :cc:`PW_CONSTEXPR_TEST` instead of ``TEST``. Note that the
+   function body is passed as the third argument to the macro.
+#. Use the familiar GoogleTest macros, but with a ``PW_TEST_`` prefix. For
+   example:
+
+   - ``EXPECT_TRUE`` → ``PW_TEST_EXPECT_TRUE``
+   - ``EXPECT_EQ`` → ``PW_TEST_EXPECT_EQ``
+   - ``ASSERT_STREQ`` → ``PW_TEST_ASSERT_STREQ``
+   - etc.
+
+The result is a familiar-looking unit test that executes both at compile-time
+and run-time.
+
+.. literalinclude:: constexpr_test.cc
+   :language: cpp
+   :start-after: [pw_unit_test-constexpr]
+   :end-before: [pw_unit_test-constexpr]
+
+Why run tests at compile time?
+------------------------------
+- Cross-compile and execute tests without having to flash them to a device.
+- Ensure ``constexpr`` functions can actually be evaluated at compile time.
+  For example, function templates may be marked as ``constexpr``, even if they
+  do not support constant evaluation when instantiated.
+- Catch undefined behavior, out-of-bounds access, and other issues during
+  compilation on any platform, without needing to run sanitizers.
+
+Why execute the tests at run time at all?
+-----------------------------------------
+.. block-submission: disable
+
+- Code may run differently at compile time and execution, particularly when
+  ``std::is_constant_evaluated`` or ``if consteval`` are used.
+- Error messages are much better at run time. :cc:`PW_CONSTEXPR_TEST` makes it
+  simple to temporarily disable compile time tests and see the rich
+  GoogleTest-like output (see :ref:`SKIP_CONSTEXPR_TESTS_DONT_SUBMIT
+  <module-pw_unit_test-constexpr-skip>`).
+- Tools like code coverage only work for code that is executed normally.
+
+:cc:`PW_CONSTEXPR_TEST` uses ``cpp20::is_constant_evaluated()`` from
+``stdcompat``. If the compiler does not support ``is_constant_evaluated``, only
+the regular GoogleTest version will run. Note that compiler support is
+independent of the C++ standard in use.
+
+.. _module-pw_unit_test-constexpr-skip:
+
+Temporarily skip ``constexpr`` tests to see GoogleTest output
+-------------------------------------------------------------
+Define the ``SKIP_CONSTEXPR_TESTS_DONT_SUBMIT`` macro to temporarily disable the
+``constexpr`` portion of subsequent :cc:`PW_CONSTEXPR_TEST` tests. Use this to
+view GoogleTest output, which is usually more informative than the compiler's
+``constexpr`` test failure output.
+
+.. block-submission: enable
+
+Defines of this macro should never be submitted. If a test shouldn't run at
+compile time, use a plain ``TEST()``.
+
+.. literalinclude:: constexpr_test.cc
+   :language: cpp
+   :start-after: [pw_unit_test-constexpr-skip]
+   :end-before: [pw_unit_test-constexpr-skip]
+
+.. _module-pw_unit_test-constexpr-if-compiler:
+
+Limit ``constexpr`` tests to a specific compiler
+------------------------------------------------
+Due to differences in compilers and their maintainers interpretation of the C++
+standard, there may be cases when an expression can be constant evaluated with
+some compilers but not others. In these cases, you can restrict the
+``constexpr`` portion of a :cc:`PW_CONSTEXPR_TEST` test by using either
+:cc:`PW_CONSTEXPR_TEST_IF_CLANG` or :cc:`PW_CONSTEXPR_TEST_IF_GCC`.
+
 .. _module-pw_unit_test-static:
 
 Run tests in static libraries
 =============================
 To run tests in a static library, use the
-:c:macro:`PW_UNIT_TEST_LINK_FILE_CONTAINING_TEST` macro.
+:cc:`PW_UNIT_TEST_LINK_FILE_CONTAINING_TEST` macro.
 
 Linkers usually ignore tests through static libraries (i.e. ``.a`` files)
 because test registration relies on the test instance's static constructor
@@ -415,16 +523,16 @@ Use upstream GoogleTest
 To use the upstream GoogleTest backend (``pw_unit_test:googletest``) instead
 of the default backend:
 
-.. _GoogleTestHandlerAdapter: https://cs.opensource.google/pigweed/pigweed/+/main:pw_unit_test/public/pw_unit_test/googletest_handler_adapter.h
-
 1. Clone the GoogleTest repository into your project. See
    :ref:`module-pw_third_party_googletest`.
 
 2. :ref:`Create a custom main function <module-pw_unit_test-main>`.
 
-3. Combine `GoogleTestHandlerAdapter`_ with a :ref:`predefined event
-   handler <module-pw_unit_test-predefined-event-handlers>` to enable your
-   ``main`` function to work with upstream GoogleTest without modification.
+3. Combine :cs:`GoogleTestHandlerAdapter
+   <main:pw_unit_test/public/pw_unit_test/googletest_handler_adapter.h>`
+   with a :ref:`predefined event handler
+   <module-pw_unit_test-predefined-event-handlers>` to enable your ``main``
+   function to work with upstream GoogleTest without modification.
 
    .. code-block:: c++
 
@@ -454,10 +562,8 @@ produced output.
 
 To set up a serial test runner in Python:
 
-.. _//pw_unit_test/py/pw_unit_test/serial_test_runner.py: https://cs.opensource.google/pigweed/pigweed/+/main:pw_unit_test/py/pw_unit_test/serial_test_runner.py
-
 1. Implement a ``SerialTestingDevice`` class for your device. See
-   `//pw_unit_test/py/pw_unit_test/serial_test_runner.py`_.
+   :cs:`pw_unit_test/py/pw_unit_test/serial_test_runner.py`.
 2. Configure your device code to wait to run unit tests until
    ``DEFAULT_TEST_START_CHARACTER`` is sent over the serial connection.
 
@@ -465,11 +571,9 @@ To set up a serial test runner in Python:
 
 Run tests over RPC
 ==================
-.. _//pw_unit_test/pw_unit_test_proto/unit_test.proto: https://cs.opensource.google/pigweed/pigweed/+/main:pw_unit_test/pw_unit_test_proto/unit_test.proto
-
 ``pw_unit_test`` provides an RPC service which runs unit tests on demand and
 streams the results back to the client. The service is defined in
-`//pw_unit_test/pw_unit_test_proto/unit_test.proto`_.
+:cs:`pw_unit_test/pw_unit_test_proto/unit_test.proto`.
 
 The RPC service is primarily intended for use with the default
 ``pw_unit_test:light`` backend. It has some support for the upstream GoogleTest
@@ -495,23 +599,22 @@ To set up RPC-based unit tests in your application:
       #include "pw_unit_test/unit_test_service.h"
 
       pw::rpc::Channel channels[] = {
-        pw::rpc::Channel::Create<1>(&my_output),
+          pw::rpc::Channel::Create<1>(&my_output),
       };
       pw::rpc::Server server(channels);
 
       constexpr pw::ThreadAttrs kUnitTestThreadAttrs =
-      pw::ThreadAttrs()
-         .set_name("UnitTestThread")
-         .set_priority(pw::ThreadPriority::Medium())
-         .set_stack_size_bytes(4096);
+          pw::ThreadAttrs()
+              .set_name("UnitTestThread")
+              .set_priority(pw::ThreadPriority::Medium())
+              .set_stack_size_bytes(4096);
       pw::ThreadContextFor<kUnitTestThreadAttrs> unit_test_thread_context;
 
       pw::unit_test::UnitTestThread unit_test_thread;
 
       void AppInit() {
-        pw::Thread(
-           pw::GetThreadOptions(unit_test_thread_context), unit_test_thread)
-         .detach();
+        pw::Thread(pw::GetThreadOptions(unit_test_thread_context), unit_test_thread)
+            .detach();
         server.RegisterService(unit_test_thread.service());
       }
 
@@ -541,179 +644,37 @@ To set up RPC-based unit tests in your application:
           ) as client:
               run_tests(client.rpcs())
 
+Golden file testing with ``pw_golden_test``
+===========================================
+The ``pw_golden_test`` macro in ``//pw_unit_test/golden.bzl`` defines tests that
+execute a binary and compares its output against the contents of a predefined
+"golden" file. This is useful for testing that command-line tools or other
+binaries run successfully and produce consistent text-based output across code
+changes.
+
+If the output of the binary differs from the expected file, the test prints a
+diff between the actual and expected outputs and exits with a non-zero code.
+
+The following example shows how to use ``pw_golden_test`` in Bazel. The test
+runs the ``//pw_unit_test:run_and_compare_test_executable`` C++ binary and
+compares its output to the ``run_and_compare_test.expected`` file.
+
+.. literalinclude:: py/BUILD.bazel
+   :language: python
+   :start-after: pw_unit_test-run-and-compare-test-bazel
+   :end-before: pw_unit_test-run-and-compare-test-bazel
+
+In GN and CMake, directly run the
+``//pw_unit_test/py/pw_unit_test/golden_test.py`` script for golden tests.
+
 .. _module-pw_unit_test-cpp:
 
 -----------------
 C++ API reference
 -----------------
-
-``pw_status`` Helpers
-=====================
-Both the light and GoogleTest backends of ``pw_unit_test`` expose some matchers
-for dealing with Pigweed ``pw::Status`` and ``pw::Result`` values. See
-:ref:`module-pw_unit_test-api-expect` and :ref:`module-pw_unit_test-api-assert`
-for details.
-
-.. _module-pw_unit_test-compatibility:
-
-``pw_unit_test:light`` API compatibility
-========================================
-``pw_unit_test:light`` offers a number of primitives for test declaration,
-assertion, event handlers, and configuration.
-
-.. note::
-
-   The ``googletest_test_matchers`` target which provides Pigweed-specific
-   ``StatusIs``, ``IsOkAndHolds`` isn't part of the ``pw_unit_test:light``
-   backend. These matchers are only usable when including the full upstream
-   GoogleTest backend.
-
-Missing features include:
-
-* GoogleMock and matchers (e.g. :c:macro:`EXPECT_THAT`).
-* Death tests (e.g. :c:macro:`EXPECT_DEATH`). ``EXPECT_DEATH_IF_SUPPORTED``
-  does nothing but silently passes.
-* Value-parameterized tests.
-* Stream messages (e.g. ``EXPECT_TRUE(...) << "My message"``) will compile, but
-  no message will be logged.
-
-See :ref:`module-pw_unit_test-upstream` for guidance on using the
-upstream GoogleTest backend (``pw_unit_test:googletest``) instead of
-``pw_unit_test:light``.
-
-.. _module-pw_unit_test-declare:
-
-Test declaration
-================
-Note that ``TEST_F`` may allocate fixtures separately from the stack.
-Large variables should be stored in test fixture fields,
-rather than stack variables. This allows the test framework to statically ensure
-that enough space is available to store these variables.
-
-.. doxygendefine:: TEST
-.. doxygendefine:: GTEST_TEST
-.. doxygendefine:: TEST_F
-.. doxygendefine:: FRIEND_TEST
-
-.. _module-pw_unit_test-control:
-
-Test control
-============
-
-.. doxygenfunction:: RUN_ALL_TESTS
-.. doxygendefine:: FAIL
-.. doxygendefine:: GTEST_FAIL
-.. doxygendefine:: SUCCEED
-.. doxygendefine:: GTEST_SUCCEED
-.. doxygendefine:: GTEST_SKIP
-.. doxygendefine:: ADD_FAILURE
-.. doxygendefine:: GTEST_HAS_DEATH_TEST
-.. doxygendefine:: EXPECT_DEATH_IF_SUPPORTED
-.. doxygendefine:: ASSERT_DEATH_IF_SUPPORTED
-
-.. _module-pw_unit_test-api-expect:
-
-Expectations
-============
-When a test fails an expectation, the framework marks the test as a failure
-and then continues executing the test. They're useful when you want to
-verify multiple dimensions of the same feature and see all the errors at the
-same time.
-
-.. doxygendefine:: EXPECT_TRUE
-.. doxygendefine:: EXPECT_FALSE
-.. doxygendefine:: EXPECT_EQ
-.. doxygendefine:: EXPECT_NE
-.. doxygendefine:: EXPECT_GT
-.. doxygendefine:: EXPECT_GE
-.. doxygendefine:: EXPECT_LT
-.. doxygendefine:: EXPECT_LE
-.. doxygendefine:: EXPECT_NEAR
-.. doxygendefine:: EXPECT_FLOAT_EQ
-.. doxygendefine:: EXPECT_DOUBLE_EQ
-.. doxygendefine:: EXPECT_STREQ
-.. doxygendefine:: EXPECT_STRNE
-.. doxygendefine:: PW_TEST_EXPECT_OK
-
-.. _module-pw_unit_test-api-assert:
-
-Assertions
-==========
-Assertions work the same as expectations except they stop the execution of the
-test as soon as a failed condition is met.
-
-.. doxygendefine:: ASSERT_TRUE
-.. doxygendefine:: ASSERT_FALSE
-.. doxygendefine:: ASSERT_EQ
-.. doxygendefine:: ASSERT_NE
-.. doxygendefine:: ASSERT_GT
-.. doxygendefine:: ASSERT_GE
-.. doxygendefine:: ASSERT_LT
-.. doxygendefine:: ASSERT_LE
-.. doxygendefine:: ASSERT_NEAR
-.. doxygendefine:: ASSERT_FLOAT_EQ
-.. doxygendefine:: ASSERT_DOUBLE_EQ
-.. doxygendefine:: ASSERT_STREQ
-.. doxygendefine:: ASSERT_STRNE
-.. doxygendefine:: PW_TEST_ASSERT_OK
-.. doxygendefine:: PW_TEST_ASSERT_OK_AND_ASSIGN
-
-.. _module-pw_unit_test-api-event-handlers:
-
-Event handlers
-==============
-.. doxygenfunction:: pw::unit_test::RegisterEventHandler(EventHandler* event_handler)
-.. doxygenclass:: pw::unit_test::EventHandler
-   :members:
-.. doxygenclass:: pw::unit_test::GoogleTestHandlerAdapter
-.. doxygenclass:: pw::unit_test::GoogleTestStyleEventHandler
-.. doxygenclass:: pw::unit_test::SimplePrintingEventHandler
-.. doxygenclass:: pw::unit_test::LoggingEventHandler
-.. doxygenclass:: pw::unit_test::PrintfEventHandler
-.. doxygenclass:: pw::unit_test::MultiEventHandler
-.. doxygenclass:: pw::unit_test::TestRecordEventHandler
-
-.. _module-pw_unit_test-cpp-config:
-
-Configuration
-=============
-.. doxygenfile:: pw_unit_test/config.h
-   :sections: define
-
-.. _module-pw_unit_test-cpp-helpers:
-
-Helpers
-=======
-.. doxygendefine:: PW_UNIT_TEST_LINK_FILE_CONTAINING_TEST
+Moved: :cc:`pw_unit_test`
 
 .. _module-pw_unit_test-py:
-
---------------------
-Constexpr unit tests
---------------------
-.. doxygenfile:: pw_unit_test/constexpr.h
-   :sections: detaileddescription
-
-API reference
-=============
-.. doxygendefine:: PW_CONSTEXPR_TEST
-
-.. block-submission: disable
-.. c:macro:: SKIP_CONSTEXPR_TESTS_DONT_SUBMIT
-
-   Define the ``SKIP_CONSTEXPR_TESTS_DONT_SUBMIT`` macro to temporarily disable
-   the ``constexpr`` portion of subsequent :c:macro:`PW_CONSTEXPR_TEST`\s. Use
-   this to view GoogleTest output, which is usually more informative than the
-   compiler's ``constexpr`` test failure output.
-
-   Defines of this macro should never be submitted. If a test shouldn't run at
-   compile time, use a plain ``TEST()``.
-
-   .. literalinclude:: constexpr_test.cc
-      :language: cpp
-      :start-after: [pw_unit_test-constexpr-skip]
-      :end-before: [pw_unit_test-constexpr-skip]
-.. block-submission: enable
 
 --------------------
 Python API reference
@@ -779,6 +740,9 @@ See also :ref:`module-pw_unit_test-helpers`.
 ``pw_cc_test`` is a wrapper for `cc_test`_ that provides some defaults, such as
 a dependency on ``@pigweed//pw_unit_test:main``. It supports and passes through
 all the arguments recognized by ``cc_test``.
+
+``pw_cc_test`` also supports negative compilation (NC) testing. Pass ``has_nc_test = True`` to enable NC
+tests. See :ref:`module-pw_compilation_testing` for details.
 
 .. _module-pw_unit_test-bazel-args:
 

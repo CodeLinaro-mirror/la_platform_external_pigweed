@@ -308,6 +308,56 @@ Result<PeriodicAdvertisingSync> PeriodicAdvertisingSynchronizer::CreateSync(
   return fit::ok(PeriodicAdvertisingSync(sync_id, weak_self_.GetWeakPtr()));
 }
 
+void PeriodicAdvertisingSynchronizer::TransferSync(
+    SyncId id,
+    hci_spec::ConnectionHandle connection,
+    uint16_t service_data,
+    pw::Callback<void(Result<>)> callback) {
+  auto sync_it = std::find_if(syncs_.begin(), syncs_.end(), [&id](auto& s) {
+    return s.second.id == id;
+  });
+  if (sync_it == syncs_.end()) {
+    bt_log(WARN, "hci", "Transfer called with invalid sync_id: %s", bt_str(id));
+    callback(fit::error(Error(HostError::kInvalidParameters)));
+    return;
+  }
+  hci_spec::SyncHandle sync_handle = sync_it->first;
+
+  auto command = hci::CommandPacket::New<
+      pw::bluetooth::emboss::LEPeriodicAdvertisingSyncTransferCommandWriter>(
+      pw::bluetooth::emboss::OpCode::LE_PERIODIC_ADVERTISING_SYNC_TRANSFER);
+  auto view = command.view_t();
+  view.connection_handle().Write(connection);
+  view.service_data().Write(service_data);
+  view.sync_handle().Write(sync_handle);
+
+  auto self = weak_self_.GetWeakPtr();
+  auto event_cb = [self, cb = std::move(callback), sync_handle](
+                      auto, const EventPacket& event) mutable {
+    if (!self.is_alive()) {
+      return;
+    }
+
+    Result<> result = event.ToResult();
+    if (result.is_error()) {
+      bt_log(
+          WARN,
+          "hci",
+          "Failed to transfer periodic advertising sync (sync_handle: %" PRIu16
+          ", %s)",
+          sync_handle,
+          bt_str(result));
+    }
+    cb(result);
+  };
+
+  transport_->command_channel()
+      ->SendCommand(std::move(command),
+                    std::move(event_cb),
+                    hci_spec::kCommandCompleteEventCode)
+      .IgnoreError();
+}
+
 void PeriodicAdvertisingSynchronizer::MaybeUpdateAdvertiserList(
     bool advertiser_list_full) {
   if (state_ != State::kIdle && state_ != State::kCreateSyncPending) {
@@ -411,37 +461,40 @@ void PeriodicAdvertisingSynchronizer::SendCreateSyncCommand(
   state_ = State::kCreateSyncPending;
   // Complete on the Command Status event because there is a separate event
   // handler for LE Periodic Advertising Sync Established.
-  transport_->command_channel()->SendCommand(
-      std::move(*create_cmd),
-      [self, advertiser_list_full](auto, const EventPacket& event) {
-        if (!self.is_alive()) {
-          return;
-        }
+  transport_->command_channel()
+      ->SendCommand(
+          std::move(*create_cmd),
+          [self, advertiser_list_full](auto, const EventPacket& event) {
+            if (!self.is_alive()) {
+              return;
+            }
 
-        Result<> result = event.ToResult();
-        if (result.is_error()) {
-          bt_log(WARN,
-                 "hci",
-                 "Create Sync command failed: %s",
-                 bt_str(result.error_value()));
+            Result<> result = event.ToResult();
+            if (result.is_error()) {
+              bt_log(WARN,
+                     "hci",
+                     "Create Sync command failed: %s",
+                     bt_str(result.error_value()));
 
-          if (result.error_value().is(StatusCode::MEMORY_CAPACITY_EXCEEDED)) {
-            // The controller has insufficient resources to handle more periodic
-            // advertising trains, so fail all requests.
-            self->state_ = State::kIdle;
-            self->FailAllRequests(Error(HostError::kFailed));
-            self->MaybeUpdateAdvertiserList();
-            return;
-          }
+              if (result.error_value().is(
+                      StatusCode::MEMORY_CAPACITY_EXCEEDED)) {
+                // The controller has insufficient resources to handle more
+                // periodic advertising trains, so fail all requests.
+                self->state_ = State::kIdle;
+                self->FailAllRequests(Error(HostError::kFailed));
+                self->MaybeUpdateAdvertiserList();
+                return;
+              }
 
-          self->state_ = State::kBadState;
-          self->FailAllRequests(Error(HostError::kFailed));
-          return;
-        }
+              self->state_ = State::kBadState;
+              self->FailAllRequests(Error(HostError::kFailed));
+              return;
+            }
 
-        self->MaybeUpdateAdvertiserList(advertiser_list_full);
-      },
-      hci_spec::kCommandStatusEventCode);
+            self->MaybeUpdateAdvertiserList(advertiser_list_full);
+          },
+          hci_spec::kCommandStatusEventCode)
+      .IgnoreError();
 }
 
 void PeriodicAdvertisingSynchronizer::SendCreateSyncCancelCommand() {
@@ -455,29 +508,58 @@ void PeriodicAdvertisingSynchronizer::SendCreateSyncCancelCommand() {
       pw::bluetooth::emboss::OpCode::
           LE_PERIODIC_ADVERTISING_CREATE_SYNC_CANCEL);
   state_ = State::kCreateSyncCancelPending;
-  transport_->command_channel()->SendCommand(
-      std::move(cancel_cmd), [self](auto, const EventPacket& event) {
-        if (!self.is_alive()) {
-          return;
-        }
-        Result<> result = event.ToResult();
+  transport_->command_channel()
+      ->SendCommand(std::move(cancel_cmd),
+                    [self](auto, const EventPacket& event) {
+                      if (!self.is_alive()) {
+                        return;
+                      }
+                      Result<> result = event.ToResult();
 
-        if (result.is_error()) {
-          bt_log(WARN,
-                 "hci",
-                 "Create Sync Cancel command failed: %s",
-                 bt_str(result.error_value()));
+                      if (result.is_error()) {
+                        bt_log(WARN,
+                               "hci",
+                               "Create Sync Cancel command failed: %s",
+                               bt_str(result.error_value()));
 
-          // The only specified error is Command Disallowed, which indicates
-          // that no Create Sync command was pending (possibly due to a race
-          // with the Sync Established event). Thus, we should continue to wait
-          // for Sync Established.
-          return;
-        }
+                        // The only specified error is Command Disallowed,
+                        // which indicates that no Create Sync command was
+                        // pending (possibly due to a race with the Sync
+                        // Established event). Thus, we should continue to
+                        // wait for Sync Established.
+                        return;
+                      }
 
-        // Create Sync will be pending until a Sync Established event is
-        // received with status "canceled by host".
-      });
+                      // Create Sync will be pending until a Sync Established
+                      // event is received with status "canceled by host".
+                    })
+      .IgnoreError();
+}
+
+void PeriodicAdvertisingSynchronizer::SendTerminateSyncCommand(
+    hci_spec::SyncHandle sync_handle) {
+  auto command = CommandPacket::New<
+      pw::bluetooth::emboss::LEPeriodicAdvertisingTerminateSyncCommandWriter>(
+      pw::bluetooth::emboss::OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC);
+  command.view_t().sync_handle().Write(sync_handle);
+
+  transport_->command_channel()
+      ->SendCommand(std::move(command),
+                    [self = weak_self_.GetWeakPtr(), sync_handle](
+                        auto, const EventPacket& complete_event) {
+                      if (!self.is_alive()) {
+                        return;
+                      }
+                      Result<> result = complete_event.ToResult();
+                      if (result.is_error()) {
+                        bt_log(WARN,
+                               "hci",
+                               "failed to terminate sync (handle: %d): %s",
+                               sync_handle,
+                               bt_str(result.error_value()));
+                      }
+                    })
+      .IgnoreError();
 }
 
 void PeriodicAdvertisingSynchronizer::SendAddDeviceToListCommand(
@@ -499,43 +581,50 @@ void PeriodicAdvertisingSynchronizer::SendAddDeviceToListCommand(
       DeviceAddress::DeviceAddrToLePeerAddrNoAnon(entry.address.type()));
   view.advertiser_address().CopyFrom(entry.address.value().view());
   view.advertising_sid().Write(entry.advertising_sid);
-  transport_->command_channel()->SendCommand(
-      std::move(add_cmd), [self, entry](auto, const EventPacket& event) {
-        if (!self.is_alive()) {
-          return;
-        }
+  transport_->command_channel()
+      ->SendCommand(
+          std::move(add_cmd),
+          [self, entry](auto, const EventPacket& event) {
+            if (!self.is_alive()) {
+              return;
+            }
 
-        Result<> result = event.ToResult();
-        if (result.is_error()) {
-          if (result.error_value().is(StatusCode::MEMORY_CAPACITY_EXCEEDED)) {
-            if (self->advertiser_list_.empty()) {
+            Result<> result = event.ToResult();
+            if (result.is_error()) {
+              if (result.error_value().is(
+                      StatusCode::MEMORY_CAPACITY_EXCEEDED)) {
+                if (self->advertiser_list_.empty()) {
+                  bt_log(WARN,
+                         "hci",
+                         "periodic advertiser list is full when empty");
+                  self->state_ = State::kIdle;
+                  self->FailAllRequests(Error(HostError::kFailed));
+                  return;
+                }
+
+                bt_log(INFO, "hci", "periodic advertiser list is full");
+
+                self->state_ = State::kIdle;
+                self->MaybeUpdateAdvertiserList(
+                    /*advertiser_list_full=*/true);
+                return;
+              }
+
               bt_log(
-                  WARN, "hci", "periodic advertiser list is full when empty");
-              self->state_ = State::kIdle;
+                  WARN,
+                  "hci",
+                  "Add Device to Periodic Advertiser List command failed: %s",
+                  bt_str(result.error_value()));
+              self->state_ = State::kBadState;
               self->FailAllRequests(Error(HostError::kFailed));
               return;
             }
 
-            bt_log(INFO, "hci", "periodic advertiser list is full");
-
+            self->advertiser_list_.emplace(entry);
             self->state_ = State::kIdle;
-            self->MaybeUpdateAdvertiserList(/*advertiser_list_full=*/true);
-            return;
-          }
-
-          bt_log(WARN,
-                 "hci",
-                 "Add Device to Periodic Advertiser List command failed: %s",
-                 bt_str(result.error_value()));
-          self->state_ = State::kBadState;
-          self->FailAllRequests(Error(HostError::kFailed));
-          return;
-        }
-
-        self->advertiser_list_.emplace(entry);
-        self->state_ = State::kIdle;
-        self->MaybeUpdateAdvertiserList();
-      });
+            self->MaybeUpdateAdvertiserList();
+          })
+      .IgnoreError();
 }
 
 void PeriodicAdvertisingSynchronizer::SendRemoveDeviceFromListCommand(
@@ -560,39 +649,50 @@ void PeriodicAdvertisingSynchronizer::SendRemoveDeviceFromListCommand(
   view.advertiser_address().CopyFrom(entry.address.value().view());
   view.advertising_sid().Write(entry.advertising_sid);
 
-  transport_->command_channel()->SendCommand(
-      std::move(remove_cmd), [self, entry](auto, const EventPacket& event) {
-        if (!self.is_alive()) {
-          return;
-        }
+  transport_->command_channel()
+      ->SendCommand(std::move(remove_cmd),
+                    [self, entry](auto, const EventPacket& event) {
+                      if (!self.is_alive()) {
+                        return;
+                      }
 
-        Result<> result = event.ToResult();
-        if (result.is_error()) {
-          bt_log(
-              WARN,
-              "hci",
-              "Remove Device from Periodic Advertiser List command failed: %s",
-              bt_str(result.error_value()));
-          self->state_ = State::kBadState;
-          self->FailAllRequests(Error(HostError::kFailed));
-          return;
-        }
+                      Result<> result = event.ToResult();
+                      if (result.is_error()) {
+                        bt_log(WARN,
+                               "hci",
+                               "Remove Device from Periodic Advertiser List "
+                               "command failed: %s",
+                               bt_str(result.error_value()));
+                        self->state_ = State::kBadState;
+                        self->FailAllRequests(Error(HostError::kFailed));
+                        return;
+                      }
 
-        self->advertiser_list_.erase(entry);
-        self->state_ = State::kIdle;
-        self->MaybeUpdateAdvertiserList();
-      });
+                      self->advertiser_list_.erase(entry);
+                      self->state_ = State::kIdle;
+                      self->MaybeUpdateAdvertiserList();
+                    })
+      .IgnoreError();
 }
 
 void PeriodicAdvertisingSynchronizer::OnSyncEstablished(
     const EventPacket& event) {
-  PW_CHECK(state_ == State::kCreateSyncPending ||
-           state_ == State::kCreateSyncCancelPending);
-  state_ = State::kIdle;
-
   std::optional<ParsedSyncEstablishedSubevent> parsed_event =
       ParseSyncEstablishedSubevent(event);
   PW_CHECK(parsed_event);
+
+  if (state_ != State::kCreateSyncPending &&
+      state_ != State::kCreateSyncCancelPending) {
+    bt_log(WARN,
+           "hci",
+           "Unexpected sync established event in state: %d",
+           static_cast<int>(state_));
+    if (parsed_event->status == StatusCode::SUCCESS) {
+      SendTerminateSyncCommand(parsed_event->sync_handle);
+    }
+    return;
+  }
+  state_ = State::kIdle;
 
   bt_log(DEBUG,
          "hci",
@@ -625,23 +725,7 @@ void PeriodicAdvertisingSynchronizer::OnSyncEstablished(
            "hci",
            "unexpected sync established event, terminating sync (handle: %d)",
            parsed_event->sync_handle);
-    auto command = CommandPacket::New<
-        pw::bluetooth::emboss::LEPeriodicAdvertisingTerminateSyncCommandWriter>(
-        pw::bluetooth::emboss::OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC);
-    command.view_t().sync_handle().Write(parsed_event->sync_handle);
-    transport_->command_channel()->SendCommand(
-        std::move(command),
-        [self = weak_self_.GetWeakPtr()](auto,
-                                         const EventPacket& complete_event) {
-          Result<> result = complete_event.ToResult();
-          if (result.is_error()) {
-            bt_log(WARN,
-                   "hci",
-                   "failed to terminate unexpected sync: %s",
-                   bt_str(result.error_value()));
-            return;
-          }
-        });
+    SendTerminateSyncCommand(parsed_event->sync_handle);
     MaybeUpdateAdvertiserList();
     return;
   }
@@ -770,8 +854,8 @@ void PeriodicAdvertisingSynchronizer::CancelSync(SyncId sync_id) {
     return;
   }
 
-  // Check established syncs. This returns true if an established sync was found
-  // and a termination command was sent.
+  // Check established syncs. This returns true if an established sync was
+  // found and a termination command was sent.
   if (CancelEstablishedSync(sync_id)) {
     return;
   }
@@ -830,8 +914,8 @@ bool PeriodicAdvertisingSynchronizer::CancelEstablishedSync(SyncId sync_id) {
 
     Result<> result = event.ToResult();
     if (result.is_error()) {
-      // This could happen if the Sync Lost event raced with the Terminate Sync
-      // command.
+      // This could happen if the Sync Lost event raced with the Terminate
+      // Sync command.
       bt_log(WARN,
              "hci",
              "failed to terminate periodic advertising sync %s: %s",
@@ -840,7 +924,9 @@ bool PeriodicAdvertisingSynchronizer::CancelEstablishedSync(SyncId sync_id) {
     }
   };
 
-  transport_->command_channel()->SendCommand(std::move(command), std::move(cb));
+  transport_->command_channel()
+      ->SendCommand(std::move(command), std::move(cb))
+      .IgnoreError();
   return true;
 }
 

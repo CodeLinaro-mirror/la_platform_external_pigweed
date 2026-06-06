@@ -17,95 +17,349 @@
 #include <mutex>
 #include <optional>
 
+#include "pw_assert/check.h"
 #include "pw_bluetooth_proxy/internal/acl_data_channel.h"
+#include "pw_bluetooth_proxy/internal/channel_proxy_impl.h"
+#include "pw_bluetooth_proxy/internal/l2cap_signaling_channel.h"
 #include "pw_bluetooth_proxy/internal/logical_transport.h"
 #include "pw_containers/algorithm.h"
 #include "pw_containers/flat_map.h"
 #include "pw_log/log.h"
 #include "pw_status/status.h"
+#include "pw_status/try.h"
 
 namespace pw::bluetooth::proxy {
 
-L2capChannelManager::L2capChannelManager(AclDataChannel& acl_data_channel)
-    : acl_data_channel_(acl_data_channel),
-      lrd_channel_(channels_.end()),
-      round_robin_terminus_(channels_.end()) {}
+namespace {
 
-void L2capChannelManager::RegisterChannel(L2capChannel& channel) {
-  std::lock_guard lock(channels_mutex_);
-  // Insert new channels before `lrd_channel_`.
-  IntrusiveForwardList<L2capChannel>::iterator before_it =
-      channels_.before_begin();
-  for (auto it = channels_.begin(); it != lrd_channel_; ++it) {
-    ++before_it;
-  }
-  channels_.insert_after(before_it, channel);
-  if (lrd_channel_ == channels_.end()) {
-    lrd_channel_ = channels_.begin();
-  }
+// Cast subset SourceVariant to a superset TargerVariant.
+template <typename TargetVariant, typename SourceVariant>
+TargetVariant variant_cast(SourceVariant&& source) {
+  return std::visit(
+      [](auto&& arg) -> TargetVariant {
+        return TargetVariant(std::forward<decltype(arg)>(arg));
+      },
+      std::forward<SourceVariant>(source));
 }
 
-void L2capChannelManager::DeregisterChannelLocked(L2capChannel& channel) {
-  if (&channel == &(*lrd_channel_)) {
-    Advance(lrd_channel_);
+}  // namespace
+
+internal::Mutex internal::L2capChannelManagerImpl::channels_mutex_;
+
+L2capChannelManager::~L2capChannelManager() {
+  std::lock_guard lock(links_mutex_);
+  ResetLogicalLinksLocked();
+}
+
+Result<L2capCoc> L2capChannelManager::AcquireL2capCoc(
+    multibuf::MultiBufAllocator& rx_multibuf_allocator,
+    uint16_t connection_handle,
+    ConnectionOrientedChannelConfig rx_config,
+    ConnectionOrientedChannelConfig tx_config,
+    Function<void(multibuf::MultiBuf&& payload)>&& receive_fn,
+    ChannelEventCallback&& event_fn) {
+  std::lock_guard links_lock(links_mutex_);
+  auto link_iter = logical_links_.find(connection_handle);
+  if (link_iter == logical_links_.end()) {
+    PW_LOG_WARN("Attempt to create L2capCoc for non-existent connection: %#x",
+                connection_handle);
+    return Status::InvalidArgument();
   }
-  if (&channel == &(*round_robin_terminus_)) {
-    Advance(round_robin_terminus_);
+  if (!acl_data_channel_.HasAclConnection(connection_handle)) {
+    return Status::Unavailable();
   }
 
-  // Channel will only be removed once, but DeregisterChannel() may be called
-  // multiple times on the same channel so it's ok for this to return false.
-  channels_.remove(channel);
-
-  // If `channel` was the only element in `channels_`, advancing channels just
-  // wrapped them back on itself, so we reset it here.
-  if (channels_.empty()) {
-    lrd_channel_ = channels_.end();
-    round_robin_terminus_ = channels_.end();
+  if (!L2capChannel::AreValidParameters(connection_handle,
+                                        /*local_cid=*/rx_config.cid,
+                                        /*remote_cid=*/tx_config.cid)) {
+    return Status::InvalidArgument();
   }
+
+  uint32_t key = L2capChannel::MakeKey(connection_handle, rx_config.cid);
+
+  PW_TRY_ASSIGN(UniquePtr<L2capChannelNode> channel_node,
+                CreateChannel(key,
+                              &rx_multibuf_allocator,
+                              connection_handle,
+                              AclTransportType::kLe,
+                              rx_config.cid,
+                              tx_config.cid,
+                              std::move(event_fn)));
+
+  PW_TRY(channel_node->mapped().InitCreditBasedFlowControl(
+      rx_config, tx_config, std::move(receive_fn)));
+
+  L2capCoc client_channel(channel_node->mapped(), tx_config.mtu);
+  PW_TRY(client_channel.Init());
+
+  PW_TRY(RegisterChannel(std::move(channel_node)));
+
+  client_channel.Start();
+
+  return client_channel;
+}
+
+Result<BasicL2capChannel> L2capChannelManager::AcquireBasicL2capChannel(
+    multibuf::MultiBufAllocator& rx_multibuf_allocator,
+    uint16_t connection_handle,
+    uint16_t local_cid,
+    uint16_t remote_cid,
+    AclTransportType transport,
+    OptionalPayloadReceiveCallback&& payload_from_controller_fn,
+    OptionalPayloadReceiveCallback&& payload_from_host_fn,
+    ChannelEventCallback&& event_fn) {
+  std::lock_guard links_lock(links_mutex_);
+  auto link_iter = logical_links_.find(connection_handle);
+  if (link_iter == logical_links_.end()) {
+    PW_LOG_WARN(
+        "Attempt to create BasicL2capChannel for non-existent connection: %#x",
+        connection_handle);
+    return Status::InvalidArgument();
+  }
+  if (!acl_data_channel_.HasAclConnection(connection_handle)) {
+    return Status::Unavailable();
+  }
+  if (!L2capChannel::AreValidParameters(
+          connection_handle, local_cid, remote_cid)) {
+    return Status::InvalidArgument();
+  }
+
+  uint32_t key = L2capChannel::MakeKey(connection_handle, local_cid);
+
+  PW_TRY_ASSIGN(UniquePtr<L2capChannelNode> channel_node,
+                CreateChannel(key,
+                              &rx_multibuf_allocator,
+                              connection_handle,
+                              transport,
+                              local_cid,
+                              remote_cid,
+                              std::move(event_fn)));
+
+  PW_TRY(channel_node->mapped().InitBasic(std::move(payload_from_controller_fn),
+                                          std::move(payload_from_host_fn)));
+
+  BasicL2capChannel client_channel(channel_node->mapped());
+  PW_TRY(client_channel.Init());
+
+  PW_TRY(RegisterChannel(std::move(channel_node)));
+
+  client_channel.Start();
+
+  return client_channel;
+}
+
+Result<GattNotifyChannel> L2capChannelManager::AcquireGattNotifyChannel(
+    uint16_t connection_handle,
+    uint16_t attribute_handle,
+    ChannelEventCallback&& event_fn) {
+  std::lock_guard links_lock(links_mutex_);
+  auto link_iter = logical_links_.find(connection_handle);
+  if (link_iter == logical_links_.end()) {
+    PW_LOG_WARN(
+        "Attempt to create GattNotifyChannel for non-existent connection: %#x",
+        connection_handle);
+    return Status::InvalidArgument();
+  }
+  if (!acl_data_channel_.HasAclConnection(connection_handle)) {
+    return Status::Unavailable();
+  }
+  if (!L2capChannel::AreValidParameters(
+          connection_handle,
+          static_cast<uint16_t>(emboss::L2capFixedCid::LE_U_ATTRIBUTE_PROTOCOL),
+          static_cast<uint16_t>(
+              emboss::L2capFixedCid::LE_U_ATTRIBUTE_PROTOCOL))) {
+    return Status::InvalidArgument();
+  }
+
+  uint16_t local_cid =
+      static_cast<uint16_t>(emboss::L2capFixedCid::LE_U_ATTRIBUTE_PROTOCOL);
+  uint16_t remote_cid =
+      static_cast<uint16_t>(emboss::L2capFixedCid::LE_U_ATTRIBUTE_PROTOCOL);
+  uint32_t key = L2capChannel::MakeKey(connection_handle, local_cid);
+
+  PW_TRY_ASSIGN(UniquePtr<L2capChannelNode> channel_node,
+                CreateChannel(key,
+                              /*rx_multibuf_allocator=*/nullptr,
+                              connection_handle,
+                              AclTransportType::kLe,
+                              local_cid,
+                              remote_cid,
+                              std::move(event_fn)));
+
+  PW_TRY(channel_node->mapped().InitGattNotify(attribute_handle));
+
+  GattNotifyChannel client_channel(channel_node->mapped(), attribute_handle);
+  PW_TRY(client_channel.Init());
+
+  PW_TRY(RegisterChannel(std::move(channel_node)));
+
+  client_channel.Start();
+
+  return client_channel;
+}
+
+Result<L2capChannel*> L2capChannelManager::CreateSignalingChannel(
+    uint16_t connection_handle,
+    AclTransportType transport,
+    L2capChannel::FromControllerFn&& from_controller_fn,
+    L2capChannel::FromHostFn&& from_host_fn) {
+  uint16_t local_cid =
+      (transport == AclTransportType::kBrEdr)
+          ? static_cast<uint16_t>(emboss::L2capFixedCid::ACL_U_SIGNALING)
+          : static_cast<uint16_t>(emboss::L2capFixedCid::LE_U_SIGNALING);
+  uint32_t key = L2capChannel::MakeKey(connection_handle, local_cid);
+
+  PW_TRY_ASSIGN(UniquePtr<L2capChannelNode> channel_node,
+                CreateChannel(key,
+                              /*rx_multibuf_allocator=*/nullptr,
+                              connection_handle,
+                              transport,
+                              local_cid,
+                              local_cid,
+                              /*event_fn=*/nullptr));
+
+  PW_TRY(channel_node->mapped().InitBasic(std::move(from_controller_fn),
+                                          std::move(from_host_fn)));
+
+  L2capChannel& channel = channel_node->mapped();
+
+  PW_TRY(RegisterChannel(std::move(channel_node)));
+
+  channel.Start();
+
+  return &channel;
+}
+
+template <typename... Args>
+Result<UniquePtr<L2capChannelManager::L2capChannelNode>>
+L2capChannelManager::CreateChannel(uint32_t key, Args&&... args) {
+  auto node = allocator_.MakeUnique<L2capChannelManager::L2capChannelNode>(
+      key, *this, std::forward<Args>(args)...);
+  if (node == nullptr) {
+    return Status::ResourceExhausted();
+  }
+  return node;
+}
+
+Status L2capChannelManager::RegisterChannel(
+    UniquePtr<L2capChannelNode>&& node) {
+  std::lock_guard lock(channels_mutex());
+  return RegisterChannelLocked(std::move(node));
+}
+
+Status L2capChannelManager::RegisterChannelLocked(
+    UniquePtr<L2capChannelNode>&& node) {
+  UniquePtr<L2capChannelNode> taken_node = std::move(node);
+
+  L2capChannel& channel = taken_node->mapped();
+  uint32_t local_key =
+      L2capChannel::MakeKey(channel.connection_handle(), channel.local_cid());
+  uint32_t remote_key =
+      L2capChannel::MakeKey(channel.connection_handle(), channel.remote_cid());
+
+  auto it = channels_by_local_cid_.find(local_key);
+  if (it != channels_by_local_cid_.end()) {
+    L2capChannel& previous = it->second;
+    if (!previous.IsStale()) {
+      PW_LOG_WARN(
+          "Attempt to register channel that matches an existing channel: %#x "
+          "(local CID: %#x, remote CID: %#x)",
+          channel.connection_handle(),
+          channel.local_cid(),
+          channel.remote_cid());
+      return Status::AlreadyExists();
+    }
+    auto deregistered_node = DeregisterChannelLocked(previous);
+    deregistered_node->mapped().Close();
+  }
+
+  auto remote_result =
+      channels_by_remote_cid_.try_emplace(remote_key, &channel);
+  if (!remote_result.has_value()) {
+    return Status::ResourceExhausted();
+  }
+  PW_CHECK(remote_result->second);
+
+  auto local_result = channels_by_local_cid_.insert(std::move(taken_node));
+  PW_CHECK(local_result.inserted);
+
+  impl_.OnRegister();
+  return OkStatus();
 }
 
 void L2capChannelManager::DeregisterChannel(L2capChannel& channel) {
-  std::lock_guard lock(channels_mutex_);
-  DeregisterChannelLocked(channel);
+  std::lock_guard lock(channels_mutex());
+  (void)DeregisterChannelLocked(channel);
+}
+
+UniquePtr<L2capChannelManager::L2capChannelNode>
+L2capChannelManager::DeregisterChannelLocked(L2capChannel& channel) {
+  impl_.OnDeregister(channel);
+
+  uint32_t local_key =
+      L2capChannel::MakeKey(channel.connection_handle(), channel.local_cid());
+  uint32_t remote_key =
+      L2capChannel::MakeKey(channel.connection_handle(), channel.remote_cid());
+
+  auto node = channels_by_local_cid_.take(local_key);
+  channels_by_remote_cid_.erase(remote_key);
+
+  impl_.OnDeletion();
+
+  return node;
 }
 
 void L2capChannelManager::DeregisterAndCloseChannels(L2capChannelEvent event) {
-  std::lock_guard lock(channels_mutex_);
-  while (!channels_.empty()) {
-    L2capChannel& front = channels_.front();
-    channels_.pop_front();
-    front.InternalClose(event);
+  std::lock_guard links_lock(links_mutex_);
+  ResetLogicalLinksLocked();
+  {
+    std::lock_guard channels_lock(channels_mutex());
+    channels_by_remote_cid_.clear();
+    for (auto iter = channels_by_local_cid_.begin();
+         iter != channels_by_local_cid_.end();) {
+      auto node = channels_by_local_cid_.take(iter++);
+      node->mapped().Close(event);
+      stale_.insert(std::move(node));
+    }
+    impl_.OnDeletion();
   }
-  lrd_channel_ = channels_.end();
-  round_robin_terminus_ = channels_.end();
+  DeleteStaleChannels();
 }
 
-pw::Result<H4PacketWithH4> L2capChannelManager::GetAclH4Packet(uint16_t size) {
-  if (size > GetH4BuffSize()) {
-    PW_LOG_ERROR(
-        "Requested packet is too large for H4 buffer. So will not send.");
-    return pw::Status::InvalidArgument();
+void L2capChannelManager::DeleteStaleChannels() {
+  L2capChannelMap stale(impl_.allocator());
+  {
+    std::lock_guard channels_lock(channels_mutex());
+    stale.swap(stale_);
   }
+}
 
-  std::optional<span<uint8_t>> h4_buff = h4_storage_.ReserveH4Buff();
-  if (!h4_buff) {
-    PW_LOG_WARN("No H4 buffers available.");
-    return pw::Status::Unavailable();
+Result<H4PacketWithH4> L2capChannelManager::GetAclH4Packet(uint16_t size) {
+  // Use Allocate instead of New to avoid tracking the size, which would either
+  // be a breaking change to H4PacketWithH4 or not fit in Function's default
+  // capture size of 1 pointer.
+  void* allocation =
+      impl_.allocator().Allocate(allocator::Layout(size, alignof(uint8_t)));
+  if (allocation == nullptr) {
+    PW_LOG_WARN("Could not allocate H4 buffer of size %hu", size);
+    return Status::Unavailable();
   }
+  span<uint8_t> h4_buff(static_cast<uint8_t*>(allocation), size);
 
-  H4PacketWithH4 h4_packet(span(h4_buff->data(), size),
-                           /*release_fn=*/[this](const uint8_t* buffer) {
-                             this->h4_storage_.ReleaseH4Buff(buffer);
-                             ForceDrainChannelQueues();
-                           });
+  H4PacketWithH4 h4_packet(
+      h4_buff,
+      /*release_fn=*/[this](const uint8_t* buffer) {
+        // This const_cast is needed to avoid changing the
+        // function signature and breaking downstream
+        // users.
+        impl_.allocator().Deallocate(const_cast<uint8_t*>(buffer));
+        // TODO: https://pwbug.dev/421249712 - Only report
+        // if we were previously out of buffers.
+        ForceDrainChannelQueues();
+      });
   h4_packet.SetH4Type(emboss::H4PacketType::ACL_DATA);
 
   return h4_packet;
-}
-
-uint16_t L2capChannelManager::GetH4BuffSize() const {
-  return H4Storage::GetH4BuffSize();
 }
 
 void L2capChannelManager::ForceDrainChannelQueues() {
@@ -113,98 +367,10 @@ void L2capChannelManager::ForceDrainChannelQueues() {
   DrainChannelQueuesIfNewTx();
 }
 
-void L2capChannelManager::ReportNewTxPacketsOrCredits() {
-  new_tx_since_drain_ = true;
-}
-
-void L2capChannelManager::DrainChannelQueuesIfNewTx() {
-  if (!new_tx_since_drain_) {
-    return;
-  }
-  new_tx_since_drain_ = false;
-
-  pw::containers::FlatMap<AclTransportType,
-                          std::optional<AclDataChannel::SendCredit>,
-                          2>
-      credits({{{AclTransportType::kBrEdr, {}}, {AclTransportType::kLe, {}}}});
-
-  for (;;) {
-    std::optional<H4PacketWithH4> packet;
-    std::optional<AclDataChannel::SendCredit> packet_credit{};
-
-    // Attempt to reserve credits. This may be our first pass or we may have
-    // used one on last pass.
-    // We reserve credits upfront so that acl_data_channel_'s credits mutex lock
-    // is not acquired inside the channels_mutex_ lock below.
-    // SendCredit is RAII object, any held credits will be returned when
-    // function exits.
-    for (auto& [transport, credit] : credits) {
-      if (!credit.has_value()) {
-        credits.at(transport) = acl_data_channel_.ReserveSendCredit(transport);
-      }
-    }
-
-    {
-      std::lock_guard lock(channels_mutex_);
-
-      // Container is empty, nothing to do.
-      if (lrd_channel_ == channels_.end()) {
-        return;
-      }
-
-      // If we haven't set terminus yet, just use end of the container.
-      if (round_robin_terminus_ == channels_.end()) {
-        round_robin_terminus_ = lrd_channel_;
-      }
-
-      // If we have a credit for the channel's type, attempt to dequeue
-      // packet from channel.
-      std::optional<AclDataChannel::SendCredit>& current_credit =
-          credits.at(lrd_channel_->transport());
-      if (current_credit.has_value()) {
-        packet = lrd_channel_->DequeuePacket();
-        if (packet) {
-          // We were able to dequeue a packet. So also take the current credit
-          // to use when sending the packet below.
-          packet_credit = std::exchange(current_credit, std::nullopt);
-        }
-      }
-
-      // Always advance so next dequeue is from next channel.
-      Advance(lrd_channel_);
-
-      if (packet) {
-        // Round robin will continue until we have done a full loop with no
-        // packets dequeued.
-        round_robin_terminus_ = lrd_channel_;
-      }
-    }  // std::lock_guard lock(channels_mutex_);
-
-    if (packet) {
-      // A packet with a credit was found inside the lock. Send while unlocked
-      // with that credit.
-      // This will trigger another Drain when `packet` is released. This could
-      // happen during the SendAcl call, but that is fine because `lrd_channel_`
-      // and `round_robin_terminus_` are always adjusted inside the lock. So
-      // each Drain frame's loop will just resume where last one left off and
-      // continue until that it has found no channels with something to dequeue.
-      PW_CHECK_OK(acl_data_channel_.SendAcl(
-          std::move(*packet),
-          std::move(std::exchange(packet_credit, std::nullopt).value())));
-      continue;
-    }
-
-    std::lock_guard lock(channels_mutex_);
-    if (lrd_channel_ == round_robin_terminus_) {
-      break;
-    }
-  }
-}
-
 std::optional<LockedL2capChannel> L2capChannelManager::FindChannelByLocalCid(
     uint16_t connection_handle, uint16_t local_cid) PW_NO_LOCK_SAFETY_ANALYSIS {
   // Lock annotations don't work with unique_lock
-  std::unique_lock lock(channels_mutex_);
+  std::unique_lock lock(channels_mutex());
   L2capChannel* channel =
       FindChannelByLocalCidLocked(connection_handle, local_cid);
   if (!channel) {
@@ -217,7 +383,7 @@ std::optional<LockedL2capChannel> L2capChannelManager::FindChannelByRemoteCid(
     uint16_t connection_handle,
     uint16_t remote_cid) PW_NO_LOCK_SAFETY_ANALYSIS {
   // Lock annotations don't work with unique_lock
-  std::unique_lock lock(channels_mutex_);
+  std::unique_lock lock(channels_mutex());
   L2capChannel* channel =
       FindChannelByRemoteCidLocked(connection_handle, remote_cid);
   if (!channel) {
@@ -228,35 +394,28 @@ std::optional<LockedL2capChannel> L2capChannelManager::FindChannelByRemoteCid(
 
 L2capChannel* L2capChannelManager::FindChannelByLocalCidLocked(
     uint16_t connection_handle, uint16_t local_cid) PW_NO_LOCK_SAFETY_ANALYSIS {
-  auto channel_it = containers::FindIf(
-      channels_, [connection_handle, local_cid](const L2capChannel& channel) {
-        return channel.connection_handle() == connection_handle &&
-               channel.local_cid() == local_cid;
-      });
-  if (channel_it == channels_.end()) {
+  uint32_t key = L2capChannel::MakeKey(connection_handle, local_cid);
+  auto it = channels_by_local_cid_.find(key);
+  if (it == channels_by_local_cid_.end() || it->second.IsStale()) {
     return nullptr;
   }
-  return &(*channel_it);
+  return &it->second;
 }
 
 L2capChannel* L2capChannelManager::FindChannelByRemoteCidLocked(
     uint16_t connection_handle,
     uint16_t remote_cid) PW_NO_LOCK_SAFETY_ANALYSIS {
-  auto channel_it = containers::FindIf(
-      channels_, [connection_handle, remote_cid](const L2capChannel& channel) {
-        return channel.connection_handle() == connection_handle &&
-               channel.remote_cid() == remote_cid;
-      });
-  if (channel_it == channels_.end()) {
+  uint32_t key = L2capChannel::MakeKey(connection_handle, remote_cid);
+  auto it = channels_by_remote_cid_.find(key);
+  if (it == channels_by_remote_cid_.end() || it->second->IsStale()) {
     return nullptr;
   }
-  return &(*channel_it);
+  return it->second;
 }
 
-void L2capChannelManager::Advance(
-    IntrusiveForwardList<L2capChannel>::iterator& it) {
-  if (++it == channels_.end()) {
-    it = channels_.begin();
+void L2capChannelManager::Advance(L2capChannelIterator& it) {
+  if (++it == channels_by_local_cid_.end()) {
+    it = channels_by_local_cid_.begin();
   }
 }
 
@@ -286,22 +445,24 @@ void L2capChannelManager::HandleAclDisconnectionComplete(
       "btproxy: L2capChannelManager::HandleAclDisconnectionComplete - "
       "connection_handle: %u",
       connection_handle);
-  for (;;) {
-    IntrusiveForwardList<L2capChannel>::iterator channel_it;
+  {
+    std::lock_guard links_lock(links_mutex_);
+    logical_links_.erase(connection_handle);
 
-    std::lock_guard lock(channels_mutex_);
-    channel_it = containers::FindIf(
-        channels_, [connection_handle](L2capChannel& channel) {
-          return channel.connection_handle() == connection_handle &&
-                 channel.state() == L2capChannel::State::kRunning;
-        });
-    if (channel_it == channels_.end()) {
-      break;
+    std::lock_guard lock(channels_mutex());
+    uint32_t key = L2capChannel::MakeKey(connection_handle, 0);
+    auto channel_it = channels_by_local_cid_.lower_bound(key);
+    while (channel_it != channels_by_local_cid_.end()) {
+      L2capChannel& channel = (channel_it++)->second;
+      if (channel.connection_handle() == connection_handle &&
+          channel.state() == L2capChannel::State::kRunning) {
+        auto node = DeregisterChannelLocked(channel);
+        node->mapped().Close();
+        stale_.insert(std::move(node));
+      }
     }
-
-    DeregisterChannelLocked(*channel_it);
-    channel_it->InternalClose();
   }
+  DeleteStaleChannels();
 
   status_tracker_.HandleAclDisconnectionComplete(connection_handle);
 }
@@ -313,12 +474,13 @@ void L2capChannelManager::HandleDisconnectionCompleteLocked(
   // here since the call comes via signaling channel.
   // TODO: https://pwbug.dev/390511432 - Figure out way to add annotations to
   // enforce this invariant.
-
-  L2capChannel* channel =
-      FindChannelByLocalCidLocked(params.connection_handle, params.local_cid);
-  if (channel) {
-    DeregisterChannelLocked(*channel);
-    channel->InternalClose();
+  uint32_t key =
+      L2capChannel::MakeKey(params.connection_handle, params.local_cid);
+  auto it = channels_by_local_cid_.find(key);
+  if (it != channels_by_local_cid_.end()) {
+    L2capChannel& channel = it->second;
+    auto node = DeregisterChannelLocked(channel);
+    node->mapped().Close();
   }
   status_tracker_.HandleDisconnectionComplete(params);
 }
@@ -327,4 +489,217 @@ void L2capChannelManager::DeliverPendingEvents() {
   status_tracker_.DeliverPendingEvents();
 }
 
+Status L2capChannelManager::AddConnection(uint16_t connection_handle,
+                                          AclTransportType transport) {
+  std::lock_guard lock(links_mutex_);
+  auto result = logical_links_.try_emplace(connection_handle,
+                                           connection_handle,
+                                           transport,
+                                           *this,
+                                           acl_data_channel_);
+  if (!result.has_value()) {
+    return Status::ResourceExhausted();
+  }
+  if (!result->second) {
+    return Status::AlreadyExists();
+  }
+
+  Status status = result->first->second.Init();
+  if (!status.ok()) {
+    logical_links_.erase(result->first);
+    return status;
+  }
+
+  PW_LOG_INFO("Added L2CAP connection %#x", connection_handle);
+  return OkStatus();
+}
+
+Status L2capChannelManager::SendFlowControlCreditInd(
+    uint16_t connection_handle,
+    uint16_t channel_id,
+    uint16_t credits,
+    multibuf::MultiBufAllocator& multibuf_allocator) {
+  std::lock_guard lock(links_mutex_);
+  auto iter = logical_links_.find(connection_handle);
+  if (iter == logical_links_.end()) {
+    return Status::NotFound();
+  }
+  return iter->second.SendFlowControlCreditInd(
+      channel_id, credits, multibuf_allocator);
+}
+
+std::optional<uint16_t> L2capChannelManager::MaxDataPacketLengthForTransport(
+    AclTransportType transport) const {
+  return acl_data_channel_.MaxDataPacketLengthForTransport(transport);
+}
+
+Result<uint16_t> L2capChannelManager::MaxL2capPayloadSize(
+    AclTransportType transport) const {
+  std::optional<uint16_t> max_acl_length =
+      MaxDataPacketLengthForTransport(transport);
+  if (!max_acl_length.has_value()) {
+    return Status::FailedPrecondition();
+  }
+  if (*max_acl_length <= emboss::BasicL2capHeader::IntrinsicSizeInBytes()) {
+    return Status::FailedPrecondition();
+  }
+  return static_cast<uint16_t>(
+      *max_acl_length - emboss::BasicL2capHeader::IntrinsicSizeInBytes());
+}
+
+void L2capChannelManager::ResetLogicalLinksLocked() { logical_links_.clear(); }
+
+Result<UniquePtr<ChannelProxy>>
+L2capChannelManager::DoInterceptBasicModeChannel(
+    ConnectionHandle connection_handle,
+    uint16_t local_channel_id,
+    uint16_t remote_channel_id,
+    AclTransportType transport,
+    BufferReceiveFunction&& payload_from_controller_fn,
+    BufferReceiveFunction&& payload_from_host_fn,
+    ChannelEventCallback&& event_fn) {
+  std::lock_guard links_lock(links_mutex_);
+  auto link_iter =
+      logical_links_.find(static_cast<uint16_t>(connection_handle));
+  if (link_iter == logical_links_.end()) {
+    PW_LOG_WARN(
+        "Attempt to create BasicL2capChannel for non-existent connection: %#x",
+        static_cast<uint16_t>(connection_handle));
+    return Status::InvalidArgument();
+  }
+  if (!acl_data_channel_.HasAclConnection(
+          static_cast<uint16_t>(connection_handle))) {
+    return Status::Unavailable();
+  }
+  if (!L2capChannel::AreValidParameters(
+          static_cast<uint16_t>(connection_handle),
+          local_channel_id,
+          remote_channel_id)) {
+    return Status::InvalidArgument();
+  }
+
+  uint32_t key = L2capChannel::MakeKey(static_cast<uint16_t>(connection_handle),
+                                       local_channel_id);
+
+  PW_TRY_ASSIGN(UniquePtr<L2capChannelNode> channel_node,
+                CreateChannel(key,
+                              &multibuf_allocator_,
+                              static_cast<uint16_t>(connection_handle),
+                              transport,
+                              local_channel_id,
+                              remote_channel_id,
+                              std::move(event_fn)));
+
+  std::optional<uint16_t> max_l2cap_payload_size =
+      channel_node->mapped().MaxL2capPayloadSize();
+  if (!max_l2cap_payload_size.has_value()) {
+    PW_LOG_ERROR("Maximum L2CAP payload size is not set.");
+    return Status::FailedPrecondition();
+  }
+
+  UniquePtr<internal::ChannelProxyImpl> channel_proxy =
+      impl_.allocator().MakeUnique<internal::ChannelProxyImpl>(
+          max_l2cap_payload_size.value(), channel_node->mapped());
+  if (channel_proxy == nullptr) {
+    return Status::ResourceExhausted();
+  }
+
+  PW_TRY(channel_node->mapped().InitBasic(
+      variant_cast<L2capChannel::FromControllerFn>(
+          std::move(payload_from_controller_fn)),
+      variant_cast<L2capChannel::FromHostFn>(std::move(payload_from_host_fn))));
+
+  PW_TRY(channel_proxy->Init());
+
+  PW_TRY(RegisterChannel(std::move(channel_node)));
+
+  channel_proxy->Start();
+
+  return channel_proxy;
+}
+
+Result<UniquePtr<ChannelProxy>>
+L2capChannelManager::DoInterceptCreditBasedFlowControlChannel(
+    ConnectionHandle connection_handle,
+    ConnectionOrientedChannelConfig rx_config,
+    ConnectionOrientedChannelConfig tx_config,
+    MultiBufReceiveFunction&& receive_fn,
+    ChannelEventCallback&& event_fn) {
+  std::lock_guard links_lock(links_mutex_);
+  auto link_iter = logical_links_.find(cpp23::to_underlying(connection_handle));
+  if (link_iter == logical_links_.end()) {
+    PW_LOG_WARN("Attempt to create L2capCoc for non-existent connection: %#x",
+                cpp23::to_underlying(connection_handle));
+    return Status::InvalidArgument();
+  }
+  if (!acl_data_channel_.HasAclConnection(
+          cpp23::to_underlying(connection_handle))) {
+    return Status::Unavailable();
+  }
+
+  if (!L2capChannel::AreValidParameters(cpp23::to_underlying(connection_handle),
+                                        /*local_cid=*/rx_config.cid,
+                                        /*remote_cid=*/tx_config.cid)) {
+    return Status::InvalidArgument();
+  }
+
+  uint32_t key = L2capChannel::MakeKey(cpp23::to_underlying(connection_handle),
+                                       rx_config.cid);
+
+  PW_TRY_ASSIGN(UniquePtr<L2capChannelNode> channel_node,
+                CreateChannel(key,
+                              &multibuf_allocator_,
+                              cpp23::to_underlying(connection_handle),
+                              AclTransportType::kLe,
+                              rx_config.cid,
+                              tx_config.cid,
+                              std::move(event_fn)));
+
+  std::optional<uint16_t> max_l2cap_payload_size =
+      channel_node->mapped().MaxL2capPayloadSize();
+  if (!max_l2cap_payload_size.has_value()) {
+    PW_LOG_ERROR("Maximum L2CAP payload size is not set.");
+    return Status::FailedPrecondition();
+  }
+
+  UniquePtr<internal::ChannelProxyImpl> channel_proxy =
+      impl_.allocator().MakeUnique<internal::ChannelProxyImpl>(
+          max_l2cap_payload_size.value(), channel_node->mapped());
+  if (channel_proxy == nullptr) {
+    return Status::ResourceExhausted();
+  }
+
+  PW_TRY(channel_node->mapped().InitCreditBasedFlowControl(
+      rx_config, tx_config, std::move(receive_fn)));
+
+  PW_TRY(channel_proxy->Init());
+
+  PW_TRY(RegisterChannel(std::move(channel_node)));
+
+  channel_proxy->Start();
+
+  return channel_proxy;
+}
+
+namespace internal {
+
+void L2capChannelManagerImpl::OnDeregister(const L2capChannel& channel) {
+  if (lrd_channel_ != manager_.channels_by_local_cid_.end() &&
+      &lrd_channel_->second == &channel) {
+    manager_.Advance(lrd_channel_);
+  }
+  if (round_robin_terminus_ != manager_.channels_by_local_cid_.end() &&
+      &round_robin_terminus_->second == &channel) {
+    manager_.Advance(round_robin_terminus_);
+  }
+}
+
+void L2capChannelManagerImpl::OnDeletion() {
+  if (manager_.channels_by_local_cid_.empty()) {
+    lrd_channel_ = manager_.channels_by_local_cid_.end();
+    round_robin_terminus_ = manager_.channels_by_local_cid_.end();
+  }
+}
+
+}  // namespace internal
 }  // namespace pw::bluetooth::proxy

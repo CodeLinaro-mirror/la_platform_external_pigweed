@@ -22,6 +22,8 @@
 
 namespace pw::allocator {
 
+/// @submodule{pw_allocator,util}
+
 /// Applies the given macro to each metric.
 ///
 /// This macro helps ensure consistency between definitions that involve every
@@ -111,7 +113,7 @@ struct NoMetrics {
   /// request these values on-demand.
   ///
   /// For this empty base struct, this is simply a no-op.
-  void UpdateDeferred(Allocator&) {}
+  void UpdateDeferred(pw::Allocator&) {}
 };
 
 #undef PW_ALLOCATOR_METRICS_DECLARE
@@ -249,7 +251,7 @@ class Metrics final {
   /// Updates metrics by querying an allocator directly.
   ///
   /// See also `NoMetrics::UpdateDeferred`.
-  void UpdateDeferred(Allocator& allocator) {
+  void UpdateDeferred(pw::Allocator& allocator) {
     metrics_.UpdateDeferred(allocator);
   }
 
@@ -263,6 +265,8 @@ inline uint32_t ClampU32(size_t size) {
   return static_cast<uint32_t>(std::min(
       size, static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
 }
+
+/// @}
 
 // Template method implementations.
 

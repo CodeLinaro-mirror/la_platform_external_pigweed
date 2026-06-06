@@ -13,6 +13,7 @@
 // the License.
 
 #pragma once
+#include "pw_async/dispatcher.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/advertising_handle_map.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/low_energy_advertiser.h"
 
@@ -30,13 +31,16 @@ class SequentialCommandRunner;
 //
 // For more information, see
 // https://source.android.com/devices/bluetooth/hci_requirements
-class AndroidExtendedLowEnergyAdvertiser final : public LowEnergyAdvertiser {
+class AndroidExtendedLowEnergyAdvertiser final
+    : public LowEnergyAdvertiser,
+      public WeakSelf<AndroidExtendedLowEnergyAdvertiser> {
  public:
   // Create an AndroidExtendedLowEnergyAdvertiser. The maximum number of
   // advertisements the controller can support (obtained via
   // hci_spec::vendor::android::LEGetVendorCapabilities) should be passed to the
   // constructor via the max_advertisements parameter.
   explicit AndroidExtendedLowEnergyAdvertiser(hci::Transport::WeakPtr hci,
+                                              pw::async::Dispatcher& dispatcher,
                                               uint8_t max_advertisements);
   ~AndroidExtendedLowEnergyAdvertiser() override;
 
@@ -57,11 +61,10 @@ class AndroidExtendedLowEnergyAdvertiser final : public LowEnergyAdvertiser {
       ConnectionCallback connect_callback,
       ResultFunction<AdvertisementId> result_callback) override;
 
-  void StopAdvertising(
-      fit::function<void(Result<>)> result_cb = nullptr) override;
-  void StopAdvertising(
-      AdvertisementId advertisement_id,
-      fit::function<void(Result<>)> result_cb = nullptr) override;
+  void StopAdvertising(fit::function<void(Result<>)> result_cb) override;
+  void StopAdvertising(AdvertisementId advertisement_id,
+                       fit::function<void(Result<>)> result_cb) override;
+  using LowEnergyAdvertiser::StopAdvertising;
 
   void OnIncomingConnection(
       hci_spec::ConnectionHandle handle,
@@ -88,6 +91,15 @@ class AndroidExtendedLowEnergyAdvertiser final : public LowEnergyAdvertiser {
     hci_spec::LEConnectionParameters conn_params;
   };
 
+  struct PendingStart {
+    DeviceAddress address;
+    AdvertisingData data;
+    AdvertisingData scan_rsp;
+    AdvertisingOptions options;
+    ConnectionCallback connect_callback;
+    StartAdvertisingInternalCallback result_callback;
+  };
+
   CommandPacket BuildEnablePacket(
       AdvertisementId advertisement_id,
       pw::bluetooth::emboss::GenericEnableParam enable) const override;
@@ -95,6 +107,7 @@ class AndroidExtendedLowEnergyAdvertiser final : public LowEnergyAdvertiser {
   std::optional<SetAdvertisingParams> BuildSetAdvertisingParams(
       const DeviceAddress& address,
       const AdvertisingEventProperties& properties,
+      const AdvertisingOptions& options,
       pw::bluetooth::emboss::LEOwnAddressType own_address_type,
       const AdvertisingIntervalRange& interval) override;
 
@@ -124,10 +137,13 @@ class AndroidExtendedLowEnergyAdvertiser final : public LowEnergyAdvertiser {
   // Event handler for the LE multi-advertising state change sub-event
   CommandChannel::EventCallbackResult OnAdvertisingStateChangedSubevent(
       const EventPacket& event);
-  CommandChannel::EventHandlerId state_changed_event_handler_id_;
 
   AdvertisingHandleMap advertising_handle_map_;
   std::queue<fit::closure> op_queue_;
+  CommandChannel::EventHandlerId state_changed_event_handler_id_;
+
+  std::unordered_map<uint64_t, PendingStart> pending_starts_;
+  uint64_t next_pending_start_id_ = 0;
 
   // Incoming connections to Android LE Multiple Advertising occur through two
   // events: HCI_LE_Connection_Complete and LE multi-advertising state change

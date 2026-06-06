@@ -22,6 +22,7 @@
 #include "pw_allocator/fault_injecting_allocator.h"
 #include "pw_allocator/null_allocator.h"
 #include "pw_allocator/testing.h"
+#include "pw_compilation_testing/negative_compilation.h"
 #include "pw_containers/algorithm.h"
 #include "pw_containers/internal/container_tests.h"
 #include "pw_containers/internal/test_helpers.h"
@@ -42,10 +43,15 @@ class CommonTest
  public:
   // "Container" declares an empty container usable in the test.
   template <typename T>
-  class Container : public pw::DynamicDeque<T, SizeType> {
+  class Container {
    public:
-    constexpr Container(CommonTest& fixture)
-        : pw::DynamicDeque<T, SizeType>(fixture.allocator_) {}
+    constexpr Container(CommonTest& fixture) : container_(fixture.allocator_) {}
+
+    pw::DynamicDeque<T, SizeType>& get() { return container_; }
+    const pw::DynamicDeque<T, SizeType>& get() const { return container_; }
+
+   private:
+    pw::DynamicDeque<T, SizeType> container_;
   };
 
  private:
@@ -75,6 +81,24 @@ TEST(DynamicDeque, Constinit) {
   for (auto unused : kEmpty) {
     ADD_FAILURE() << unused;
   }
+}
+
+TEST_F(DynamicDequeTest, MoveConstruct) {
+  pw::DynamicDeque<MoveOnly> deque(allocator_);
+  deque.emplace_back(MoveOnly(1));
+  deque.emplace_back(MoveOnly(2));
+  deque.emplace_back(MoveOnly(3));
+  deque.emplace_back(MoveOnly(4));
+
+  pw::DynamicDeque<MoveOnly> moved_into(std::move(deque));
+
+  EXPECT_EQ(0u, deque.size());  // NOLINT(bugprone-use-after-move)
+
+  ASSERT_EQ(4u, moved_into.size());
+  EXPECT_EQ(1, moved_into[0].value);
+  EXPECT_EQ(2, moved_into[1].value);
+  EXPECT_EQ(3, moved_into[2].value);
+  EXPECT_EQ(4, moved_into[3].value);
 }
 
 TEST_F(DynamicDequeTest, AllocationFailure) {
@@ -180,6 +204,30 @@ TEST_F(DynamicDequeTest, Move_MovesBufferWithoutAllocation) {
   deque_1 = std::move(deque_2);
   EXPECT_TRUE(Equal(deque_1, std::array{-1, -2, -3, -4, -5}));
   EXPECT_EQ(deque_2_first, &deque_1.front());
+}
+
+TEST_F(DynamicDequeTest, MoveAssign_DestroysOldElementsAndFreesBuffer) {
+  pw::DynamicDeque<Counter> deque_1(allocator_);
+  pw::DynamicDeque<Counter> deque_2(allocator_);
+
+  ASSERT_TRUE(deque_1.try_push_back(1));
+  ASSERT_TRUE(deque_1.try_push_back(2));
+
+  ASSERT_TRUE(deque_2.try_push_back(3));
+  ASSERT_TRUE(deque_2.try_push_back(4));
+  ASSERT_TRUE(deque_2.try_push_back(5));
+
+  ASSERT_EQ(deque_1.size(), 2u);
+  ASSERT_EQ(deque_2.size(), 3u);
+
+  Counter::Reset();
+  const size_t initial_bytes = allocator_for_test_.GetAllocated();
+
+  deque_1 = std::move(deque_2);
+
+  EXPECT_EQ(deque_1.size(), 3u);
+  EXPECT_EQ(Counter::destroyed, 2);
+  EXPECT_LT(allocator_for_test_.GetAllocated(), initial_bytes);
 }
 
 TEST_F(DynamicDequeTest, Capacity_ReserveExactBeforeBufferIsAllocated) {
@@ -293,6 +341,20 @@ TEST_F(DynamicDequeTest, Capacity_ShrinkToFitEmptyFreesBuffer) {
   deque.shrink_to_fit();
 
   ASSERT_EQ(deque.capacity(), 0u);
+}
+
+TEST_F(DynamicDequeTest, Reset_DestroysElementsAndFreesBuffer) {
+  pw::DynamicDeque<Counter> deque(allocator_);
+  deque.push_back(1);
+  deque.push_back(2);
+  ASSERT_EQ(deque.size(), 2u);
+  Counter::Reset();
+
+  deque.reset();
+
+  EXPECT_EQ(deque.size(), 0u);
+  EXPECT_EQ(deque.capacity(), 0u);
+  EXPECT_EQ(Counter::destroyed, 2);
 }
 
 TEST_F(DynamicDequeTest, Capacity_ShrinkToFailsSilentlyIfCannotShrink) {
@@ -1063,5 +1125,13 @@ static_assert(sizeof(pw::DynamicDeque<long long, uint16_t>) ==
               4 * sizeof(uint16_t) + 2 * sizeof(void*));
 static_assert(sizeof(pw::DynamicDeque<int, uint32_t>) ==
               4 * sizeof(uint32_t) + 2 * sizeof(void*));
+
+#if PW_NC_TEST(DynamicDeque_EmplaceBackOverwriteHidden)
+PW_NC_EXPECT("(is inaccessible|is (a )?private member of)");
+void Test(pw::DynamicDeque<int>& deque) { deque.emplace_back_overwrite(1); }
+#elif PW_NC_TEST(DynamicDeque_PushBackOverwriteHidden)
+PW_NC_EXPECT("(is inaccessible|is (a )?private member of)");
+void Test(pw::DynamicDeque<int>& deque) { deque.push_back_overwrite(1); }
+#endif
 
 }  // namespace

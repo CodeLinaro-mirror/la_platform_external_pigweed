@@ -32,6 +32,7 @@ pw_add_library(pw_allocator STATIC
     public
   PUBLIC_DEPS
     pw_allocator.config
+    pw_allocator.fragmentation
     pw_allocator.hardening
     pw_numeric.checked_arithmetic
     pw_bytes
@@ -47,6 +48,11 @@ pw_add_library(pw_allocator STATIC
     control_block.cc
     managed_ptr.cc
 )
+
+# TODO(b/376730645): These deprecated aliases cannot be removed yet due to
+# downstream dependencies.
+add_library(pw_allocator.allocator ALIAS pw_allocator)
+add_library(pw_allocator.deallocator ALIAS pw_allocator)
 
 # Module configuration
 
@@ -69,8 +75,11 @@ pw_add_library(pw_allocator.test_config INTERFACE
 
 # Libraries
 
-# TODO(b/376730645): Remove deprecated alias.
-pw_add_library(pw_allocator.allocator INTERFACE
+pw_add_library(pw_allocator.abstract_allocator INTERFACE
+  HEADERS
+    public/pw_allocator/abstract_allocator.h
+  PUBLIC_INCLUDES
+    public
   PUBLIC_DEPS
     pw_allocator
 )
@@ -94,9 +103,7 @@ pw_add_library(pw_allocator.async_pool STATIC
     public
   PUBLIC_DEPS
     pw_allocator
-    pw_allocator.pool
-    pw_async2.dispatcher
-    pw_async2.poll
+    pw_async2
   SOURCES
     async_pool.cc
 )
@@ -112,23 +119,6 @@ pw_add_library(pw_allocator.best_fit INTERFACE
     pw_allocator.bucket.sorted
     pw_allocator.bucket.fast_sorted
     pw_allocator.config
-)
-
-pw_add_library(pw_allocator.best_fit_block_allocator INTERFACE
-  HEADERS
-    public/pw_allocator/best_fit_block_allocator.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.best_fit
-    pw_allocator.config
-)
-
-# TODO(b/376730645): Deprecated; use pw_allocator.block.detailed_block or
-# similar instead.
-pw_add_library(pw_allocator.block INTERFACE
-  PUBLIC_DEPS
-    pw_allocator.block.detailed_block
 )
 
 pw_add_library(pw_allocator.block_allocator STATIC
@@ -169,19 +159,13 @@ pw_add_library(pw_allocator.bucket_allocator INTERFACE
     pw_status
 )
 
-# TODO(b/376730645): Remove deprecated interfaces.
-pw_add_library(pw_allocator.bucket_block_allocator INTERFACE
-  PUBLIC_DEPS
-    pw_allocator.bucket_allocator
-)
-
 pw_add_library(pw_allocator.buddy_allocator STATIC
   HEADERS
     public/pw_allocator/buddy_allocator.h
   PUBLIC_INCLUDES
     public
   PUBLIC_DEPS
-    pw_allocator
+    pw_allocator.abstract_allocator
     pw_allocator.block.basic
     pw_allocator.bucket.unordered
     pw_allocator.hardening
@@ -195,16 +179,6 @@ pw_add_library(pw_allocator.buddy_allocator STATIC
     buddy_allocator.cc
 )
 
-pw_add_library(pw_allocator.buffer INTERFACE
-  HEADERS
-    public/pw_allocator/buffer.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_bytes
-    pw_result
-)
-
 pw_add_library(pw_allocator.bump_allocator STATIC
   HEADERS
     public/pw_allocator/bump_allocator.h
@@ -212,9 +186,9 @@ pw_add_library(pw_allocator.bump_allocator STATIC
     public
   PUBLIC_DEPS
     pw_allocator
+    pw_allocator.abstract_allocator
     pw_bytes
   PRIVATE_DEPS
-    pw_allocator.buffer
     pw_bytes.alignment
   SOURCES
     bump_allocator.cc
@@ -231,18 +205,11 @@ pw_add_library(pw_allocator.chunk_pool STATIC
     pw_result
     pw_status
   PRIVATE_DEPS
-    pw_allocator.buffer
     pw_bytes.alignment
     pw_assert.check
     pw_third_party.fuchsia.stdcompat
   SOURCES
     chunk_pool.cc
-)
-
-# TODO(b/376730645): Remove deprecated alias.
-pw_add_library(pw_allocator.deallocator INTERFACE
-  PUBLIC_DEPS
-    pw_allocator
 )
 
 pw_add_library(pw_allocator.dl_allocator INTERFACE
@@ -257,16 +224,6 @@ pw_add_library(pw_allocator.dl_allocator INTERFACE
     pw_allocator.bucket.unordered
     pw_allocator.config
     pw_third_party.fuchsia.stdcompat
-)
-
-  # TODO(b/376730645): Remove deprecated interfaces.
-pw_add_library(pw_allocator.dual_first_fit_block_allocator INTERFACE
-  HEADERS
-    public/pw_allocator/dual_first_fit_block_allocator.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.first_fit
 )
 
 pw_add_library(pw_allocator.fallback_allocator STATIC
@@ -296,34 +253,55 @@ pw_add_library(pw_allocator.first_fit INTERFACE
     pw_allocator.bucket.sequenced
 )
 
-# TODO(b/376730645): Remove deprecated interfaces.
-pw_add_library(pw_allocator.first_fit_block_allocator INTERFACE
-  HEADERS
-    public/pw_allocator/first_fit_block_allocator.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.first_fit
-)
-
 pw_add_library(pw_allocator.fragmentation STATIC
   HEADERS
     public/pw_allocator/fragmentation.h
   PUBLIC_INCLUDES
     public
+  PRIVATE_DEPS
+    pw_assert.check
+    pw_numeric.checked_arithmetic
   SOURCES
     fragmentation.cc
 )
 
-pw_add_library(pw_allocator.freelist_heap INTERFACE
+pw_add_library(pw_allocator.freertos_allocator STATIC
+  PUBLIC_DEPS
+    pw_allocator.freertos_allocator_headers
+  SOURCES
+    freertos_allocator.cc
+  PRIVATE_DEPS
+    pw_third_party.freertos
+)
+
+# Provide a separate header library to allow the unit tests to use a stub
+# implementation of FreeRTOS.
+pw_add_library(pw_allocator.freertos_allocator_headers INTERFACE
   HEADERS
-    public/pw_allocator/freelist_heap.h
+    public/pw_allocator/freertos_allocator.h
   PUBLIC_INCLUDES
     public
   PUBLIC_DEPS
-    pw_allocator.bucket_allocator
-    pw_allocator.hardening
-    pw_bytes
+    pw_allocator.abstract_allocator
+)
+
+pw_add_library(pw_allocator.guarded_allocator STATIC
+  HEADERS
+    public/pw_allocator/guarded_allocator.h
+  PUBLIC_INCLUDES
+    public
+  PUBLIC_DEPS
+    pw_allocator
+    pw_allocator.synchronized_allocator
+    pw_result
+    pw_sync.borrow
+  PRIVATE_DEPS
+    pw_assert.check
+    pw_bytes.alignment
+    pw_span
+    pw_third_party.fuchsia.stdcompat
+  SOURCES
+    guarded_allocator.cc
 )
 
 pw_add_library(pw_allocator.hardening INTERFACE
@@ -337,35 +315,6 @@ pw_add_library(pw_allocator.hardening INTERFACE
     pw_numeric.checked_arithmetic
 )
 
-pw_add_library(pw_allocator.guarded_allocator STATIC
-  HEADERS
-    public/pw_allocator/guarded_allocator.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.allocator
-    pw_allocator.deallocator
-    pw_result
-    pw_sync.borrow
-  PRIVATE_DEPS
-    pw_assert.check
-    pw_bytes.alignment
-    pw_span
-    pw_third_party.fuchsia.stdcompat
-  SOURCES
-    guarded_allocator.cc
-)
-
-# TODO(b/376730645): Remove deprecated interfaces.
-pw_add_library(pw_allocator.last_fit_block_allocator INTERFACE
-  HEADERS
-    public/pw_allocator/last_fit_block_allocator.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.first_fit
-)
-
 pw_add_library(pw_allocator.libc_allocator STATIC
   SOURCES
     libc_allocator.cc
@@ -375,6 +324,7 @@ pw_add_library(pw_allocator.libc_allocator STATIC
     public
   PUBLIC_DEPS
     pw_allocator
+    pw_allocator.abstract_allocator
 )
 
 pw_add_library(pw_allocator.null_allocator STATIC
@@ -386,6 +336,7 @@ pw_add_library(pw_allocator.null_allocator STATIC
     public
   PUBLIC_DEPS
     pw_allocator
+    pw_allocator.abstract_allocator
 )
 
 pw_add_library(pw_allocator.metrics INTERFACE
@@ -411,12 +362,6 @@ pw_add_library(pw_allocator.pmr_allocator STATIC
     pmr_allocator.cc
   PRIVATE_DEPS
     pw_assert.check
-)
-
-# TODO(b/376730645): Remove deprecated alias.
-pw_add_library(pw_allocator.pool INTERFACE
-  PUBLIC_DEPS
-    pw_allocator
 )
 
 pw_add_library(pw_allocator.synchronized_allocator INTERFACE
@@ -481,18 +426,6 @@ pw_add_library(pw_allocator.worst_fit INTERFACE
     pw_allocator.config
 )
 
-# TODO(b/376730645): Remove deprecated interfaces.
-pw_add_library(pw_allocator.worst_fit_block_allocator INTERFACE
-  HEADERS
-    public/pw_allocator/worst_fit_block_allocator.h
-  PUBLIC_INCLUDES
-    public
-  PUBLIC_DEPS
-    pw_allocator.worst_fit
-    pw_allocator.config
-)
-
-
 # Test support
 
 pw_add_library(pw_allocator.testing INTERFACE
@@ -503,9 +436,9 @@ pw_add_library(pw_allocator.testing INTERFACE
     public
   PUBLIC_DEPS
     pw_allocator
-    pw_allocator.buffer
     pw_allocator.first_fit
     pw_allocator.hardening
+    pw_allocator.metrics
     pw_allocator.test_config
     pw_allocator.tracking_allocator
     pw_assert.assert
@@ -525,7 +458,6 @@ pw_add_library(pw_allocator.block_allocator_testing INTERFACE
     pw_allocator.block.testing
     pw_allocator.block_allocator
     pw_allocator.block.detailed_block
-    pw_allocator.buffer
     pw_allocator.fuzzing
     pw_allocator.test_harness
     pw_assert.assert
@@ -548,13 +480,25 @@ pw_add_library(pw_allocator.counter STATIC
     counter.cc
 )
 
+pw_add_library(pw_allocator._freertos_testing STATIC
+  HEADERS
+    private_overrides/FreeRTOS.h
+  PUBLIC_INCLUDES
+    private_overrides
+  PUBLIC_DEPS
+    pw_allocator
+    pw_allocator.testing
+  SOURCES
+    freertos_testing.cc
+)
+
 pw_add_library(pw_allocator.sync_allocator_testing STATIC
   HEADERS
     public/pw_allocator/sync_allocator_testing.h
   PUBLIC_INCLUDES
     public
   PUBLIC_DEPS
-    pw_allocator.allocator
+    pw_allocator
     pw_allocator.test_config
     pw_containers.vector
     pw_sync.binary_semaphore
@@ -563,7 +507,6 @@ pw_add_library(pw_allocator.sync_allocator_testing STATIC
     pw_thread.thread_core
     pw_unit_test
   PRIVATE_DEPS
-    pw_allocator.deallocator
     pw_status
     pw_thread.yield
   SOURCES
@@ -635,8 +578,9 @@ pw_add_test(pw_allocator.async_pool_test
     pw_allocator.async_pool
     pw_allocator.chunk_pool
     pw_allocator.testing
-    pw_async2.dispatcher
-    pw_async2.pend_func_task
+    pw_allocator.testing
+    pw_async2
+    pw_async2.testing
   GROUPS
     modules
     pw_allocator
@@ -647,9 +591,7 @@ pw_add_test(pw_allocator.best_fit_test
     best_fit_test.cc
   PRIVATE_DEPS
     pw_allocator.best_fit
-    pw_allocator.best_fit_block_allocator
     pw_allocator.block_allocator_testing
-    pw_allocator.buffer
   GROUPS
     modules
     pw_allocator
@@ -660,9 +602,9 @@ pw_add_test(pw_allocator.bucket_allocator_test
     bucket_allocator_test.cc
   PRIVATE_DEPS
     pw_allocator
+    pw_allocator.bucket_allocator
     pw_allocator.block_allocator_testing
     pw_allocator.bucket_allocator
-    pw_allocator.bucket_block_allocator
   GROUPS
     modules
     pw_allocator
@@ -675,20 +617,6 @@ pw_add_test(pw_allocator.buddy_allocator_test
     pw_allocator.buddy_allocator
     pw_allocator.fuzzing
     pw_allocator.testing
-  GROUPS
-    modules
-    pw_allocator
-)
-
-pw_add_test(pw_allocator.buffer_test
-  SOURCES
-    buffer_test.cc
-  PRIVATE_DEPS
-    pw_allocator.buffer
-    pw_allocator.testing
-    pw_bytes
-    pw_result
-    pw_third_party.fuchsia.stdcompat
   GROUPS
     modules
     pw_allocator
@@ -756,11 +684,7 @@ pw_add_test(pw_allocator.first_fit_test
     first_fit_test.cc
   PRIVATE_DEPS
     pw_allocator.block_allocator_testing
-    pw_allocator.buffer
-    pw_allocator.dual_first_fit_block_allocator
     pw_allocator.first_fit
-    pw_allocator.first_fit_block_allocator
-    pw_allocator.last_fit_block_allocator
     pw_third_party.fuchsia.stdcompat
   GROUPS
     modules
@@ -778,25 +702,21 @@ pw_add_test(pw_allocator.fragmentation_test
     pw_allocator
 )
 
-pw_add_test(pw_allocator.freelist_heap_test
+pw_add_test(pw_allocator.freertos_allocator_test
   SOURCES
-    freelist_heap_test.cc
+    freertos_allocator.cc
+    freertos_allocator_test.cc
   PRIVATE_DEPS
-    pw_allocator.block.testing
-    pw_allocator.freelist_heap
+    pw_allocator.freertos_allocator_headers
     pw_allocator.testing
-    pw_bytes.alignment
-    pw_third_party.fuchsia.stdcompat
-  GROUPS
-    modules
-    pw_allocator
+    pw_allocator._freertos_testing
 )
 
 pw_add_test(pw_allocator.guarded_allocator_test
   SOURCES
     guarded_allocator_test.cc
   PRIVATE_DEPS
-    pw_allocator.first_fit_block_allocator
+    pw_allocator.first_fit
     pw_allocator.guarded_allocator
     pw_allocator.sync_allocator_testing
     pw_sync.interrupt_spin_lock
@@ -941,6 +861,7 @@ pw_add_test(pw_allocator.unique_ptr_test
     pw_allocator
     pw_allocator.counter
     pw_allocator.testing
+    pw_compilation_testing._pigweed_only_negative_compilation
   GROUPS
     modules
     pw_allocator
@@ -964,7 +885,6 @@ pw_add_test(pw_allocator.worst_fit_test
   PRIVATE_DEPS
     pw_allocator.block_allocator_testing
     pw_allocator.worst_fit
-    pw_allocator.worst_fit_block_allocator
   GROUPS
     modules
     pw_allocator

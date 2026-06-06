@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <utility>
 
 #include "pw_assert/assert.h"
@@ -25,6 +26,8 @@
 #include "pw_function/function.h"
 
 namespace pw::containers::internal {
+
+/// @module{pw_containers}
 
 /// Base type for an AA tree that is devoid of template parameters.
 ///
@@ -100,6 +103,13 @@ class GenericAATree {
   ///
   /// The items themselves are not destructed.
   iterator erase_range(AATreeItem& first, AATreeItem& last);
+
+  /// Removes the items from first, inclusive, to last, exclusive from the tree
+  ///
+  /// and returns an iterator to the item after the last removed item.
+  ///
+  /// The items themselves are not destructed.
+  iterator erase_range(iterator first, iterator last);
 
   /// Exchanges this tree's items with the `other` tree's items.
   void swap(GenericAATree& other);
@@ -376,7 +386,7 @@ void KeyedAATree<K>::merge(KeyedAATree<K>& other) {
 
 template <typename K>
 size_t KeyedAATree<K>::count(Key key) {
-  return std::distance(lower_bound(key), upper_bound(key));
+  return static_cast<size_t>(std::distance(lower_bound(key), upper_bound(key)));
 }
 
 template <typename K>

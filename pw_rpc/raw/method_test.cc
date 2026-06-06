@@ -114,7 +114,9 @@ class FakeService : public FakeServiceBase<FakeService> {
 
     std::array<std::byte, 32> response;
     TestResponse::MemoryEncoder test_response(response);
-    EXPECT_EQ(OkStatus(), test_response.WriteValue(last_request.integer + 5));
+    EXPECT_EQ(OkStatus(),
+              test_response.WriteValue(
+                  static_cast<int32_t>(last_request.integer + 5)));
     ConstByteSpan payload(test_response);
 
     ASSERT_EQ(OkStatus(),
@@ -315,7 +317,7 @@ TEST(RawServerWriter, Write_PayloadTooLargeForEncodingBuffer_ReturnsInternal) {
   // allocation is enabled.
 #if PW_RPC_DYNAMIC_ALLOCATION
   GTEST_SKIP();
-#endif  // !PW_RPC_DYNAMIC_ALLOCATION
+#endif  // PW_RPC_DYNAMIC_ALLOCATION
 
   ServerContextForTest<FakeService> context(kServerStream);
   rpc_lock().lock();

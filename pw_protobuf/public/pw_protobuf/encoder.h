@@ -25,18 +25,22 @@
 #include "pw_bytes/endian.h"
 #include "pw_bytes/span.h"
 #include "pw_containers/vector.h"
+#include "pw_function/function_ref.h"
+#include "pw_memory/internal/sibling_cast.h"
 #include "pw_protobuf/config.h"
 #include "pw_protobuf/internal/codegen.h"
 #include "pw_protobuf/wire_format.h"
 #include "pw_span/span.h"
 #include "pw_status/status.h"
+#include "pw_status/status_with_size.h"
 #include "pw_status/try.h"
 #include "pw_stream/memory_stream.h"
 #include "pw_stream/stream.h"
-#include "pw_toolchain/internal/sibling_cast.h"
 #include "pw_varint/varint.h"
 
 namespace pw::protobuf {
+
+/// @module{pw_protobuf}
 
 // Provides a size estimate to help with sizing buffers passed to
 // StreamEncoder and MemoryEncoder objects.
@@ -209,17 +213,8 @@ class StreamEncoder {
   // Any other error from the underlying stream.
   //
   // Precondition: Encoder has no active child encoder.
-  //
-  // The type of the callable argument is intentionally templated (rather than
-  // using pw::Function) to allow for arbitrarily large objects (e.g. lambdas
-  // with any number of captures) to be passed. Internally, the method
-  // type-erases the callable to eliminate code bloat due to template
-  // instantations. This works because the encoder does not need to access the
-  // callable after encoding has finished and the method returns.
-  // TODO: b/432525176 - Drop this template when we have pw::FunctionRef.
-  template <typename WriteFunc>
   Status WriteNestedMessage(uint32_t field_number,
-                            WriteFunc write_message,
+                            FunctionRef<Status(StreamEncoder&)> write_message,
                             EmptyEncoderBehavior empty_encoder_behavior =
                                 EmptyEncoderBehavior::kWriteFieldNumber);
 
@@ -246,14 +241,28 @@ class StreamEncoder {
         field_number, values, internal::VarintType::kNormal);
   }
 
+  // Writes a repeated enum using packed encoding.
+  //
+  // Precondition: Encoder has no active child encoder.
+  template <typename T, typename = std::enable_if_t<std::is_enum_v<T>>>
+  Status WritePackedEnum(uint32_t field_number, span<const T> values) {
+    static_assert(sizeof(T) == sizeof(int32_t),
+                  "Protobuf enums are always 4-byte integers");
+    return WriteGenericPackedVarints<
+        std::remove_cv_t<std::underlying_type_t<T>>>(
+        field_number,
+        reinterpret_cast<const std::byte*>(values.data()),
+        values.size(),
+        internal::VarintType::kNormal);
+  }
+
   // Writes a repeated uint32 using packed encoding.
   //
   // Precondition: Encoder has no active child encoder.
   Status WriteRepeatedUint32(uint32_t field_number,
                              const pw::Vector<uint32_t>& values) {
-    return WritePackedVarints(field_number,
-                              span(values.data(), values.size()),
-                              internal::VarintType::kNormal);
+    return WritePackedVarints(
+        field_number, values, internal::VarintType::kNormal);
   }
 
   // Writes a proto uint64 key-value pair.
@@ -276,9 +285,8 @@ class StreamEncoder {
   // Precondition: Encoder has no active child encoder.
   Status WriteRepeatedUint64(uint32_t field_number,
                              const pw::Vector<uint64_t>& values) {
-    return WritePackedVarints(field_number,
-                              span(values.data(), values.size()),
-                              internal::VarintType::kNormal);
+    return WritePackedVarints(
+        field_number, values, internal::VarintType::kNormal);
   }
 
   // Writes a proto int32 key-value pair.
@@ -294,9 +302,7 @@ class StreamEncoder {
   // Precondition: Encoder has no active child encoder.
   Status WritePackedInt32(uint32_t field_number, span<const int32_t> values) {
     return WritePackedVarints(
-        field_number,
-        span(reinterpret_cast<const uint32_t*>(values.data()), values.size()),
-        internal::VarintType::kNormal);
+        field_number, values, internal::VarintType::kNormal);
   }
 
   // Writes a repeated int32 using packed encoding.
@@ -305,9 +311,7 @@ class StreamEncoder {
   Status WriteRepeatedInt32(uint32_t field_number,
                             const pw::Vector<int32_t>& values) {
     return WritePackedVarints(
-        field_number,
-        span(reinterpret_cast<const uint32_t*>(values.data()), values.size()),
-        internal::VarintType::kNormal);
+        field_number, values, internal::VarintType::kNormal);
   }
 
   // Writes a proto int64 key-value pair.
@@ -323,9 +327,7 @@ class StreamEncoder {
   // Precondition: Encoder has no active child encoder.
   Status WritePackedInt64(uint32_t field_number, span<const int64_t> values) {
     return WritePackedVarints(
-        field_number,
-        span(reinterpret_cast<const uint64_t*>(values.data()), values.size()),
-        internal::VarintType::kNormal);
+        field_number, values, internal::VarintType::kNormal);
   }
 
   // Writes a repeated int64 using packed encoding.
@@ -334,9 +336,7 @@ class StreamEncoder {
   Status WriteRepeatedInt64(uint32_t field_number,
                             const pw::Vector<int64_t>& values) {
     return WritePackedVarints(
-        field_number,
-        span(reinterpret_cast<const uint64_t*>(values.data()), values.size()),
-        internal::VarintType::kNormal);
+        field_number, values, internal::VarintType::kNormal);
   }
 
   // Writes a proto sint32 key-value pair.
@@ -351,9 +351,7 @@ class StreamEncoder {
   // Precondition: Encoder has no active child encoder.
   Status WritePackedSint32(uint32_t field_number, span<const int32_t> values) {
     return WritePackedVarints(
-        field_number,
-        span(reinterpret_cast<const uint32_t*>(values.data()), values.size()),
-        internal::VarintType::kZigZag);
+        field_number, values, internal::VarintType::kZigZag);
   }
 
   // Writes a repeated sint32 using packed encoding.
@@ -362,9 +360,7 @@ class StreamEncoder {
   Status WriteRepeatedSint32(uint32_t field_number,
                              const pw::Vector<int32_t>& values) {
     return WritePackedVarints(
-        field_number,
-        span(reinterpret_cast<const uint32_t*>(values.data()), values.size()),
-        internal::VarintType::kZigZag);
+        field_number, values, internal::VarintType::kZigZag);
   }
 
   // Writes a proto sint64 key-value pair.
@@ -379,9 +375,7 @@ class StreamEncoder {
   // Precondition: Encoder has no active child encoder.
   Status WritePackedSint64(uint32_t field_number, span<const int64_t> values) {
     return WritePackedVarints(
-        field_number,
-        span(reinterpret_cast<const uint64_t*>(values.data()), values.size()),
-        internal::VarintType::kZigZag);
+        field_number, values, internal::VarintType::kZigZag);
   }
 
   // Writes a repeated sint64 using packed encoding.
@@ -390,9 +384,7 @@ class StreamEncoder {
   Status WriteRepeatedSint64(uint32_t field_number,
                              const pw::Vector<int64_t>& values) {
     return WritePackedVarints(
-        field_number,
-        span(reinterpret_cast<const uint64_t*>(values.data()), values.size()),
-        internal::VarintType::kZigZag);
+        field_number, values, internal::VarintType::kZigZag);
   }
 
   // Writes a proto bool key-value pair.
@@ -601,6 +593,18 @@ class StreamEncoder {
     return WriteLengthDelimitedField(field_number, value);
   }
 
+  /// Provides access to a stream writer to a proto `bytes` field through a
+  /// given callback function. The function must write exactly `num_bytes`
+  /// bytes of data to the stream.
+  ///
+  /// Precondition: Encoder has no active child encoder.
+  Status WriteBytes(uint32_t field_number,
+                    size_t num_bytes,
+                    FunctionRef<Status(stream::Writer&)> write_func) {
+    return WriteLengthDelimitedFieldFromCallback(
+        field_number, num_bytes, write_func);
+  }
+
   // Writes a proto 'bytes' field from the stream bytes_reader.
   //
   // The payload for the value is provided through the stream::Reader
@@ -733,6 +737,11 @@ class StreamEncoder {
   // Implementation for encoding all length-delimited field types.
   Status WriteLengthDelimitedField(uint32_t field_number, ConstByteSpan data);
 
+  Status WriteLengthDelimitedFieldFromCallback(
+      uint32_t field_number,
+      size_t num_bytes,
+      FunctionRef<Status(stream::Writer&)> write_func);
+
   // Encoding of length-delimited field where payload comes from `bytes_reader`.
   Status WriteLengthDelimitedFieldFromStream(uint32_t field_number,
                                              stream::Reader& bytes_reader,
@@ -755,48 +764,75 @@ class StreamEncoder {
     return WriteVarint(varint::ZigZagEncode(value));
   }
 
+  template <typename U, bool IsEnum = std::is_enum_v<U>>
+  struct UnderlyingType {
+    using type = std::underlying_type_t<U>;
+  };
+
+  template <typename U>
+  struct UnderlyingType<U, false> {
+    using type = U;
+  };
+
   // Writes a list of varints to the buffer in length-delimited packed encoding.
-  template <typename T, typename = std::enable_if_t<std::is_integral<T>::value>>
+  template <typename Span>
   Status WritePackedVarints(uint32_t field_number,
-                            span<T> values,
+                            const Span& values,
                             internal::VarintType encode_type) {
-    static_assert(std::is_same<T, const uint8_t>::value ||
-                      std::is_same<T, const uint32_t>::value ||
-                      std::is_same<T, const int32_t>::value ||
-                      std::is_same<T, const uint64_t>::value ||
-                      std::is_same<T, const int64_t>::value,
+    using T = std::remove_cv_t<
+        typename UnderlyingType<typename Span::value_type>::type>;
+    static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, uint32_t> ||
+                      std::is_same_v<T, int32_t> ||
+                      std::is_same_v<T, uint64_t> || std::is_same_v<T, int64_t>,
                   "Packed varints must be of type bool, uint32_t, int32_t, "
-                  "uint64_t, or int64_t");
+                  "uint64_t, int64_t, or an enum");
+    return WriteGenericPackedVarints<T>(
+        field_number,
+        reinterpret_cast<const std::byte*>(values.data()),
+        values.size(),
+        encode_type);
+  }
 
-    size_t payload_size = 0;
-    for (T val : values) {
-      if (encode_type == internal::VarintType::kZigZag) {
-        int64_t integer =
-            static_cast<int64_t>(static_cast<std::make_signed_t<T>>(val));
-        payload_size += varint::EncodedSize(varint::ZigZagEncode(integer));
-      } else {
-        uint64_t integer = static_cast<uint64_t>(val);
-        payload_size += varint::EncodedSize(integer);
-      }
-    }
-
-    if (!UpdateStatusForWrite(field_number, WireType::kDelimited, payload_size)
-             .ok()) {
+  // Writes a list of varints to the buffer in length-delimited packed encoding
+  // using a raw byte pointer to reduce code bloat for enums.
+  template <typename T>
+  Status WriteGenericPackedVarints(uint32_t field_number,
+                                   const std::byte* data,
+                                   size_t count,
+                                   internal::VarintType encode_type) {
+    static_assert(std::is_integral_v<T>, "T must be an integral type");
+    if (count == 0) {
       return status_;
     }
 
-    WriteVarint(FieldKey(field_number, WireType::kDelimited))
-        .IgnoreError();  // TODO: b/242598609 - Handle Status properly
-    WriteVarint(payload_size)
-        .IgnoreError();  // TODO: b/242598609 - Handle Status properly
-    for (T value : values) {
+    auto get_value = [encode_type](T v) -> uint64_t {
       if (encode_type == internal::VarintType::kZigZag) {
-        WriteZigzagVarint(static_cast<std::make_signed_t<T>>(value))
-            .IgnoreError();  // TODO: b/242598609 - Handle Status properly
-      } else {
-        WriteVarint(value)
-            .IgnoreError();  // TODO: b/242598609 - Handle Status properly
+        if constexpr (std::is_signed_v<T>) {
+          return varint::ZigZagEncode(v);
+        }
       }
+      return static_cast<uint64_t>(v);
+    };
+
+    // Determine the encoded size of the packed varints.
+    size_t payload_size = 0;
+    for (size_t i = 0; i < count; ++i) {
+      T raw_value;
+      std::memcpy(&raw_value, data + i * sizeof(T), sizeof(T));
+      payload_size += varint::EncodedSize(get_value(raw_value));
+    }
+
+    PW_TRY(
+        UpdateStatusForWrite(field_number, WireType::kDelimited, payload_size));
+
+    WriteVarint(FieldKey(field_number, WireType::kDelimited)).IgnoreError();
+    WriteVarint(payload_size).IgnoreError();
+
+    // Encode the varints.
+    for (size_t i = 0; i < count; ++i) {
+      T raw_value;
+      std::memcpy(&raw_value, data + i * sizeof(T), sizeof(T));
+      WriteVarint(get_value(raw_value)).IgnoreError();
     }
 
     return status_;
@@ -818,14 +854,6 @@ class StreamEncoder {
     }
     return WriteLengthDelimitedField(field_number, as_bytes(span(container)));
   }
-
-  class AnyMessageWriter;
-
-  // Non-templated method which handles WriteNestedMessage calls.
-  // TODO: b/432525176 - Drop this indirection when we have pw::FunctionRef.
-  Status DoWriteNestedMessage(uint32_t field_number,
-                              AnyMessageWriter const& write_message,
-                              bool write_when_empty);
 
   // Checks if a write is invalid or will cause the encoder to enter an error
   // state, and preemptively sets this encoder's status to that error to block
@@ -876,46 +904,6 @@ class StreamEncoder {
   stream::Writer& writer_;
 };
 
-// AnyMessageWriter is essentially a non-owning delegate. It exists to allow
-// any callable to be passed to WriteNestedMessage without being constrained
-// by the capture limitations of pw::Function. It works by type-erasing the
-// write_message callable, hiding it behind a void*.
-// TODO: b/432525176 - Drop this indirection when we have pw::FunctionRef.
-class StreamEncoder::AnyMessageWriter {
- public:
-  template <typename WriteFunc>
-  AnyMessageWriter(WriteFunc* write_message)
-      : trampoline_(&Trampoline<WriteFunc>), target_(write_message) {}
-
-  Status operator()(StreamEncoder& encoder) const {
-    return trampoline_(target_, encoder);
-  }
-
- private:
-  using TrampolineSignature = Status(void* context, StreamEncoder& encoder);
-  TrampolineSignature* trampoline_;
-  void* target_;
-
-  template <typename WriteFunc>
-  static Status Trampoline(void* erased_func, StreamEncoder& encoder) {
-    return std::invoke(*static_cast<WriteFunc*>(erased_func), encoder);
-  }
-};
-
-template <typename WriteFunc>
-Status StreamEncoder::WriteNestedMessage(
-    uint32_t field_number,
-    WriteFunc write_message,
-    EmptyEncoderBehavior empty_encoder_behavior) {
-  static_assert(std::is_invocable_r_v<Status, WriteFunc, StreamEncoder&>,
-                "Callable parameter must have signature compatible with "
-                "Status(StreamEncoder&)");
-  return DoWriteNestedMessage(field_number,
-                              AnyMessageWriter(&write_message),
-                              /*write_when_empty=*/empty_encoder_behavior ==
-                                  EmptyEncoderBehavior::kWriteFieldNumber);
-}
-
 // A protobuf encoder that writes directly to a provided buffer.
 //
 // Example:
@@ -927,7 +915,7 @@ Status StreamEncoder::WriteNestedMessage(
 //     MemoryEncoder encoder(response);
 //     encoder.WriteUint32(kMagicNumberField, 0x1a1a2b2b);
 //     encoder.WriteString(kFavoriteFood, "cookies");
-//     return StatusWithSize(encoder.status(), encoder.size());
+//     return encoder.status_with_size();
 //   }
 //
 // Note: Avoid using a MemoryEncoder reference as an argument for a function.
@@ -955,6 +943,10 @@ class MemoryEncoder : public StreamEncoder {
 
   const std::byte* begin() const { return data(); }
   const std::byte* end() const { return data() + size(); }
+
+  StatusWithSize status_with_size() const {
+    return StatusWithSize(status(), size());
+  }
 
  protected:
   // This is needed by codegen.
@@ -1013,5 +1005,7 @@ inline ToStreamEncoder& StreamEncoderCast(FromStreamEncoder& encoder) {
                 "pw::protobuf::StreamEncoder");
   return pw::internal::SiblingCast<ToStreamEncoder&, StreamEncoder>(encoder);
 }
+
+/// @}
 
 }  // namespace pw::protobuf

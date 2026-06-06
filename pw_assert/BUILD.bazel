@@ -35,6 +35,7 @@ label_flag(
     name = "backend",
     build_setting_default = ":unspecified_backend",
     deprecation = "This label flag is no longer depended on by anything and will be removed soon.",
+    tags = ["manual"],
 )
 
 host_backend_alias(
@@ -83,7 +84,7 @@ label_flag(
 
 host_backend_alias(
     name = "unspecified_check_backend_impl",
-    backend = "//pw_build:empty_cc_library",
+    backend = "@rules_cc//:empty_lib",
 )
 
 pw_facade(
@@ -114,7 +115,7 @@ alias(
 
 label_flag(
     name = "assert_backend_impl",
-    build_setting_default = "//pw_build:empty_cc_library",
+    build_setting_default = "@rules_cc//:empty_lib",
 )
 
 cc_library(
@@ -205,13 +206,12 @@ pw_cc_test(
         "public/pw_assert/internal/check_impl.h",
         "pw_assert_test/fake_backend.h",
     ],
-    features = ["-conversion_warnings"],
+    has_nc_test = True,
     tags = ["noclangtidy"],
     deps = [
         ":assert",
         ":config",
         ":facade",
-        "//pw_compilation_testing:negative_compilation_testing",
         "//pw_preprocessor",
         "//pw_result",
         "//pw_span",

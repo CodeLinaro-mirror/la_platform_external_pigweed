@@ -13,6 +13,7 @@
 # the License.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
 load("//pw_unit_test:pw_cc_test.bzl", "pw_cc_test")
 
 package(
@@ -57,6 +58,7 @@ cc_library(
         "//pw_bluetooth_sapphire/host/common",
         "//pw_bluetooth_sapphire/host/gap:definitions",
         "//pw_bluetooth_sapphire/host/hci-spec",
+        "//pw_bluetooth_sapphire/host/iso",
         "//pw_bluetooth_sapphire/host/l2cap",
         "//pw_bluetooth_sapphire/host/transport",
     ],
@@ -106,6 +108,7 @@ cc_library(
     ],
     features = ["-conversion_warnings"],
     strip_include_prefix = "public",
+    target_compatible_with = incompatible_with_mcu(unless_platform_has = "//pw_function:dynamic_allocation_enabled"),
     deps = [
         "//pw_async:heap_dispatcher",
         "//pw_bluetooth",
@@ -122,6 +125,8 @@ cc_library(
     ],
     copts = [
         "-Wno-unused-parameter",
+        # TODO: https://pwbug.dev/464024322 - Fix warnings.
+        "-Wno-shadow",
     ],
     implementation_deps = [
         ":gtest_helpers",
@@ -161,6 +166,8 @@ cc_library(
     ],
     copts = [
         "-Wno-unused-parameter",
+        # TODO: https://pwbug.dev/464024322 - Fix warnings.
+        "-Wno-shadow",
     ],
     features = ["-conversion_warnings"],
     implementation_deps = [
@@ -242,6 +249,10 @@ pw_cc_test(
         "fake_signaling_server_test.cc",
         "inspect_util_test.cc",
         "parse_args_test.cc",
+    ],
+    copts = [
+        # TODO: https://pwbug.dev/464024322 - Fix warnings.
+        "-Wno-shadow",
     ],
     features = ["-conversion_warnings"],
     test_main = "//pw_bluetooth_sapphire/host/testing:gtest_main",

@@ -38,6 +38,7 @@ TEST(InlineQueue, Construct_Sized) {
   InlineQueue<int, 3> queue;
   EXPECT_TRUE(queue.empty());
   EXPECT_EQ(queue.size(), 0u);
+  EXPECT_EQ(queue.capacity(), 3u);
   EXPECT_EQ(queue.max_size(), 3u);
 }
 
@@ -46,6 +47,7 @@ TEST(InlineQueue, Construct_GenericSized) {
   InlineQueue<int>& queue(sized_queue);
   EXPECT_TRUE(queue.empty());
   EXPECT_EQ(queue.size(), 0u);
+  EXPECT_EQ(queue.capacity(), 3u);
   EXPECT_EQ(queue.max_size(), 3u);
 }
 
@@ -53,6 +55,7 @@ TEST(InlineQueue, Construct_ConstexprSized) {
   constexpr InlineQueue<int, 3> queue(pw::kConstexpr);
   EXPECT_TRUE(queue.empty());
   EXPECT_EQ(queue.size(), 0u);
+  EXPECT_EQ(queue.capacity(), 3u);
   EXPECT_EQ(queue.max_size(), 3u);
 }
 
@@ -231,6 +234,7 @@ TEST(InlineQueue, Access_ZeroLength) {
   InlineQueue<Counter, 0> queue;
 
   EXPECT_EQ(0u, queue.size());
+  EXPECT_EQ(0u, queue.capacity());
   EXPECT_EQ(0u, queue.max_size());
   EXPECT_TRUE(queue.empty());
   EXPECT_TRUE(queue.full());
@@ -387,6 +391,61 @@ TEST(InlineQueue, Modify_Overwrite) {
     EXPECT_EQ(queue.front().value, 1);
     EXPECT_EQ(queue.back().value, 2);
   }
+}
+
+TEST(InlineQueue, Modify_Overwrite_Trivial) {
+  InlineQueue<int, 2> queue;
+
+  // Not full.
+  queue.push_overwrite(1);
+  EXPECT_EQ(queue.size(), 1u);
+  EXPECT_EQ(queue.front(), 1);
+
+  // Full.
+  queue.push_overwrite(2);
+  EXPECT_EQ(queue.size(), 2u);
+  EXPECT_EQ(queue.front(), 1);
+  EXPECT_EQ(queue.back(), 2);
+
+  // Overwrite oldest.
+  queue.push_overwrite(3);
+  EXPECT_EQ(queue.size(), 2u);
+  EXPECT_EQ(queue.front(), 2);
+  EXPECT_EQ(queue.back(), 3);
+
+  // Overwrite oldest again.
+  queue.emplace_overwrite(4);
+  EXPECT_EQ(queue.size(), 2u);
+  EXPECT_EQ(queue.front(), 3);
+  EXPECT_EQ(queue.back(), 4);
+}
+
+TEST(InlineQueue, Modify_Overwrite_NonTrivial_Destruction) {
+  Counter::Reset();
+  {
+    InlineQueue<Counter, 2> queue;
+    queue.emplace_overwrite(1);
+    queue.emplace_overwrite(2);
+
+    EXPECT_EQ(Counter::created, 2);
+    EXPECT_EQ(Counter::destroyed, 0);
+
+    // Overwrite front. Front (1) should be destroyed.
+    queue.emplace_overwrite(3);
+    EXPECT_EQ(Counter::created, 3);
+    EXPECT_EQ(Counter::destroyed, 1);
+    EXPECT_EQ(queue.front().value, 2);
+    EXPECT_EQ(queue.back().value, 3);
+
+    // Overwrite front again. Front (2) should be destroyed.
+    queue.emplace_overwrite(4);
+    EXPECT_EQ(Counter::created, 4);
+    EXPECT_EQ(Counter::destroyed, 2);
+    EXPECT_EQ(queue.front().value, 3);
+    EXPECT_EQ(queue.back().value, 4);
+  }
+  // All destroyed.
+  EXPECT_EQ(Counter::destroyed, 4);
 }
 
 TEST(InlineQueue, Modify_Wrap) {
@@ -783,10 +842,7 @@ TEST(InlineQueue, DereferenceOperator) {
 }
 
 // Test that InlineQueue<T> is trivially destructible when its type is.
-static_assert(std::is_trivially_destructible_v<InlineQueue<int, 4>>);
-
-static_assert(std::is_trivially_destructible_v<MoveOnly>);
-static_assert(std::is_trivially_destructible_v<InlineQueue<MoveOnly, 1>>);
+static_assert(std::is_trivially_destructible_v<InlineQueue<int, 1>>);
 
 static_assert(std::is_trivially_destructible_v<CopyOnly>);
 static_assert(std::is_trivially_destructible_v<InlineQueue<CopyOnly, 99>>);

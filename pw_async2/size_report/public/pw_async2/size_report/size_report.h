@@ -24,7 +24,6 @@ class MockTask : public Task {
  public:
   bool should_complete = false;
   int polled = 0;
-  int destroyed = 0;
   Waker last_waker;
 
  private:
@@ -36,7 +35,6 @@ class MockTask : public Task {
     }
     return Pending();
   }
-  void DoDestroy() override { ++destroyed; }
 };
 
 template <typename T>
@@ -68,7 +66,7 @@ using PendableInt = PendableValue<int>;
 using PendableUint = PendableValue<unsigned int>;
 using PendableChar = PendableValue<char>;
 
-allocator::Allocator& GetAllocator();
+Allocator& GetAllocator();
 
 int SetBaseline(uint32_t mask);
 

@@ -146,6 +146,8 @@ pw_add_library(pw_thread.thread_snapshot_service STATIC
     public/pw_thread/thread_snapshot_service.h
   PUBLIC_INCLUDES
     public
+  PRIVATE_INCLUDES
+    .
   PUBLIC_DEPS
     pw_log
     pw_protobuf
@@ -239,6 +241,7 @@ if(NOT "${pw_thread.thread_BACKEND}" STREQUAL "")
       thread_creation_test.cc
     PRIVATE_DEPS
       pw_compilation_testing._pigweed_only_negative_compilation
+      pw_sync.binary_semaphore
       pw_thread.thread
     GROUPS
       modules

@@ -14,10 +14,12 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 
 #include "pw_allocator/capability.h"
 #include "pw_allocator/config.h"
 #include "pw_allocator/deallocator.h"
+#include "pw_allocator/fragmentation.h"
 #include "pw_allocator/layout.h"
 #include "pw_allocator/shared_ptr.h"
 #include "pw_allocator/unique_ptr.h"
@@ -26,6 +28,12 @@
 
 namespace pw {
 
+/// @submodule{pw_allocator,core}
+
+// Forward declare to break a circular dependency with shared_ptr.h.
+template <typename T>
+class SharedPtr;
+
 /// Abstract interface for variable-layout memory allocation.
 ///
 /// The interface makes no guarantees about its implementation. Consumers of the
@@ -33,15 +41,15 @@ namespace pw {
 /// thread safety, or performance.
 class Allocator : public Deallocator {
  public:
+  using Fragmentation = allocator::Fragmentation;
+
   /// Allocates a block of memory with the specified size and alignment.
   ///
   /// Returns `nullptr` if the allocation cannot be made, or the `layout` has a
   /// size of 0.
   ///
   /// @param[in]  layout      Describes the memory to be allocated.
-  void* Allocate(Layout layout) {
-    return layout.size() != 0 ? DoAllocate(layout) : nullptr;
-  }
+  [[nodiscard]] void* Allocate(Layout layout);
 
   /// Constructs an object of type `T` from the given `args`.
   ///
@@ -51,8 +59,11 @@ class Allocator : public Deallocator {
   ///
   /// @tparam     T           A non-array object type, like `int`.
   /// @param[in]  args        Arguments passed to the object constructor.
-  template <typename T, int&... kExplicitGuard, typename... Args>
-  [[nodiscard]] std::enable_if_t<!std::is_array_v<T>, T*> New(Args&&... args) {
+  template <typename T,
+            int&... kExplicitGuard,
+            std::enable_if_t<!std::is_array_v<T>, int> = 0,
+            typename... Args>
+  [[nodiscard]] T* New(Args&&... args) {
     void* ptr = Allocate(Layout::Of<T>());
     return ptr != nullptr ? new (ptr) T(std::forward<Args>(args)...) : nullptr;
   }
@@ -64,7 +75,6 @@ class Allocator : public Deallocator {
   /// pointer.
   ///
   /// @tparam     T            A bounded array type, like `int[3]`.
-  /// @param[in]  count        Number of objects to allocate.
   template <typename T,
             int&... kExplicitGuard,
             typename ElementType = std::remove_extent_t<T>,
@@ -106,24 +116,6 @@ class Allocator : public Deallocator {
     return NewArrayImpl<ElementType>(count, alignment);
   }
 
-  /// Deprecated version of `New` with a different name and templated on
-  /// the object type instead of the array type.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  template <typename T>
-  T* NewArray(size_t count) {
-    return New<T[]>(count, alignof(T));
-  }
-
-  /// Deprecated version of `New` with a different name and templated on
-  /// the object type instead of the array type.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  template <typename T>
-  T* NewArray(size_t count, size_t alignment) {
-    return New<T[]>(count, alignment);
-  }
-
   /// Constructs and object of type `T` from the given `args`, and wraps it in a
   /// `UniquePtr`
   ///
@@ -147,9 +139,7 @@ class Allocator : public Deallocator {
   ///
   /// @tparam     T            An unbounded array type, like `int[]`.
   /// @param[in]  size         Number of objects to allocate.
-  template <typename T,
-            int&... kExplicitGuard,
-            std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
+  template <typename T, std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
   [[nodiscard]] UniquePtr<T> MakeUnique(size_t size) {
     return MakeUnique<T>(size, alignof(std::remove_extent_t<T>));
   }
@@ -163,9 +153,7 @@ class Allocator : public Deallocator {
   /// @tparam     T            An unbounded array type, like `int[]`.
   /// @param[in]  size         Number of objects to allocate.
   /// @param[in]  alignment    Object alignment.
-  template <typename T,
-            int&... kExplicitGuard,
-            std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
+  template <typename T, std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
   [[nodiscard]] UniquePtr<T> MakeUnique(size_t size, size_t alignment) {
     return UniquePtr<T>(New<T>(size, alignment), size, *this);
   }
@@ -176,29 +164,9 @@ class Allocator : public Deallocator {
   /// fails. Callers must check for null before using the `UniquePtr`.
   ///
   /// @tparam     T            A bounded array type, like `int[3]`.
-  template <typename T,
-            int&... kExplicitGuard,
-            std::enable_if_t<is_bounded_array_v<T>, int> = 0>
+  template <typename T, std::enable_if_t<is_bounded_array_v<T>, int> = 0>
   [[nodiscard]] UniquePtr<T> MakeUnique() {
     return UniquePtr<T>(New<T>(), std::extent_v<T>, this);
-  }
-
-  /// Deprecated version of `MakeUnique` with a different name and templated on
-  /// the object type instead of the array type.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  template <typename T>
-  [[nodiscard]] UniquePtr<T[]> MakeUniqueArray(size_t size) {
-    return MakeUnique<T[]>(size, alignof(std::remove_extent_t<T>));
-  }
-
-  /// Deprecated version of `MakeUnique` with a different name and templated on
-  /// the object type instead of the array type.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  template <typename T>
-  [[nodiscard]] UniquePtr<T[]> MakeUniqueArray(size_t size, size_t alignment) {
-    return MakeUnique<T[]>(size, alignment);
   }
 
 // TODO(b/402489948): Remove when portable atomics are provided by `pw_atomic`.
@@ -220,16 +188,14 @@ class Allocator : public Deallocator {
                                                   std::forward<Args>(args)...);
   }
 
-  /// Constructs an array of `size` objects, and wraps it in a `UniquePtr`
+  /// Constructs an array of `size` objects, and wraps it in a `SharedPtr`.
   ///
   /// The returned value may contain null if allocating memory for the object
-  /// fails. Callers must check for null before using the `UniquePtr`.
+  /// fails. Callers must check for null before using the `SharedPtr`.
   ///
   /// @tparam     T            An array type.
   /// @param[in]  size         Number of objects to allocate.
-  template <typename T,
-            int&... kExplicitGuard,
-            std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
+  template <typename T, std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
   [[nodiscard]] SharedPtr<T> MakeShared(size_t size) {
     return MakeShared<T>(size, alignof(std::remove_extent_t<T>));
   }
@@ -243,25 +209,18 @@ class Allocator : public Deallocator {
   /// @tparam     T            An array type.
   /// @param[in]  size         Number of objects to allocate.
   /// @param[in]  alignment    Object alignment.
-  template <typename T,
-            int&... kExplicitGuard,
-            std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
+  template <typename T, std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
   [[nodiscard]] SharedPtr<T> MakeShared(size_t size, size_t alignment) {
     return SharedPtr<T>::Create(this, size, alignment);
   }
 
-  /// Constructs an `alignment`-byte aligned array of `size` objects, and wraps
-  /// it in a `SharedPtr`
+  /// Constructs an array of objects and wraps it in a `SharedPtr`.
   ///
   /// The returned value may contain null if allocating memory for the object
   /// fails. Callers must check for null before using the `SharedPtr`.
   ///
-  /// @tparam     T            An array type.
-  /// @param[in]  size         Number of objects to allocate.
-  /// @param[in]  alignment    Object alignment.
-  template <typename T,
-            int&... kExplicitGuard,
-            std::enable_if_t<is_bounded_array_v<T>, int> = 0>
+  /// @tparam     T            A bounded array type, like `int[3]`.
+  template <typename T, std::enable_if_t<is_bounded_array_v<T>, int> = 0>
   [[nodiscard]] SharedPtr<T> MakeShared() {
     return SharedPtr<T>::Create(
         this, std::extent_v<T>, alignof(std::remove_extent_t<T>));
@@ -282,16 +241,7 @@ class Allocator : public Deallocator {
   ///
   /// @param[in]  ptr           Pointer to previously-allocated memory.
   /// @param[in]  new_size      Requested new size for the memory allocation.
-  bool Resize(void* ptr, size_t new_size) {
-    return ptr != nullptr && new_size != 0 && DoResize(ptr, new_size);
-  }
-
-  /// Deprecated version of `Resize` that takes a `Layout`.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  bool Resize(void* ptr, Layout layout, size_t new_size) {
-    return ptr != nullptr && new_size != 0 && DoResize(ptr, layout, new_size);
-  }
+  [[nodiscard]] bool Resize(void* ptr, size_t new_size);
 
   /// Modifies the size of a previously-allocated block of memory.
   ///
@@ -316,86 +266,55 @@ class Allocator : public Deallocator {
   ///
   /// @param[in]  ptr         Pointer to previously-allocated memory.
   /// @param[in]  new_layout  Describes the memory to be allocated.
-  void* Reallocate(void* ptr, Layout new_layout) {
-    if (new_layout.size() == 0) {
-      return nullptr;
-    }
-    if (ptr == nullptr) {
-      return Allocate(new_layout);
-    }
-    return DoReallocate(ptr, new_layout);
-  }
-
-  /// Deprecated version of `Reallocate` that takes a `Layout`.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  void* Reallocate(void* ptr, Layout old_layout, size_t new_size) {
-    if (new_size == 0) {
-      return nullptr;
-    }
-    if (ptr == nullptr) {
-      return Allocate(Layout(new_size, old_layout.alignment()));
-    }
-    return DoReallocate(ptr, old_layout, new_size);
-  }
+  [[nodiscard]] void* Reallocate(void* ptr, Layout new_layout);
 
   /// Returns the total bytes that have been allocated by this allocator, or
   /// `size_t(-1)` if this allocator does not track its total allocated bytes.
   size_t GetAllocated() const { return DoGetAllocated(); }
+
+  /// Returns fragmentation information for the allocator's memory region.
+  std::optional<Fragmentation> MeasureFragmentation() const {
+    return DoMeasureFragmentation();
+  }
 
  protected:
   /// TODO(b/326509341): Remove when downstream consumers migrate.
   constexpr Allocator() = default;
 
   explicit constexpr Allocator(const Capabilities& capabilities)
-      : Deallocator(capabilities) {}
+      : Deallocator(Capability::kCanAllocateArbitraryLayout | capabilities) {}
 
- private:
-  /// Virtual `Allocate` function implemented by derived classes.
-  ///
-  /// @param[in]  layout        Describes the memory to be allocated. Guaranteed
-  ///                           to have a non-zero size.
+  /// @copydoc Allocator::Allocate
   virtual void* DoAllocate(Layout layout) = 0;
 
-  /// Virtual `Resize` function implemented by derived classes.
-  ///
-  /// The default implementation simply returns `false`, indicating that
-  /// resizing is not supported.
-  ///
-  /// @param[in]  ptr           Pointer to memory, guaranteed to not be null.
-  /// @param[in]  new_size      Requested size, guaranteed to be non-zero..
+  /// @copydoc Allocator::Resize
   virtual bool DoResize([[maybe_unused]] void* ptr,
                         [[maybe_unused]] size_t new_size) {
     return false;
   }
 
-  /// Deprecated version of `DoResize` that takes a `Layout`.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  virtual bool DoResize(void*, Layout, size_t) { return false; }
-
-  /// Virtual `Reallocate` function that can be overridden by derived classes.
+  /// @copydoc Allocator::Reallocate
   ///
   /// The default implementation will first try to `Resize` the data. If that is
   /// unsuccessful, it will allocate an entirely new block, copy existing data,
   /// and deallocate the given block.
-  ///
-  /// @param[in]  ptr           Pointer to memory, guaranteed to not be null.
-  /// @param[in]  new_layout    Describes the memory to be allocated. Guaranteed
-  ///                           to have a non-zero size.
   virtual void* DoReallocate(void* ptr, Layout new_layout);
 
-  /// Deprecated version of `DoReallocate` that takes a `Layout`.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  virtual void* DoReallocate(void* ptr, Layout old_layout, size_t new_size);
-
-  /// Virtual `GetAllocated` function that can be overridden by derived classes.
+  /// @copydoc Allocator::GetAllocated
   ///
   /// The default implementation simply returns `size_t(-1)`, indicating that
   /// tracking total allocated bytes is not supported.
   virtual size_t DoGetAllocated() const { return size_t(-1); }
 
+  /// @copydoc Allocator::MeasureFragmentation
+  ///
+  /// The default implementation simply returns `std::nullopt`, indicating that
+  /// tracking memory fragmentation is not supported.
+  virtual std::optional<Fragmentation> DoMeasureFragmentation() const {
+    return std::nullopt;
+  }
+
+ private:
   // Helper method for allocating arrays of objects.
   template <typename ElementType>
   ElementType* NewArrayImpl(size_t count, size_t alignment) {
@@ -406,8 +325,12 @@ class Allocator : public Deallocator {
 
 namespace allocator {
 
-// Alias for module consumers using the older name for the above type.
-using Allocator = ::pw::Allocator;
+// TODO(b/376730645): This deprecated alias cannot be removed yet due to a
+// downstream dependency.
+using Allocator [[deprecated("Use pw::Allocator instead")]] = ::pw::Allocator;
 
 }  // namespace allocator
+
+/// @}
+
 }  // namespace pw

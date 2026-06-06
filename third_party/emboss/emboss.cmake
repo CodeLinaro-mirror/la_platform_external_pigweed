@@ -48,6 +48,9 @@ function(emboss_cc_library NAME)
   pw_rebase_paths(abs_sources "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}" "${arg_SOURCES}" "")
   pw_add_library_generic("${NAME}._sources" INTERFACE
+    # Disable the sandbox since generated headers are inherently sandboxed.
+    SANDBOX
+      OFF
     HEADERS
       ${abs_sources}
     PUBLIC_INCLUDES
@@ -102,12 +105,15 @@ function(emboss_cc_library NAME)
 
   # Export a library that exposes the generated outputs
   pw_add_library_generic("${NAME}" INTERFACE
+    GENERATED_HEADERS
+      ${outputs}
     PUBLIC_INCLUDES
       "${out_dir}/public"
       "${output_include_path}"
     PUBLIC_DEPS
       pw_third_party.emboss.cpp_utils
-      ${arg_DEPS})
+      ${arg_DEPS}
+  )
   # Tie in the generated outputs as a dep of the library
   add_dependencies("${NAME}" "${NAME}._generate")
 endfunction(emboss_cc_library)

@@ -27,6 +27,7 @@
 #include "pw_bytes/endian.h"
 #include "pw_elf/reader.h"
 #include "pw_log/log.h"
+#include "pw_preprocessor/compiler.h"
 #include "pw_result/result.h"
 #include "pw_status/try.h"
 #include "pw_tokenizer/base64.h"
@@ -282,10 +283,26 @@ class NestedMessageDetokenizer {
   }
 
   void DetokenizeOnce(uint32_t token) {
-    if (auto result = detokenizer_.DatabaseLookup(token, domain());
-        result.size() == 1) {
+    auto result = detokenizer_.DatabaseLookup(token, domain());
+    const TokenizedStringEntry* matching_entry = nullptr;
+
+    // Detokenize if there is only one match, or if there are multiple matches
+    // but only one that is active.
+    if (result.size() == 1u) {
+      matching_entry = &result.front();
+    } else if (result.size() > 1u) {
+      for (const auto& entry : result) {
+        if (entry.second == TokenDatabase::kDateRemovedNever &&
+            std::exchange(matching_entry, &entry) != nullptr) {
+          matching_entry = nullptr;
+          break;
+        }
+      }
+    }
+
+    if (matching_entry != nullptr) {
       std::string replacement =
-          result.front().first.Format(span<const uint8_t>()).value();
+          matching_entry->first.Format(span<const uint8_t>()).value();
       output_.replace(message_start_, output_.size(), replacement);
       output_changed_ = true;
     }
@@ -293,7 +310,11 @@ class NestedMessageDetokenizer {
   }
 
   void DetokenizeOnceBase64(span<const std::byte> bytes) {
-    if (auto result = detokenizer_.Detokenize(bytes, domain()); result.ok()) {
+    // Detokenize if there is an unambiguous match, or if there is only one
+    // match that failed to decode because no argument data was provided.
+    if (auto result = detokenizer_.Detokenize(bytes, domain());
+        result.ok() ||
+        (result.matches().size() == 1u && bytes.size() == sizeof(uint32_t))) {
       output_.replace(message_start_, output_.size(), result.BestString());
       output_changed_ = true;
     }
@@ -390,18 +411,21 @@ constexpr bool IsPrintableAscii(std::string_view data) {
 }
 
 void AddEntryIfUnique(std::vector<TokenizedStringEntry>& entries,
-                      std::string_view new_entry) {
+                      std::string_view new_entry,
+                      uint32_t date_removed) {
   // TODO(b/326365218): Construct FormatString with string_view to avoid
   // creating a copy here.
   FormatString format_string(std::string(new_entry).c_str());
-  for (const TokenizedStringEntry& entry : entries) {
+  for (TokenizedStringEntry& entry : entries) {
     if (format_string == entry.first) {
-      return;  // An identical string is already present
+      if (date_removed > entry.second) {
+        entry.second = date_removed;
+      }
+      return;
     }
   }
 
-  entries.emplace_back(std::move(format_string),
-                       TokenDatabase::kDateRemovedNever);
+  entries.emplace_back(std::move(format_string), date_removed);
 }
 
 }  // namespace
@@ -423,6 +447,15 @@ DetokenizedString::DetokenizedString(
   }
 
   std::sort(results.begin(), results.end(), IsBetterResult);
+
+  if (results.empty() || !results[0].first.ok()) {
+    ok_ = false;
+  } else if (results.size() == 1u) {
+    ok_ = true;
+  } else {
+    ok_ = IsBetterResult(results[0], results[1]);
+  }
+
   for (auto& result : results) {
     matches_.push_back(std::move(result.first));
   }
@@ -478,7 +511,9 @@ Result<Detokenizer> Detokenizer::FromElfSection(
           header.string_length - 1);
       index += header.string_length;
 
-      AddEntryIfUnique(database[std::move(domain)][header.token], entry);
+      AddEntryIfUnique(database[std::move(domain)][header.token],
+                       entry,
+                       TokenDatabase::kDateRemovedNever);
     }
   }
   return Detokenizer(std::move(database));
@@ -572,9 +607,10 @@ Result<Detokenizer> Detokenizer::FromCsv(std::string_view csv) {
     }
 
     // Add to database.
-    database[std::move(domain)]
-            [static_cast<uint32_t>(std::stoul(token, nullptr, 16))]
-                .emplace_back(row[3].c_str(), date);
+    AddEntryIfUnique(database[std::move(domain)][static_cast<uint32_t>(
+                         std::stoul(token, nullptr, 16))],
+                     row[3],
+                     date);
   }
 
   // Log warning if any data lines were skipped.
@@ -659,7 +695,7 @@ std::string Detokenizer::DetokenizeTextRecursive(std::string_view text,
 }
 
 std::string Detokenizer::DecodeOptionallyTokenizedData(
-    const ConstByteSpan& optionally_tokenized_data) {
+    span<const std::byte> optionally_tokenized_data) const {
   // Try detokenizing as binary using the best result if available, else use
   // the input data as a string.
   const auto result = Detokenize(optionally_tokenized_data);

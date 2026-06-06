@@ -101,13 +101,13 @@ Tokenize string literals outside of expressions
 ``pw_tokenizer`` provides macros for tokenizing string literals with no
 arguments:
 
-* :c:macro:`PW_TOKENIZE_STRING`
-* :c:macro:`PW_TOKENIZE_STRING_DOMAIN`
-* :c:macro:`PW_TOKENIZE_STRING_MASK`
+* :cc:`PW_TOKENIZE_STRING`
+* :cc:`PW_TOKENIZE_STRING_DOMAIN`
+* :cc:`PW_TOKENIZE_STRING_MASK`
 
 The tokenization macros above cannot be used inside other expressions.
 
-.. admonition:: **Yes**: Assign :c:macro:`PW_TOKENIZE_STRING` to a ``constexpr`` variable.
+.. admonition:: **Yes**: Assign :cc:`PW_TOKENIZE_STRING` to a ``constexpr`` variable.
   :class: checkmark
 
   .. code-block:: cpp
@@ -118,16 +118,14 @@ The tokenization macros above cannot be used inside other expressions.
        constexpr uint32_t local_token = PW_TOKENIZE_STRING("Wowee Zowee?");
      }
 
-.. admonition:: **No**: Use :c:macro:`PW_TOKENIZE_STRING` in another expression.
+.. admonition:: **No**: Use :cc:`PW_TOKENIZE_STRING` in another expression.
   :class: error
 
   .. code-block:: cpp
 
-     void BadExample() {
-       ProcessToken(PW_TOKENIZE_STRING("This won't compile!"));
-     }
+     void BadExample() { ProcessToken(PW_TOKENIZE_STRING("This won't compile!")); }
 
-  Use :c:macro:`PW_TOKENIZE_STRING_EXPR` instead.
+  Use :cc:`PW_TOKENIZE_STRING_EXPR` instead.
 
 Tokenize inside expressions
 ===========================
@@ -136,16 +134,16 @@ use of lambda functions, so while they can be used inside expressions, they
 require C++ and cannot be assigned to constexpr variables or be used with
 special function variables like ``__func__``.
 
-* :c:macro:`PW_TOKENIZE_STRING_EXPR`
-* :c:macro:`PW_TOKENIZE_STRING_DOMAIN_EXPR`
-* :c:macro:`PW_TOKENIZE_STRING_MASK_EXPR`
+* :cc:`PW_TOKENIZE_STRING_EXPR`
+* :cc:`PW_TOKENIZE_STRING_DOMAIN_EXPR`
+* :cc:`PW_TOKENIZE_STRING_MASK_EXPR`
 
 .. admonition:: When to use these macros
 
-  Use :c:macro:`PW_TOKENIZE_STRING` and related macros to tokenize string
+  Use :cc:`PW_TOKENIZE_STRING` and related macros to tokenize string
   literals that do not need %-style arguments encoded.
 
-.. admonition:: **Yes**: Use :c:macro:`PW_TOKENIZE_STRING_EXPR` within other expressions.
+.. admonition:: **Yes**: Use :cc:`PW_TOKENIZE_STRING_EXPR` within other expressions.
   :class: checkmark
 
   .. code-block:: cpp
@@ -154,16 +152,16 @@ special function variables like ``__func__``.
        ProcessToken(PW_TOKENIZE_STRING_EXPR("This will compile!"));
      }
 
-.. admonition:: **No**: Assign :c:macro:`PW_TOKENIZE_STRING_EXPR` to a ``constexpr`` variable.
+.. admonition:: **No**: Assign :cc:`PW_TOKENIZE_STRING_EXPR` to a ``constexpr`` variable.
   :class: error
 
   .. code-block:: cpp
 
      constexpr uint32_t wont_work = PW_TOKENIZE_STRING_EXPR("This won't compile!"));
 
-  Instead, use :c:macro:`PW_TOKENIZE_STRING` to assign to a ``constexpr`` variable.
+  Instead, use :cc:`PW_TOKENIZE_STRING` to assign to a ``constexpr`` variable.
 
-.. admonition:: **No**: Tokenize ``__func__`` in :c:macro:`PW_TOKENIZE_STRING_EXPR`.
+.. admonition:: **No**: Tokenize ``__func__`` in :cc:`PW_TOKENIZE_STRING_EXPR`.
   :class: error
 
   .. code-block:: cpp
@@ -174,13 +172,13 @@ special function variables like ``__func__``.
        constexpr uint32_t wont_work = PW_TOKENIZE_STRING_EXPR(__func__);
      }
 
-  Instead, use :c:macro:`PW_TOKENIZE_STRING` to tokenize ``__func__`` or similar macros.
+  Instead, use :cc:`PW_TOKENIZE_STRING` to tokenize ``__func__`` or similar macros.
 
 Tokenize a message with arguments to a buffer
 =============================================
-* :c:macro:`PW_TOKENIZE_TO_BUFFER`
-* :c:macro:`PW_TOKENIZE_TO_BUFFER_DOMAIN`
-* :c:macro:`PW_TOKENIZE_TO_BUFFER_MASK`
+* :cc:`PW_TOKENIZE_TO_BUFFER`
+* :cc:`PW_TOKENIZE_TO_BUFFER_DOMAIN`
+* :cc:`PW_TOKENIZE_TO_BUFFER_MASK`
 
 .. admonition:: Why use this macro
 
@@ -199,14 +197,14 @@ Encoding ``%s`` string arguments is inefficient, since ``%s`` strings are
 encoded 1:1, with no tokenization. Tokens can therefore be used to replace
 string arguments to tokenized format strings.
 
-* :c:macro:`PW_TOKEN_FMT`
+* :cc:`PW_TOKEN_FMT`
 
 .. admonition:: Logging nested tokens
 
   Users will typically interact with nested token arguments during logging.
   In this case there is a slightly different interface described by
   :ref:`module-pw_log-tokenized-args` that does not generally invoke
-  ``PW_TOKEN_FMT`` directly.
+  :cc:`PW_TOKEN_FMT` directly.
 
 The format specifier for a token is given by PRI-style macro ``PW_TOKEN_FMT()``,
 which is concatenated to the rest of the format string by the C preprocessor.
@@ -236,11 +234,10 @@ The optional ``DOMAIN`` specifies the token domain. If this option is omitted,
 the default (empty) domain is assumed.
 
 The optional ``BASE`` defines the numeric base encoding of the token. Accepted
-values are 8, 10, 16, and 64. If the hash symbol ``#`` is used without
-specifying a number, the base is assumed to be 16. If the base option is
-omitted entirely, the base defaults to 64 for backward compatibility. All
-encodings except Base64 are not case sensitive. This may be expanded to support
-other bases in the future.
+values are 10, 16, and 64. If the hash symbol ``#`` is used without specifying a
+number, the base is assumed to be 16. If the base option is omitted entirely,
+the base defaults to 64 for backward compatibility. All encodings except Base64
+are not case sensitive. Other bases may be supported in the future.
 
 Non-Base64 tokens are encoded strictly as 32-bit integers with padding.
 Base64 data may additionally encode string arguments for the detokenized token,
@@ -283,26 +280,26 @@ Logging enums is one common special case where tokenization is particularly
 appropriate: enum values are conceptually already tokens mapping to their
 names, assuming no duplicate values.
 
-:c:macro:`PW_TOKENIZE_ENUM` will take in a fully qualified enum name along with all
+:cc:`PW_TOKENIZE_ENUM` will take in a fully qualified enum name along with all
 of the associated enum values. This macro will create database entries that
 include the domain name (fully qualified enum name), enum value, and a tokenized
 form of the enum value.
 
 The macro also supports returing the string version of the enum value in the
 case that there is a non-tokenizing backend, using
-:cpp:func:`pw::tokenizer::EnumToString`.
+:cc:`EnumToString <pw::EnumToString>`.
 
 All enum values in the enum declaration must be present in the macro, and the
 macro must be in the same namespace as the enum to be able to use the
-:cpp:func:`pw::tokenizer::EnumToString` function and avoid compiler errors.
+:cc:`EnumToString <pw::EnumToString>` function and avoid compiler errors.
 
 .. literalinclude: enum_test.cc
    :language: cpp
    :start-after: [pw_tokenizer-examples-enum]
    :end-before: [pw_tokenizer-examples-enum]
 
-:c:macro:`PW_TOKENIZE_ENUM_CUSTOM` is an alternative version of
-:c:macro:`PW_TOKENIZE_ENUM` to tokenized a custom strings instead of a
+:cc:`PW_TOKENIZE_ENUM_CUSTOM` is an alternative version of
+:cc:`PW_TOKENIZE_ENUM` to tokenized a custom strings instead of a
 stringified form of the enum value name. It will take in a fully qualified enum
 name along with all the associated enum values and custom string for these
 values. This macro will create database entries that include the domain name
@@ -322,15 +319,15 @@ data to a global handler function. A project's custom tokenization macro can
 handle tokenized data in a function of their choosing. The function may accept
 any arguments, but its final arguments must be:
 
-* The 32-bit token (:cpp:type:`pw_tokenizer_Token`)
-* The argument types (:cpp:type:`pw_tokenizer_ArgTypes`)
+* The 32-bit token (:cc:`pw_tokenizer_Token`)
+* The argument types (``pw_tokenizer_ArgTypes``)
 * Variadic arguments, if any
 
 ``pw_tokenizer`` provides two low-level macros to help projects create custom
 tokenization macros:
 
-* :c:macro:`PW_TOKENIZE_FORMAT_STRING`
-* :c:macro:`PW_TOKENIZER_REPLACE_FORMAT_STRING`
+* :cc:`PW_TOKENIZE_FORMAT_STRING`
+* :cc:`PW_TOKENIZER_REPLACE_FORMAT_STRING`
 
 .. caution::
 
@@ -341,13 +338,9 @@ Use these macros to invoke an encoding function with the token, argument types,
 and variadic arguments. The function can then encode the tokenized message to a
 buffer using helpers in ``pw_tokenizer/encode_args.h``:
 
-.. Note: pw_tokenizer_EncodeArgs is a C function so you would expect to
-.. reference it as :c:func:`pw_tokenizer_EncodeArgs`. That doesn't work because
-.. it's defined in a header file that mixes C and C++.
-
-* :cpp:func:`pw::tokenizer::EncodeArgs`
-* :cpp:class:`pw::tokenizer::EncodedMessage`
-* :cpp:func:`pw_tokenizer_EncodeArgs`
+* :cc:`EncodeArgs <pw::tokenizer::EncodeArgs>`
+* :cc:`EncodedMessage <pw::tokenizer::EncodedMessage>`
+* :cc:`pw_tokenizer_EncodeArgs`
 
 Example
 -------
@@ -371,17 +364,17 @@ The following example implements a custom tokenization macro similar to
    }  // extern "C"
    #endif
 
-   #define PW_LOG_TOKENIZED_ENCODE_MESSAGE(metadata, format, ...)          \
-     do {                                                                  \
-       PW_TOKENIZE_FORMAT_STRING("logs", UINT32_MAX, format, __VA_ARGS__); \
-       EncodeTokenizedMessage(                                             \
-           metadata, PW_TOKENIZER_REPLACE_FORMAT_STRING(__VA_ARGS__));     \
+   #define PW_LOG_TOKENIZED_ENCODE_MESSAGE(metadata, format, ...)               \
+     do {                                                                       \
+       PW_TOKENIZE_FORMAT_STRING("logs", UINT32_MAX, format, __VA_ARGS__);      \
+       EncodeTokenizedMessage(metadata,                                         \
+                              PW_TOKENIZER_REPLACE_FORMAT_STRING(__VA_ARGS__)); \
      } while (0)
 
 In this example, the ``EncodeTokenizedMessage`` function would handle encoding
 and processing the message. Encoding is done by the
-:cpp:class:`pw::tokenizer::EncodedMessage` class or
-:cpp:func:`pw::tokenizer::EncodeArgs` function from
+:cc:`EncodedMessage <pw::tokenizer::EncodedMessage>` class or
+:cc:`EncodeArgs <pw::tokenizer::EncodeArgs>` function from
 ``pw_tokenizer/encode_args.h``. The encoded message can then be transmitted or
 stored as needed.
 
@@ -399,7 +392,8 @@ stored as needed.
                                           ...) {
      va_list args;
      va_start(args, types);
-     pw::tokenizer::EncodedMessage<kLogBufferSize> encoded_message(token, types, args);
+     pw::tokenizer::EncodedMessage<kLogBufferSize> encoded_message(
+         token, types, args);
      va_end(args);
 
      HandleTokenizedMessage(metadata, encoded_message);
@@ -421,7 +415,7 @@ char*`` string. Unlike ``%s``, the string does not have to be null terminated.
 ``pw_tokenizer`` does not yet support the ``%.*s`` specifier (see `b/408040194
 <http://pwbug.dev/408040194>`_). To tokenize a length-delimited string, make a
 local null-terminated copy first. This can be done with a temporary
-:cpp:type:`pw::InlineString` sized to fit the string.
+:cc:`pw::InlineString` sized to fit the string.
 
 .. literalinclude:: tokenize_test.cc
    :language: c++
@@ -450,7 +444,7 @@ concatentated with string literals. For example, ``printf(__func__ ": %d",
 
 Calculate minimum required buffer size
 ======================================
-See :cpp:func:`pw::tokenizer::MinEncodingBufferSizeBytes`.
+See :cc:`MinEncodingBufferSizeBytes <pw::tokenizer::MinEncodingBufferSizeBytes>`.
 
 .. _module-pw_tokenizer-base64-format:
 
@@ -508,16 +502,17 @@ This makes it trivial to decode tokens that use fewer than 32 bits.
 
 Masking functionality is provided through the ``*_MASK`` versions of the macros:
 
-* :c:macro:`PW_TOKENIZE_STRING_MASK`
-* :c:macro:`PW_TOKENIZE_STRING_MASK_EXPR`
-* :c:macro:`PW_TOKENIZE_TO_BUFFER_MASK`
+* :cc:`PW_TOKENIZE_STRING_MASK`
+* :cc:`PW_TOKENIZE_STRING_MASK_EXPR`
+* :cc:`PW_TOKENIZE_TO_BUFFER_MASK`
 
 For example, the following generates 16-bit tokens and packs them into an
 existing value.
 
 .. code-block:: cpp
 
-   constexpr uint32_t token = PW_TOKENIZE_STRING_MASK("domain", 0xFFFF, "Pigweed!");
+   constexpr uint32_t token =
+       PW_TOKENIZE_STRING_MASK("domain", 0xFFFF, "Pigweed!");
    uint32_t packed_word = (other_bits << 16) | token;
 
 Tokens are hashes, so tokens of any size have a collision risk. The fewer bits

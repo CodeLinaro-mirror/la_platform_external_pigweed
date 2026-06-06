@@ -62,6 +62,34 @@ const uint8_t BIT_SHIFT_8 = 8;
 const uint8_t BIT_SHIFT_16 = 16;
 
 namespace bthost::fidl_helpers {
+::fuchsia_bluetooth_le::PhysicalLayer IsoPhyToFidl(
+    pw::bluetooth::emboss::IsoPhyType phy) {
+  switch (phy) {
+    case pw::bluetooth::emboss::IsoPhyType::LE_1M:
+      return ::fuchsia_bluetooth_le::PhysicalLayer::kLe1M;
+    case pw::bluetooth::emboss::IsoPhyType::LE_2M:
+      return ::fuchsia_bluetooth_le::PhysicalLayer::kLe2M;
+    case pw::bluetooth::emboss::IsoPhyType::LE_CODED:
+      return ::fuchsia_bluetooth_le::PhysicalLayer::kLeCoded;
+    default:
+      ZX_PANIC("invalid PHY");
+  }
+}
+
+::fuchsia_bluetooth_le::PhysicalLayer LEPhyToFidl(
+    pw::bluetooth::emboss::LEPhy phy) {
+  switch (phy) {
+    case pw::bluetooth::emboss::LEPhy::LE_1M:
+      return ::fuchsia_bluetooth_le::PhysicalLayer::kLe1M;
+    case pw::bluetooth::emboss::LEPhy::LE_2M:
+      return ::fuchsia_bluetooth_le::PhysicalLayer::kLe2M;
+    case pw::bluetooth::emboss::LEPhy::LE_CODED:
+      return ::fuchsia_bluetooth_le::PhysicalLayer::kLeCoded;
+    default:
+      ZX_PANIC("invalid PHY");
+  }
+}
+
 // TODO(fxbug.dev/42076395): Add remaining codecs
 std::optional<android_emb::A2dpCodecType> FidlToCodecType(
     const fbredr::AudioOffloadFeatures& codec) {
@@ -942,6 +970,14 @@ bool AddProtocolDescriptorList(
 
 }  // namespace
 
+std::optional<::fuchsia_bluetooth::Appearance> AppearanceToNewFidl(
+    uint16_t appearance_raw) {
+  if (IsAppearanceValid(appearance_raw)) {
+    return static_cast<::fuchsia_bluetooth::Appearance>(appearance_raw);
+  }
+  return std::nullopt;
+}
+
 std::optional<bt::PeerId> PeerIdFromString(const std::string& id) {
   if (id.empty()) {
     return std::nullopt;
@@ -1346,6 +1382,10 @@ fuchsia::bluetooth::sys::BondingData PeerToFidlBondingData(
 
   if (peer.name()) {
     out.set_name(*peer.name());
+  }
+
+  if (peer.bredr() && peer.bredr()->device_class()) {
+    out.set_device_class(DeviceClassToFidl(*peer.bredr()->device_class()));
   }
 
   // LE
@@ -1759,6 +1799,82 @@ fuchsia::bluetooth::le::ScanData AdvertisingDataToFidlScanData(
   }
   zx_time_t timestamp_ns = timestamp.time_since_epoch().count();
   out.set_timestamp(timestamp_ns);
+  return out;
+}
+
+::fuchsia_bluetooth_le::ScanData AdvertisingDataToNewFidlScanData(
+    const bt::AdvertisingData& input, zx::time timestamp) {
+  ::fuchsia_bluetooth_le::ScanData out;
+
+  if (input.tx_power()) {
+    out.tx_power() = input.tx_power().value();
+  }
+
+  if (input.appearance()) {
+    // TODO(fxbug.dev/42145156): Remove this to allow for passing arbitrary
+    // appearance values to clients in a way that's forward-compatible with
+    // future BLE revisions.
+    const uint16_t appearance_raw = input.appearance().value();
+    if (auto appearance = AppearanceToNewFidl(appearance_raw)) {
+      out.appearance() = appearance.value();
+    } else {
+      bt_log(DEBUG,
+             "fidl",
+             "omitting unencodeable appearance %#.4x of peer %s",
+             appearance_raw,
+             input.local_name().has_value() ? input.local_name()->name.c_str()
+                                            : "");
+    }
+  }
+
+  std::unordered_set<bt::UUID> service_uuids = input.service_uuids();
+  if (!service_uuids.empty()) {
+    std::vector<::fuchsia_bluetooth::Uuid> uuids;
+    uuids.reserve(service_uuids.size());
+    for (const bt::UUID& uuid : service_uuids) {
+      uuids.push_back(::fuchsia_bluetooth::Uuid{uuid.value()});
+    }
+    out.service_uuids() = std::move(uuids);
+  }
+
+  if (!input.service_data_uuids().empty()) {
+    std::vector<::fuchsia_bluetooth_le::ServiceData> entries;
+    entries.reserve(input.service_data_uuids().size());
+    for (const bt::UUID& uuid : input.service_data_uuids()) {
+      bt::BufferView data = input.service_data(uuid);
+      ::fuchsia_bluetooth_le::ServiceData entry{
+          ::fuchsia_bluetooth::Uuid{uuid.value()}, data.ToVector()};
+      entries.emplace_back(std::move(entry));
+    }
+    out.service_data() = std::move(entries);
+  }
+
+  if (!input.manufacturer_data_ids().empty()) {
+    std::vector<::fuchsia_bluetooth_le::ManufacturerData> entries;
+    for (const uint16_t& id : input.manufacturer_data_ids()) {
+      bt::BufferView data = input.manufacturer_data(id);
+      ::fuchsia_bluetooth_le::ManufacturerData entry{id, data.ToVector()};
+      entries.emplace_back(std::move(entry));
+    }
+    out.manufacturer_data() = std::move(entries);
+  }
+
+  if (!input.uris().empty()) {
+    out.uris().emplace(input.uris().begin(), input.uris().end());
+  }
+
+  out.timestamp() = timestamp.get();
+  return out;
+}
+
+::fuchsia_bluetooth_le::BroadcastIsochronousGroupInfo
+BroadcastIsochronousGroupInfoToFidl(
+    const bt::hci_spec::BroadcastIsochronousGroupInfo& info) {
+  ::fuchsia_bluetooth_le::BroadcastIsochronousGroupInfo out;
+  out.streams_count() = info.num_bis;
+  out.max_sdu_size() = info.max_sdu;
+  out.phy() = IsoPhyToFidl(info.phy);
+  out.encryption() = info.encryption;
   return out;
 }
 
@@ -2933,6 +3049,94 @@ fuchsia::bluetooth::le::CisEstablishedParameters CisEstablishedParametersToFidl(
   return params_out;
 }
 
+bt::iso::CigPacking FidlToCigPacking(
+    const fuchsia::bluetooth::le::CigPacking& packing) {
+  switch (packing) {
+    case fuchsia::bluetooth::le::CigPacking::SEQUENTIAL:
+      return bt::iso::CigPacking::kSequential;
+    case fuchsia::bluetooth::le::CigPacking::INTERLEAVED:
+      return bt::iso::CigPacking::kInterleaved;
+  }
+  PW_CRASH("Unhandled CigPacking");
+}
+
+bt::iso::CigFraming FidlToCigFraming(
+    const fuchsia::bluetooth::le::CigFramingOptions& framing) {
+  switch (framing) {
+    case fuchsia::bluetooth::le::CigFramingOptions::UNFRAMED:
+      return bt::iso::CigFraming::kUnframed;
+    case fuchsia::bluetooth::le::CigFramingOptions::FRAMED:
+      return bt::iso::CigFraming::kFramed;
+  }
+  PW_CRASH("Unhandled CigFramingOptions");
+}
+
+std::optional<bt::iso::CigParams> FidlToCigParams(
+    const fuchsia::bluetooth::le::CigParameters& params) {
+  bt::iso::CigParams out;
+
+  if (!params.has_sdu_interval_c_to_p()) {
+    bt_log(WARN, "fidl", "CigParameters missing sdu_interval_c_to_p");
+    return std::nullopt;
+  }
+  out.sdu_interval_c_to_p = params.sdu_interval_c_to_p();
+
+  if (!params.has_sdu_interval_p_to_c()) {
+    bt_log(WARN, "fidl", "CigParameters missing sdu_interval_p_to_c");
+    return std::nullopt;
+  }
+  out.sdu_interval_p_to_c = params.sdu_interval_p_to_c();
+
+  if (params.has_packing()) {
+    out.packing = FidlToCigPacking(params.packing());
+  } else {
+    out.packing = bt::iso::CigPacking::kSequential;
+  }
+
+  if (params.has_framing()) {
+    out.framing = FidlToCigFraming(params.framing());
+  } else {
+    out.framing = bt::iso::CigFraming::kUnframed;
+  }
+
+  if (!params.has_max_transport_latency_c_to_p()) {
+    bt_log(WARN, "fidl", "CigParameters missing max_transport_latency_c_to_p");
+    return std::nullopt;
+  }
+  out.max_transport_latency_c_to_p = params.max_transport_latency_c_to_p();
+
+  if (!params.has_max_transport_latency_p_to_c()) {
+    bt_log(WARN, "fidl", "CigParameters missing max_transport_latency_p_to_c");
+    return std::nullopt;
+  }
+  out.max_transport_latency_p_to_c = params.max_transport_latency_p_to_c();
+
+  return out;
+}
+
+std::optional<bt::iso::CigCisParams> FidlToCigCisParams(
+    const fuchsia::bluetooth::le::CisRequestedParameters& params,
+    bt::iso::CisEstablishedCallback callback) {
+  if (!params.has_cis_id()) {
+    bt_log(WARN, "fidl", "CisRequestedParameters missing cis_id");
+    return std::nullopt;
+  }
+
+  return bt::iso::CigCisParams{
+      .config =
+          bt::iso::CisConfigParams{
+              .cis_id = params.cis_id(),
+              .max_sdu_c_to_p = params.has_max_sdu_size_outgoing()
+                                    ? params.max_sdu_size_outgoing()
+                                    : static_cast<uint16_t>(0),
+              .max_sdu_p_to_c = params.has_max_sdu_size_incoming()
+                                    ? params.max_sdu_size_incoming()
+                                    : static_cast<uint16_t>(0),
+          },
+      .on_established_cb = std::move(callback),
+  };
+}
+
 bt::DeviceAddress::Type FidlToDeviceAddressType(fbt::AddressType addr_type) {
   switch (addr_type) {
     case fbt::AddressType::PUBLIC:
@@ -2952,6 +3156,34 @@ fble::IsoPacketStatusFlag EmbossIsoPacketStatusFlagToFidl(
     case pw::bluetooth::emboss::IsoDataPacketStatus::LOST_DATA:
       return fble::IsoPacketStatusFlag::LOST_DATA;
   }
+}
+
+::fuchsia_bluetooth_le::SyncReport ReportFrom(
+    const bt::gap::PeriodicAdvertisingReport& report, zx::time timestamp) {
+  ::fuchsia_bluetooth_le::PeriodicAdvertisingReport advertising_report;
+  advertising_report.rssi() = report.rssi;
+  if (report.event_counter.has_value()) {
+    advertising_report.event_counter() = report.event_counter.value();
+  }
+  advertising_report.data() =
+      fidl_helpers::AdvertisingDataToNewFidlScanData(report.data, timestamp);
+  advertising_report.timestamp() = timestamp.get();
+  ::fuchsia_bluetooth_le::SyncReport sync_report =
+      ::fuchsia_bluetooth_le::SyncReport::WithPeriodicAdvertisingReport(
+          std::move(advertising_report));
+  return sync_report;
+}
+
+::fuchsia_bluetooth_le::SyncReport ReportFrom(
+    const bt::hci_spec::BroadcastIsochronousGroupInfo& report,
+    zx::time timestamp) {
+  ::fuchsia_bluetooth_le::BroadcastIsochronousGroupInfoReport big_report;
+  big_report.info() = fidl_helpers::BroadcastIsochronousGroupInfoToFidl(report);
+  big_report.timestamp() = timestamp.get();
+  ::fuchsia_bluetooth_le::SyncReport sync_report =
+      ::fuchsia_bluetooth_le::SyncReport::
+          WithBroadcastIsochronousGroupInfoReport(std::move(big_report));
+  return sync_report;
 }
 
 }  // namespace bthost::fidl_helpers

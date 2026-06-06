@@ -14,11 +14,14 @@
 
 import * as path from 'path';
 import * as vscode from 'vscode';
-import * as os from 'os';
 import { loadLegacySettings, loadLegacySettingsFile } from '../settings/legacy';
 import { settings, workingDir } from '../settings/vscode';
 import { globStream } from 'glob';
-import { CDB_FILE_NAME } from './paths';
+import {
+  CDB_FILE_DIR,
+  CDB_FILE_NAME,
+  LAST_BAZEL_COMMAND_FILE_NAME,
+} from './paths';
 import logger from '../logging';
 import {
   CompilationDatabase,
@@ -170,7 +173,6 @@ export async function processCompDbs() {
   };
 }
 
-const SHELL = os.userInfo().shell || '/bin/sh';
 export function getBazelInterceptorPath() {
   const workspaceFolders = vscode.workspace.workspaceFolders;
   if (!workspaceFolders) return false;
@@ -192,71 +194,42 @@ export async function createBazelInterceptorFile() {
     );
   }
 
-  const usePythonGenerator = settings.usePythonCompileCommandsGenerator();
-  const generatorTarget = usePythonGenerator
-    ? '@pigweed//pw_ide/py:compile_commands_generator_binary'
-    : '@pigweed//pw_ide/ts/pigweed_vscode:compile_commands_generator_binary';
-  const canonicalizerTarget = '@pigweed//pw_ide/py:bazel_canonicalize_args';
-
-  let bazelInterceptorScript;
-
-  if (SHELL.endsWith('fish')) {
-    bazelInterceptorScript = `#!/usr/bin/env fish
+  const bazelInterceptorScript = `#!/bin/sh
 set -u
 
-if contains -- $argv[1] build run test
-  # First, get the canonicalized arguments for the bazel command.
-  set CANONICALIZED_ARGS ($BAZEL_REAL --quiet run --show_result=0 ${canonicalizerTarget} -- --cwd (pwd) --bazelCmd "$BAZEL_REAL" "$argv")
+OVERWRITE_THRESHOLD=$(date +%s)
 
-  # Run the real Bazel command
-  $BAZEL_REAL $argv
-  set BAZEL_EXIT_CODE $status # Capture the exit code of the Bazel command
-  if [ $BAZEL_EXIT_CODE -eq 0 ]
-    echo "⏳ Generating compile commands..."
-    # Generate the compile commands now, make sure to run this with same args as original bazel invocation.
-    $BAZEL_REAL --quiet run $CANONICALIZED_ARGS --show_result=0 \
-      ${generatorTarget} -- \
-      --target "$argv" --cwd (pwd) --bazelCmd "$BAZEL_REAL"
-    if [ $status -ne 0 ]
-      echo "⚠️ Compile commands generation failed (exit code $status), continuing..."
-    end
-  end
+"$BAZEL_REAL" "$@"
+BAZEL_EXIT_CODE=$?
+
+if [ -n "\${PW_IDE_VERBOSE-}" ]; then
+  QUIET_BUILD=""
+  VERBOSE_FLAG="--verbose"
 else
-  $BAZEL_REAL $argv
-  set BAZEL_EXIT_CODE $status
-end
-
-exit $BAZEL_EXIT_CODE
-`;
-  } else {
-    bazelInterceptorScript = `#!${SHELL}
-set -uo pipefail
-
- if [[ $# -gt 0 && ( "$1" == "build" || "$1" == "run" || "$1" == "test" ) ]]; then
-  # First, get the canonicalized arguments for the bazel command.
-  CANONICALIZED_ARGS=$($BAZEL_REAL --quiet run --show_result=0 ${canonicalizerTarget} -- --cwd "$(pwd)" --bazelCmd "$BAZEL_REAL" "$*")
-
-  # Run the real Bazel command
-  $BAZEL_REAL "$@"
-  BAZEL_EXIT_CODE=$? # Capture the exit code of the Bazel command
-  if [ $BAZEL_EXIT_CODE -eq 0 ]; then
-    echo "⏳ Generating compile commands..."
-    # Generate the compile commands now, make sure to run this with same args as original bazel invocation.
-    $BAZEL_REAL --quiet run $CANONICALIZED_ARGS --show_result=0 \
-      ${generatorTarget} -- \
-      --target "$*" --cwd "$(pwd)" --bazelCmd "$BAZEL_REAL"
-    if [ $? -ne 0 ]; then
-      echo "⚠️ Compile commands generation failed (exit code $?), continuing..."
-    fi
-  fi
-else
-  $BAZEL_REAL "$@"
-  BAZEL_EXIT_CODE=$?
+  QUIET_BUILD="--quiet"
+  VERBOSE_FLAG=""
 fi
 
-exit $BAZEL_EXIT_CODE
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    build|run|test)
+      if [ "$BAZEL_EXIT_CODE" -eq 0 ]; then
+        echo "🔄 Refreshing compile commands..." >&2
+        "$BAZEL_REAL" \${QUIET_BUILD} run --show_result=0 --experimental_convenience_symlinks=ignore @pigweed//pw_ide/bazel:update_compile_commands -- \${VERBOSE_FLAG} --overwrite-threshold="\${OVERWRITE_THRESHOLD}" -- "$@"
+        STATUS=$?
+        if [ "$STATUS" -eq 0 ]; then
+          mkdir -p "${CDB_FILE_DIR}"
+          echo "$*" > "${CDB_FILE_DIR}/${LAST_BAZEL_COMMAND_FILE_NAME}"
+        else
+          echo "⚠️ Compile commands generation failed (exit code $STATUS)" >&2
+        fi
+      fi
+      ;;
+  esac
+fi
+
+exit "$BAZEL_EXIT_CODE"
 `;
-  }
 
   writeFileSync(pathForBazelBuildInterceptor, bazelInterceptorScript);
   chmodSync(pathForBazelBuildInterceptor, 0o755);

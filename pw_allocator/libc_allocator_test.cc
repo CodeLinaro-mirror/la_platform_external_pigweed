@@ -49,8 +49,7 @@ TEST(LibCAllocatorTest, AllocatorHasGlobalLifetime) {
 
 TEST(LibCAllocatorTest, AllocateLargeAlignment) {
   pw::Allocator& allocator = GetLibCAllocator();
-  /// TODO: b/301930507 - `aligned_alloc` is not portable. As a result, this
-  /// allocator has a maximum alignment of `std::align_max_t`.
+  // LibCAllocator has a maximum alignment of `std::align_max_t`.
   size_t size = 16;
   size_t alignment = alignof(std::max_align_t) * 2;
   void* ptr = allocator.Allocate(Layout(size, alignment));

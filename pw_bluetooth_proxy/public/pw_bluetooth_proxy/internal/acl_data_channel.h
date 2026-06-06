@@ -15,19 +15,22 @@
 #pragma once
 
 #include <optional>
+#include <variant>
 
+#include "pw_allocator/allocator.h"
 #include "pw_bluetooth/hci_data.emb.h"
 #include "pw_bluetooth/hci_events.emb.h"
 #include "pw_bluetooth_proxy/direction.h"
 #include "pw_bluetooth_proxy/internal/hci_transport.h"
-#include "pw_bluetooth_proxy/internal/l2cap_aclu_signaling_channel.h"
-#include "pw_bluetooth_proxy/internal/l2cap_leu_signaling_channel.h"
-#include "pw_bluetooth_proxy/internal/l2cap_signaling_channel.h"
 #include "pw_bluetooth_proxy/internal/logical_transport.h"
-#include "pw_bluetooth_proxy/internal/recombiner.h"
+#include "pw_bluetooth_proxy/internal/mutex.h"
+#include "pw_containers/dynamic_map.h"
+#include "pw_containers/dynamic_queue.h"
 #include "pw_containers/vector.h"
+#include "pw_function/function.h"
+#include "pw_multibuf/multibuf.h"
+#include "pw_status/status.h"
 #include "pw_sync/lock_annotations.h"
-#include "pw_sync/mutex.h"
 
 namespace pw::bluetooth::proxy {
 
@@ -39,6 +42,27 @@ namespace pw::bluetooth::proxy {
 // buffers.
 class AclDataChannel {
  public:
+  /// The delegate interface for an ACL connection. This is implemented by
+  /// L2capLogicalLink.
+  class ConnectionDelegate {
+   public:
+    struct HandleAclDataReturn {
+      /// True if the packet was consumed and should not be forwarded.
+      bool handled;
+      /// If this ACL packet was the last fragment of a fragmented PDU, an ACL
+      /// packet containing the recombined PDU should be returned if it was not
+      /// consumed and needs to be forwarded.
+      std::optional<multibuf::MultiBuf> recombined_buffer;
+    };
+
+    virtual ~ConnectionDelegate() = default;
+
+    /// Called by AclDataChannel when an ACL packet for this connection is sent
+    /// from the host or received from the controller.
+    virtual HandleAclDataReturn HandleAclData(
+        Direction direction, emboss::AclDataFrameWriter& acl) = 0;
+  };
+
   // Used to `SendAcl` packets.
   class SendCredit {
    public:
@@ -66,19 +90,43 @@ class AclDataChannel {
     Function<void(AclTransportType transport)> relinquish_fn_;
   };
 
+  /// When using this constructor, both host and proxy share the single pool of
+  /// available credits from the controller. Packets are queued when credits
+  /// are exhausted.
   AclDataChannel(HciTransport& hci_transport,
-                 L2capChannelManager& l2cap_channel_manager,
-                 uint16_t le_acl_credits_to_reserve,
-                 uint16_t br_edr_acl_credits_to_reserve)
+                 pw::Allocator& allocator,
+                 Closure on_tx_credits_fn)
       : hci_transport_(hci_transport),
-        l2cap_channel_manager_(l2cap_channel_manager),
+        le_credits_(allocator),
+        br_edr_credits_(allocator),
+        connection_delegates_(allocator),
+        allocator_(allocator),
+        on_tx_credits_fn_(std::move(on_tx_credits_fn)) {}
+
+  /// When using this constructor, a fixed number of credits are reserved for
+  /// the proxy, and the rest are passed to the host.
+  AclDataChannel(HciTransport& hci_transport,
+                 uint16_t le_acl_credits_to_reserve,
+                 uint16_t br_edr_acl_credits_to_reserve,
+                 pw::Allocator& allocator,
+                 Closure on_tx_credits_fn)
+      : hci_transport_(hci_transport),
         le_credits_(le_acl_credits_to_reserve),
-        br_edr_credits_(br_edr_acl_credits_to_reserve) {}
+        br_edr_credits_(br_edr_acl_credits_to_reserve),
+        connection_delegates_(allocator),
+        allocator_(allocator),
+        on_tx_credits_fn_(std::move(on_tx_credits_fn)) {}
 
   AclDataChannel(const AclDataChannel&) = delete;
   AclDataChannel& operator=(const AclDataChannel&) = delete;
   AclDataChannel(AclDataChannel&&) = delete;
   AclDataChannel& operator=(AclDataChannel&&) = delete;
+
+  // Handle HCI ACL data packet from the controller.
+  void HandleAclFromController(H4PacketWithHci&& h4_packet);
+
+  // Handle HCI ACL data packet from the host.
+  void HandleAclFromHost(H4PacketWithH4&& h4_packet);
 
   // Returns the max number of active ACL connections supported.
   static constexpr size_t GetMaxNumAclConnections() { return kMaxConnections; }
@@ -86,6 +134,17 @@ class AclDataChannel {
   // Revert to uninitialized state, clearing credit reservation and connections,
   // but not the number of credits to reserve nor HCI transport.
   void Reset();
+
+  /// Registers a connection delegate.
+  /// @returns `OkStatus()` on success. On failure returns:
+  /// * @ALREADY_EXISTS: A delegate is already registered for the connection.
+  /// * @RESOURCE_EXHAUSTED: A memory allocation failed.
+  Status RegisterConnection(uint16_t handle, ConnectionDelegate& delegate);
+
+  /// Unregisters a connection delegate.
+  /// @returns `OkStatus()` on success. On failure returns:
+  /// * @NOT_FOUND: The delegate was not found.
+  Status UnregisterConnection(uint16_t handle);
 
   void ProcessReadBufferSizeCommandCompleteEvent(
       emboss::ReadBufferSizeCommandCompleteEventWriter read_buffer_event);
@@ -106,22 +165,17 @@ class AclDataChannel {
   // credits that are associated with our credit-allocated connections.
   void HandleNumberOfCompletedPacketsEvent(H4PacketWithHci&& h4_packet);
 
-  // Reclaim any credits we have associated with the removed connection and
-  // notify `L2capChannelManager` of disconnection. This function just processes
-  // the event; it does not handle forwarding it on.
-  void ProcessDisconnectionCompleteEvent(pw::span<uint8_t> hci_span);
+  // Drains the ACL queue for the given transport using fair round-robin
+  // dynamic sharing between the host and proxy.
+  void DrainDynamicQuota(AclTransportType transport);
 
-  // Create new tracked connection and pass on to host.
-  void HandleConnectionCompleteEvent(H4PacketWithHci&& h4_packet);
+  // Reclaim any credits we have associated with the removed connection.
+  void ProcessDisconnectionCompleteEvent(uint16_t connection_handle,
+                                         emboss::StatusCode reason);
 
-  // Create new tracked connection and pass on to host.
-  void HandleLeConnectionCompleteEvent(H4PacketWithHci&& h4_packet);
-
-  // Create new tracked connection and pass on to host.
-  void HandleLeEnhancedConnectionCompleteV1Event(H4PacketWithHci&& h4_packet);
-
-  // Create new tracked connection and pass on to host.
-  void HandleLeEnhancedConnectionCompleteV2Event(H4PacketWithHci&& h4_packet);
+  // Create new tracked connection.
+  void HandleConnectionCompleteEvent(uint16_t connection_handle,
+                                     AclTransportType transport);
 
   /// Indicates whether the proxy has the capability of sending ACL packets.
   /// Note that this indicates intention, so it can be true even if the proxy
@@ -161,26 +215,30 @@ class AclDataChannel {
   pw::Status CreateAclConnection(uint16_t connection_handle,
                                  AclTransportType transport);
 
-  // Returns the signaling channel for this link if `connection_handle`
-  // references a tracked connection and `local_cid` matches its id.
-  L2capSignalingChannel* FindSignalingChannel(uint16_t connection_handle,
-                                              uint16_t local_cid);
+  // Returns the max ACL payload size if the Read Buffer Size command complete
+  // event was received.
+  std::optional<uint16_t> MaxDataPacketLengthForTransport(
+      AclTransportType transport) const;
 
-  // Handles an ACL Data frame.
-  // Returns true if the frame was handled and is consumed by the proxy.
-  // Returns false if the frame should be passed on to the other side.
-  bool HandleAclData(Direction direction, emboss::AclDataFrameWriter& acl);
+  // Returns true if an ACL connection exists with the handle
+  // `connection_handle`.
+  bool HasAclConnection(uint16_t connection_handle);
 
  private:
+  /// Source of an ACL packet sent to the controller.
+  enum class PacketSource : uint8_t {
+    /// Packet was sent from the host (and passed through by proxy).
+    kHost,
+    /// Packet was sent by the proxy.
+    kProxy,
+  };
+
   // An active logical link on ACL logical transport.
-  // TODO: https://pwbug.dev/360929142 - Encapsulate all logic related to this
-  // within a new LogicalLinkManager class?
   class AclConnection {
    public:
     AclConnection(AclTransportType transport,
                   uint16_t connection_handle,
-                  uint16_t num_pending_packets,
-                  L2capChannelManager& l2cap_channel_manager);
+                  pw::Allocator& allocator);
 
     AclConnection(const AclConnection&) = delete;
     AclConnection& operator=(const AclConnection&) = delete;
@@ -189,46 +247,54 @@ class AclDataChannel {
 
     uint16_t connection_handle() const { return connection_handle_; }
 
-    uint16_t num_pending_packets() const { return num_pending_packets_; }
+    uint16_t num_proxy_pending_packets() const {
+      return num_proxy_pending_packets_;
+    }
+
+    uint16_t num_host_pending_packets() const {
+      return num_host_pending_packets_;
+    }
 
     AclTransportType transport() const { return transport_; }
 
-    void set_num_pending_packets(uint16_t new_val) {
-      num_pending_packets_ = new_val;
-    }
+    /// Record a packet being sent to the controller.
+    void RecordPacket(PacketSource source);
 
-    L2capSignalingChannel* signaling_channel() {
-      if (transport_ == AclTransportType::kLe) {
-        return &leu_signaling_channel_;
-      } else {
-        return &aclu_signaling_channel_;
-      }
-    }
+    /// Reclaim a credit for a packet that has completed.
+    /// This will decide whether to give the credit to the host or proxy.
+    PacketSource ReclaimCredit();
 
-    Recombiner& GetRecombiner(Direction direction) {
-      return get_recombination_buffer(direction);
-    }
+    pw::DynamicQueue<H4PacketWithH4>& queue() { return queue_; }
+    const pw::DynamicQueue<H4PacketWithH4>& queue() const { return queue_; }
 
    private:
     AclTransportType transport_;
     uint16_t connection_handle_;
-    uint16_t num_pending_packets_;
-    L2capLeUSignalingChannel leu_signaling_channel_;
-    // TODO: https://pwbug.dev/379172336 - Create correct signaling channel
-    // type based on link type.
-    L2capAclUSignalingChannel aclu_signaling_channel_;
-
-    std::array<Recombiner, kNumDirections> recombination_buffers_{
-        Recombiner{Direction{0}}, Recombiner{Direction{1}}};
-
-    Recombiner& get_recombination_buffer(Direction direction) {
-      return recombination_buffers_[cpp23::to_underlying(direction)];
-    }
+    uint16_t num_proxy_pending_packets_ = 0;
+    uint16_t num_host_pending_packets_ = 0;
+    PacketSource last_reclaimed_ = PacketSource::kProxy;
+    pw::DynamicQueue<H4PacketWithH4> queue_;
   };
 
   class Credits {
    public:
-    explicit Credits(uint16_t to_reserve) : to_reserve_(to_reserve) {}
+    struct Static {
+      const uint16_t to_reserve;
+      // The local number of HCI ACL Data packets that we have reserved for
+      // this proxy host to use.
+      uint16_t proxy_max = 0;
+    };
+
+    struct Dynamic {
+      PacketSource drain_turn = PacketSource::kProxy;
+      uint16_t total_queued_packets = 0;
+    };
+
+    explicit Credits(uint16_t to_reserve)
+        : data_(std::in_place_type<Static>, Static{to_reserve}) {}
+
+    explicit Credits(pw::Allocator&)
+        : data_(std::in_place_type<Dynamic>, Dynamic{}) {}
 
     void Reset();
 
@@ -240,33 +306,103 @@ class AclDataChannel {
     //
     // Returns Status::ResourceExhausted() if there aren't enough available
     // credits.
-    Status MarkPending(uint16_t num_credits);
+    Status MarkPending(uint16_t num_credits, PacketSource source);
 
     // Return `num_credits` to available pool.
     void MarkCompleted(uint16_t num_credits);
 
-    uint16_t Remaining() const { return proxy_max_ - proxy_pending_; }
+    uint16_t Remaining() const {
+      if (std::holds_alternative<Dynamic>(data_)) {
+        if (pending_ >= controller_max_packets_) {
+          return 0;
+        }
+        return controller_max_packets_ - pending_;
+      }
+      return std::get<Static>(data_).proxy_max - pending_;
+    }
     bool Available() const { return Remaining() > 0; }
 
-    // If this class was initialized with some number of credits to reserve,
-    // return true.
-    bool HasSendCapability() const { return to_reserve_ > 0; }
+    // If this class was initialized with some number of credits to reserve or
+    // if dynamic sharing is enabled.
+    bool HasSendCapability() const {
+      if (std::holds_alternative<Dynamic>(data_)) {
+        return true;
+      }
+      return std::get<Static>(data_).to_reserve > 0;
+    }
 
     // If this class has already had credits reserved from the controller.
-    bool Initialized() const { return proxy_max_ > 0; }
+    bool Initialized() const { return controller_max_packets_ > 0; }
+
+    uint16_t controller_max_packets() const { return controller_max_packets_; }
+
+    bool dynamic_sharing() const {
+      return std::holds_alternative<Dynamic>(data_);
+    }
+
+    uint16_t total_queued_packets() const {
+      if (const auto* dynamic = std::get_if<Dynamic>(&data_)) {
+        return dynamic->total_queued_packets;
+      }
+      return 0;
+    }
+
+    void IncrementTotalQueuedPackets() {
+      if (auto* dynamic = std::get_if<Dynamic>(&data_)) {
+        dynamic->total_queued_packets++;
+      }
+    }
+
+    void DecrementTotalQueuedPackets(uint16_t count) {
+      if (auto* dynamic = std::get_if<Dynamic>(&data_)) {
+        if (count > dynamic->total_queued_packets) {
+          dynamic->total_queued_packets = 0;
+        } else {
+          dynamic->total_queued_packets -= count;
+        }
+      }
+    }
+
+    uint16_t pending() const { return pending_; }
+
+    PacketSource drain_turn() const {
+      if (auto* dynamic = std::get_if<Dynamic>(&data_)) {
+        return dynamic->drain_turn;
+      }
+      return PacketSource::kProxy;
+    }
+
+    void PassTurn() {
+      if (auto* dynamic = std::get_if<Dynamic>(&data_)) {
+        dynamic->drain_turn = (dynamic->drain_turn == PacketSource::kProxy)
+                                  ? PacketSource::kHost
+                                  : PacketSource::kProxy;
+      }
+    }
 
    private:
-    const uint16_t to_reserve_;
-    // The local number of HCI ACL Data packets that we have reserved for
-    // this proxy host to use.
-    uint16_t proxy_max_ = 0;
+    std::variant<Static, Dynamic> data_;
     // The number of HCI ACL Data packets that we have sent to the controller
-    // and have not yet completed.
-    uint16_t proxy_pending_ = 0;
+    // and have not yet completed (for proxy only in static mode, or host +
+    // proxy in dynamic mode).
+    uint16_t pending_ = 0;
+    // The maximum number of HCI ACL Data packets the controller can hold.
+    uint16_t controller_max_packets_ = 0;
   };
 
+  // Handles an ACL Data frame.
+  // Returns true if the frame was handled and is consumed by the proxy.
+  // Returns false if the frame should be passed on to the other side.
+  bool HandleAclData(Direction direction, pw::span<uint8_t> buffer);
+
+  void HandleAclFromHostLocked(H4PacketWithH4&& h4_packet,
+                               AclConnection* connection_ptr,
+                               std::optional<H4PacketWithH4>& packet_to_send,
+                               std::optional<H4PacketWithH4>& packet_to_drop)
+      PW_EXCLUSIVE_LOCKS_REQUIRED(connection_mutex_);
+
   // Guards interactions with ACL connection objects.
-  mutable pw::sync::Mutex connection_mutex_ PW_ACQUIRED_BEFORE(credit_mutex_);
+  mutable internal::Mutex connection_mutex_ PW_ACQUIRED_BEFORE(credit_mutex_);
 
   // Returns pointer to AclConnection with provided `connection_handle` in
   // `acl_connections_`. Returns nullptr if no such connection exists.
@@ -275,14 +411,18 @@ class AclDataChannel {
   AclConnection* FindAclConnection(uint16_t connection_handle)
       PW_EXCLUSIVE_LOCKS_REQUIRED(connection_mutex_);
 
+  AclConnection* FindConnectionToDrain(AclTransportType transport)
+      PW_EXCLUSIVE_LOCKS_REQUIRED(connection_mutex_);
+
+  std::optional<H4PacketWithH4> DequeueHostPacket(AclConnection* connection,
+                                                  Credits& credits)
+      PW_EXCLUSIVE_LOCKS_REQUIRED(connection_mutex_, credit_mutex_);
+
   Credits& LookupCredits(AclTransportType transport)
       PW_EXCLUSIVE_LOCKS_REQUIRED(credit_mutex_);
 
   const Credits& LookupCredits(AclTransportType transport) const
       PW_EXCLUSIVE_LOCKS_REQUIRED(credit_mutex_);
-
-  void HandleLeConnectionCompleteEvent(uint16_t connection_handle,
-                                       emboss::StatusCode status);
 
   // Data members
 
@@ -293,19 +433,36 @@ class AclDataChannel {
   // Reference to the transport owned by the host.
   HciTransport& hci_transport_;
 
-  // TODO: https://pwbug.dev/360929142 - Remove this circular dependency.
-  L2capChannelManager& l2cap_channel_manager_;
-
   // Credit allocation will happen inside a mutex since it crosses thread
   // boundaries.
-  mutable pw::sync::Mutex credit_mutex_ PW_ACQUIRED_AFTER(connection_mutex_);
+  mutable internal::Mutex credit_mutex_ PW_ACQUIRED_AFTER(connection_mutex_);
 
   Credits le_credits_ PW_GUARDED_BY(credit_mutex_);
   Credits br_edr_credits_ PW_GUARDED_BY(credit_mutex_);
 
+  std::optional<uint16_t> max_acl_data_packet_length_
+      PW_GUARDED_BY(credit_mutex_);
+  std::optional<uint16_t> max_le_acl_data_packet_length_
+      PW_GUARDED_BY(credit_mutex_);
+
   // List of credit-allocated ACL connections.
   pw::Vector<AclConnection, kMaxConnections> acl_connections_
       PW_GUARDED_BY(connection_mutex_);
+
+  // This separate mutex is required because the delegate may call SendAcl() and
+  // acquire the connection_mutex_ inside of delegate callbacks.
+  internal::Mutex delegates_mutex_ PW_ACQUIRED_BEFORE(connection_mutex_);
+
+  // Guards the draining process to serialize SendToController calls.
+  mutable internal::Mutex draining_mutex_ PW_ACQUIRED_BEFORE(connection_mutex_);
+
+  DynamicMap<uint16_t, ConnectionDelegate*> connection_delegates_
+      PW_GUARDED_BY(delegates_mutex_);
+
+  pw::Allocator& allocator_;
+
+  // Called after ACL TX credits are received.
+  const Closure on_tx_credits_fn_;
 
   // Instantiated in acl_data_channel.cc for
   // `emboss::LEReadBufferSizeV1CommandCompleteEventWriter` and

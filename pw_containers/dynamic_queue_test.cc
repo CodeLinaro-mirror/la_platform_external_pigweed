@@ -14,10 +14,12 @@
 
 #include "pw_containers/dynamic_queue.h"
 
+#include <limits>
 #include <type_traits>
 
 #include "pw_allocator/fault_injecting_allocator.h"
 #include "pw_allocator/testing.h"
+#include "pw_compilation_testing/negative_compilation.h"
 #include "pw_containers/internal/test_helpers.h"
 #include "pw_unit_test/framework.h"
 
@@ -40,6 +42,7 @@ TEST_F(DynamicQueueTest, BasicOperations) {
   EXPECT_TRUE(queue.empty());
   EXPECT_EQ(queue.size(), 0u);
   EXPECT_GE(queue.capacity(), 0u);
+  EXPECT_EQ(queue.max_size(), std::numeric_limits<uint16_t>::max());
 
   queue.push(10);
   EXPECT_FALSE(queue.empty());
@@ -198,6 +201,45 @@ TEST_F(DynamicQueueTest, ShrinkToFit) {
   EXPECT_GE(queue.capacity(), 0u);
 }
 
+TEST_F(DynamicQueueTest, Reset) {
+  pw::DynamicQueue<Counter> queue(allocator_);
+  queue.push(1);
+  queue.push(2);
+  EXPECT_FALSE(queue.empty());
+  Counter::Reset();
+
+  queue.reset();
+
+  EXPECT_TRUE(queue.empty());
+  EXPECT_EQ(queue.size(), 0u);
+  EXPECT_EQ(queue.capacity(), 0u);
+  EXPECT_EQ(Counter::destroyed, 2);
+}
+
+TEST_F(DynamicQueueTest, MoveAssign_DestroysOldElementsAndFreesBuffer) {
+  pw::DynamicQueue<Counter> queue1(allocator_);
+  pw::DynamicQueue<Counter> queue2(allocator_);
+
+  queue1.push(1);
+  queue1.push(2);
+
+  queue2.push(3);
+  queue2.push(4);
+  queue2.push(5);
+
+  ASSERT_EQ(queue1.size(), 2u);
+  ASSERT_EQ(queue2.size(), 3u);
+
+  Counter::Reset();
+  const size_t initial_bytes = allocator_for_test_.GetAllocated();
+
+  queue1 = std::move(queue2);
+
+  EXPECT_EQ(queue1.size(), 3u);
+  EXPECT_EQ(Counter::destroyed, 2);
+  EXPECT_LT(allocator_for_test_.GetAllocated(), initial_bytes);
+}
+
 TEST_F(DynamicQueueTest, Capacity) {
   pw::DynamicQueue<int> queue(allocator_);
 
@@ -238,5 +280,13 @@ static_assert(
     std::is_same_v<pw::DynamicQueue<int, uint16_t>::size_type, uint16_t>);
 static_assert(
     std::is_same_v<pw::DynamicQueue<int, uint32_t>::size_type, uint32_t>);
+
+#if PW_NC_TEST(DynamicQueue_EmplaceOverwriteHidden)
+PW_NC_EXPECT("(is inaccessible|is (a )?private member of)");
+void Test(pw::DynamicQueue<int>& queue) { queue.emplace_overwrite(1); }
+#elif PW_NC_TEST(DynamicQueue_PushOverwriteHidden)
+PW_NC_EXPECT("(is inaccessible|is (a )?private member of)");
+void Test(pw::DynamicQueue<int>& queue) { queue.push_overwrite(1); }
+#endif
 
 }  // namespace

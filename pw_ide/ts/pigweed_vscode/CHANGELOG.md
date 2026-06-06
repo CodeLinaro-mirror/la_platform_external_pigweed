@@ -1,5 +1,128 @@
 # Change Log
 
+## [1.10.3] - 2026-03-25
+
+### 🐛 Bug Fixes
+
+ * Fix `--query-driver` flag for clangd.
+ * Fix for `.clangd` file where `+` was not being escaped correctly.
+
+## [1.10.2] - 2026-01-21
+
+### 🐛 Bug Fixes
+
+ * Fix where a subdir of the workspace was being treated as the workspace root.
+ * Simplify Bazel wrapper script generation.
+ * Handle non-Pigweed or non-Bazel workspaces more gracefully.
+ * Remove unneeded user confirmation prompt on first run.
+
+## [1.10.1] - 2025-12-19
+
+### 🐛 Bug Fixes
+
+ * Fix bazelisk not found error when triggering compile commands generation.
+
+## [1.10.0] - 2025-12-18
+
+### ✨ Features & Improvements
+
+ * Pre-configured Compile Commands: Compile commands can now be configured in
+   your BUILD.bazel file. See https://pigweed.dev/pw_ide/guide/vscode/code_intelligence.html
+   for details.
+
+## [1.9.12] - 2025-10-20
+
+### 🐛 Bug Fixes
+
+ * Compile Commands: Fixed two issues related to the manual compile commands
+   generation option, ensuring it works correctly with the wrapper.
+
+ * Clangd Path: The IDE will now show a "Repair" button when the clangd
+   path is empty, allowing for easier recovery from a misconfiguration.
+
+ * Symlinked Files: Corrected an issue where active files were not being
+   detected properly if the file path was a symbolic link.
+
+## [1.9.11] - 2025-10-03
+
+### ✨ Features & Improvements
+
+* **Compile Commands Rework**: The system for creating the compile commands
+database has been reworked and now defaults to the more robust aspect-based
+generator.
+
+* **UI & UX Enhancements**:
+    * The output from the wrapper has been tuned for a better user experience.
+    * A new "Help" section with a welcome header has been added to guide users.
+    * The sidebar UI now automatically refreshes when a new build is completed.
+    * The target selection dropdown now has a variable width to accommodate longer target names.
+
+* **Improved Error Visibility**: Errors related to per-file compile commands
+are now clearly displayed in the IDE's banner.
+
+* **Configuration**:
+	* A new flag has been added to avoid the creation of Bazel symlinks in the
+      aspect wrapper.
+	* The last used Bazel command is now saved in a `.txt` file within the
+      project instead of the global VS Code settings.
+
+### 🐛 Bug Fixes
+
+* **Performance**:
+	* To prevent excessive restarts, the `clangd` process is now "debounced"
+      when compile commands are changed frequently.
+	* The number of CPU cores used by the `clangd` process during indexing has
+      been reduced to improve system performance.
+
+* **Stability**:
+	* Fixed a crash that could occur if the Pigweed project root directory was
+      not found.
+	* Corrected an issue that prevented pasting and other keyboard events from
+      working properly in the manual build input field.
+
+## [1.9.9] - 2025-09-05
+
+### Bug Fixes
+
+ - Increase max direct dependencies for provider collector.
+    + This increases the maximum number of direct targets the aspect will
+      evaluate to handle these kinds of large targets.
+
+## [1.9.8] - 2025-09-04
+
+### Features
+
+ - New experimental compile commands generator based on Bazel's
+   [aspects](https://bazel.build/extending/aspects) feature.
+ - The default commands generator is now based on the previous experimental
+   python based generator.
+
+### Bug Fixes
+
+ - Clicking the targets in the status bar now opens the target selection.
+ - Don't parse compile commands for headers.
+
+## [1.9.7] - 2025-08-19
+
+### Bug Fixes
+
+ - Show a message of the correct targets for currently untracked files.
+ - Automatically fix and correct clangd settings if they are incorrect or
+   missing. This ensures code intelligence is always functional for the user.
+ - Remove zxh404.vscode-proto3 as dependency.
+
+## [1.9.6] - 2025-08-01
+
+### Bug Fixes
+
+ - Fix incremental build failures on compile commands generator test.
+   ([b/429233254](https://issuetracker.google.com/b/429233254))
+ - Improve the development guide for running, building, and debugging the
+   VSCode extension.
+ - Fix the clang path when using the fish shell.
+ - Run the compile commands target with the same flags as real bazel
+   invocation. This ensures the artifacts in bazel-bin/ are not cleared.
+
 ## [1.9.5] - 2025-07-07
 
 ### Features

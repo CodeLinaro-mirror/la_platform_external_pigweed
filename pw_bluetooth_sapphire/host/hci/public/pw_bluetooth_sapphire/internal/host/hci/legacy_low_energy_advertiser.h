@@ -13,6 +13,7 @@
 // the License.
 
 #pragma once
+#include "pw_async/dispatcher.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/advertising_handle_map.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/low_energy_advertiser.h"
 
@@ -23,9 +24,11 @@ class SequentialCommandRunner;
 
 class LegacyLowEnergyAdvertiser final : public LowEnergyAdvertiser {
  public:
-  explicit LegacyLowEnergyAdvertiser(hci::Transport::WeakPtr hci)
-      : LowEnergyAdvertiser(std::move(hci),
-                            hci_spec::kMaxLEAdvertisingDataLength) {}
+  explicit LegacyLowEnergyAdvertiser(hci::Transport::WeakPtr hci,
+                                     pw::async::Dispatcher& dispatcher)
+      : LowEnergyAdvertiser(
+            std::move(hci), dispatcher, hci_spec::kMaxLEAdvertisingDataLength) {
+  }
   ~LegacyLowEnergyAdvertiser() override;
 
   // LowEnergyAdvertiser overrides:
@@ -47,12 +50,11 @@ class LegacyLowEnergyAdvertiser final : public LowEnergyAdvertiser {
       ConnectionCallback connect_callback,
       ResultFunction<AdvertisementId> result_callback) override;
 
-  void StopAdvertising(
-      fit::function<void(Result<>)> result_cb = nullptr) override;
+  void StopAdvertising(fit::function<void(Result<>)> result_cb) override;
 
-  void StopAdvertising(
-      AdvertisementId advertisement_id,
-      fit::function<void(Result<>)> result_cb = nullptr) override;
+  void StopAdvertising(AdvertisementId advertisement_id,
+                       fit::function<void(Result<>)> result_cb) override;
+  using LowEnergyAdvertiser::StopAdvertising;
 
   void OnIncomingConnection(
       hci_spec::ConnectionHandle handle,
@@ -68,6 +70,7 @@ class LegacyLowEnergyAdvertiser final : public LowEnergyAdvertiser {
   std::optional<SetAdvertisingParams> BuildSetAdvertisingParams(
       const DeviceAddress& address,
       const AdvertisingEventProperties& properties,
+      const AdvertisingOptions& options,
       pw::bluetooth::emboss::LEOwnAddressType own_address_type,
       const AdvertisingIntervalRange& interval) override;
 

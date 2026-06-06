@@ -6,9 +6,9 @@ pw_allocator
 .. pigweed-module::
    :name: pw_allocator
 
-- **Flexible**: Simple interface makes it easy to inject specific behaviors.
-- **Safe**: Can detect memory corruption, e.g overflows and use-after-free.
-- **Measurable**: Pick what allocations you want to track and measure.
+   - **Flexible**: Simple interface makes it easy to inject specific behaviors.
+   - **Safe**: Can detect memory corruption, e.g. overflows and use-after-free.
+   - **Measurable**: Pick what allocations you want to track and measure.
 
 .. literalinclude:: examples/basic.cc
    :language: cpp
@@ -24,7 +24,6 @@ pw_allocator
    TrackingAllocator tracker(libc_allocator);
    SynchronizedAllocator synced(*block_allocator);
 
-
 Dynamically allocate without giving up control! Pigweed's allocators let you
 easily combine allocator features for your needs, without extra code size or
 performance penalties for those you don't. Complex projects in particular can
@@ -34,7 +33,7 @@ increased shared memory, and reduced large reservations.
 **Want to allocate objects from specific memory like SRAM or PSRAM?**
 
 Use `dependency injection`_! Write your code to take
-:ref:`module-pw_allocator-api-allocator` parameters, and you can quickly and
+:cc:`pw::Allocator` parameters, and you can quickly and
 easily change where memory comes from or what additional features are provided
 simply by changing what allocator is passed:
 
@@ -66,7 +65,7 @@ Use a smart pointer!
 **Want to know how much memory has been allocated?**
 
 Pick the metrics you're interested in and track them with a
-:ref:`module-pw_allocator-api-tracking_allocator`:
+:cc:`TrackingAllocator <pw::allocator::TrackingAllocator>`:
 
 .. literalinclude:: examples/metrics.cc
    :language: cpp
@@ -82,8 +81,8 @@ Pick the metrics you're interested in and track them with a
 
 **Need to share the allocator with another thread or an interrupt handler?**
 
-Use a :ref:`module-pw_allocator-api-synchronized_allocator` with the lock of
-your choice:
+Use a :cc:`SynchronizedAllocator <pw::allocator::SynchronizedAllocator>`
+with the lock of your choice:
 
 .. literalinclude:: examples/spin_lock.cc
    :language: cpp
@@ -107,7 +106,7 @@ Does your project need to use memory...
 - In multiple places, and you need to know how much each place is using?
 
 If you answered "yes" to any of these questions, ``pw_allocator`` may be able to
-help! This module is designed to faciliate dynamic allocation for embedded
+help! This module is designed to facilitate dynamic allocation for embedded
 projects that are sufficiently complex to make static allocation infeasible.
 
 Smaller projects may be able to enumerate their objects and preallocate any
@@ -124,7 +123,7 @@ capabilities as the platform.
 
 Between these two is a range of complex projects on RTOSes and other platforms.
 These projects may benefit from using the
-:ref:`module-pw_allocator-api-allocator` interface and its implementations to
+:cc:`pw::Allocator` interface and its implementations to
 manage memory.
 
 .. toctree::
@@ -132,7 +131,6 @@ manage memory.
    :maxdepth: 1
 
    guide
-   api
    design
    code_size
 
@@ -146,8 +144,8 @@ manage memory.
       Integrate pw_allocator into your project and learn common use cases
 
    .. grid-item-card:: :octicon:`code-square` API reference
-      :link: module-pw_allocator-api
-      :link-type: ref
+      :link: ../api/cc/group__pw__allocator.html
+      :link-type: url
       :class-item: sales-pitch-cta-secondary
 
       Detailed description of the pw_allocator's API

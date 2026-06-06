@@ -14,9 +14,16 @@
 
 #include "pw_bluetooth_proxy/proxy_host.h"
 
-#include <cstdint>
-#include <vector>
+#include <sys/types.h>
 
+#include <array>
+#include <cstdint>
+#include <mutex>
+#include <span>
+
+#include "pw_allocator/libc_allocator.h"
+#include "pw_allocator/testing.h"
+#include "pw_assert/check.h"
 #include "pw_bluetooth/emboss_util.h"
 #include "pw_bluetooth/hci_commands.emb.h"
 #include "pw_bluetooth/hci_common.emb.h"
@@ -33,16 +40,23 @@
 #include "pw_containers/flat_map.h"
 #include "pw_function/function.h"
 #include "pw_log/log.h"
+#include "pw_multibuf/from_span.h"
+#include "pw_multibuf/multibuf.h"
+#include "pw_span/cast.h"
 #include "pw_span/span.h"
 #include "pw_status/status.h"
+#include "pw_sync/mutex.h"
+#include "pw_thread/test_thread_context.h"
+#include "pw_thread/thread.h"
 #include "pw_unit_test/framework.h"
 #include "pw_unit_test/status_macros.h"
 
 namespace pw::bluetooth::proxy {
-
 namespace {
 
-using containers::FlatMap;
+constexpr uint16_t kConnectionHandle = 0x123;
+constexpr uint16_t kConnectionHandle2 = 0x456;
+constexpr uint16_t kConnectionHandle3 = 0xABC;
 
 // Return a populated H4 command buffer of a type that proxy host doesn't
 // interact with.
@@ -65,7 +79,11 @@ Status CreateNonInteractingToHostBuffer(H4PacketWithHci& h4_packet) {
 // ########## Examples
 
 // Example for docs.rst.
+// Skip when using async mode.
+#if PW_BLUETOOTH_PROXY_ASYNC == 0
 TEST(Example, ExampleUsage) {
+  pw::allocator::test::AllocatorForTest<4096> allocator;
+
   // Populate H4 buffer to send towards controller.
   std::array<uint8_t, emboss::InquiryCommandView::SizeInBytes() + 1>
       h4_array_from_host{};
@@ -97,7 +115,8 @@ TEST(Example, ExampleUsage) {
   ProxyHost proxy = ProxyHost(std::move(container_send_to_host_fn),
                               std::move(container_send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              &allocator);
 
   // Container passes H4 packets from host through proxy. Proxy will in turn
   // call the container-provided `container_send_to_controller_fn` to pass them
@@ -111,6 +130,7 @@ TEST(Example, ExampleUsage) {
 
   // DOCSTAG: [pw_bluetooth_proxy-examples-basic]
 }
+#endif  // PW_BLUETOOTH_PROXY_ASYNC
 
 // ########## PassthroughTest
 
@@ -151,7 +171,9 @@ TEST_F(PassthroughTest, ToControllerPassesEqualBuffer) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromHost(std::move(h4_packet));
 
@@ -195,7 +217,9 @@ TEST_F(PassthroughTest, ToHostPassesEqualBuffer) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -248,7 +272,9 @@ TEST_F(PassthroughTest, ToHostPassesEqualCommandComplete) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -299,7 +325,9 @@ TEST_F(BadPacketTest, BadH4TypeToControllerIsPassedOn) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromHost(std::move(h4_packet));
 
@@ -345,7 +373,9 @@ TEST_F(BadPacketTest, BadH4TypeToHostIsPassedOn) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -374,7 +404,9 @@ TEST_F(BadPacketTest, EmptyBufferToControllerIsPassedOn) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromHost(std::move(h4_packet));
 
@@ -400,7 +432,9 @@ TEST_F(BadPacketTest, EmptyBufferToHostIsPassedOn) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -447,7 +481,9 @@ TEST_F(BadPacketTest, TooShortEventToHostIsPassOn) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -509,7 +545,9 @@ TEST_F(BadPacketTest, TooShortCommandCompleteEventToHost) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -536,6 +574,7 @@ TEST_F(ReserveLeAclCreditsTest, ProxyCreditsReserveCreditsWithReadBufferSize) {
   view.command_complete().command_opcode().Write(
       emboss::OpCode::READ_BUFFER_SIZE);
   view.total_num_acl_data_packets().Write(10);
+  view.acl_data_packet_length().Write(20);
 
   uint8_t sends_called = 0;
   pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
@@ -548,6 +587,7 @@ TEST_F(ReserveLeAclCreditsTest, ProxyCreditsReserveCreditsWithReadBufferSize) {
         // Should reserve 2 credits from original total of 10 (so 8 left for
         // host).
         EXPECT_EQ(event_view.total_num_acl_data_packets().Read(), 8);
+        EXPECT_EQ(event_view.acl_data_packet_length().Read(), 20);
       });
 
   pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
@@ -556,7 +596,9 @@ TEST_F(ReserveLeAclCreditsTest, ProxyCreditsReserveCreditsWithReadBufferSize) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/2);
+                              /*br_edr_acl_credits_to_reserve=*/2,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -607,7 +649,9 @@ TEST_F(ReserveLeAclCreditsTest,
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -657,7 +701,9 @@ TEST_F(ReserveLeAclCreditsTest,
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -706,7 +752,9 @@ TEST_F(ReserveLeAclCreditsTest, ProxyCreditsCappedByControllerCredits) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/7,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -752,7 +800,9 @@ TEST_F(ReserveLeAclCreditsTest, ProxyCreditsReserveZeroCredits) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -800,7 +850,9 @@ TEST_F(ReserveLeAclCreditsTest, ProxyCreditsZeroWhenHostCreditsZero) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy.HandleH4HciFromController(std::move(h4_packet));
 
@@ -822,7 +874,9 @@ TEST_F(ReserveLeAclCreditsTest, ProxyCreditsZeroWhenNotInitialized) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
 
@@ -883,10 +937,18 @@ TEST_F(NumberOfCompletedPacketsTest, TwoOfThreeSentPacketsComplete) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/kNumConnections,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(
       SendLeReadBufferResponseFromController(proxy, kNumConnections));
-  EXPECT_EQ(capture.sends_called, 1);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.connection_handles[0], emboss::StatusCode::SUCCESS));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.connection_handles[1], emboss::StatusCode::SUCCESS));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.connection_handles[2], emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(capture.sends_called, 4);
 
   std::array<uint8_t, 1> attribute_value = {7};
 
@@ -896,10 +958,12 @@ TEST_F(NumberOfCompletedPacketsTest, TwoOfThreeSentPacketsComplete) {
   {
     GattNotifyChannel channel = BuildGattNotifyChannel(
         proxy, {.handle = capture.connection_handles[0]});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 2);
     // Proxy host took all credits so will not pass NOCP on to host.
-    EXPECT_EQ(capture.sends_called, 1);
+    EXPECT_EQ(capture.sends_called, 4);
   }
 
   // Send packet over Connection 1, which will not have a packet completed in
@@ -907,7 +971,9 @@ TEST_F(NumberOfCompletedPacketsTest, TwoOfThreeSentPacketsComplete) {
   {
     GattNotifyChannel channel = BuildGattNotifyChannel(
         proxy, {.handle = capture.connection_handles[1]});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 1);
   }
 
@@ -915,21 +981,121 @@ TEST_F(NumberOfCompletedPacketsTest, TwoOfThreeSentPacketsComplete) {
   {
     GattNotifyChannel channel = BuildGattNotifyChannel(
         proxy, {.handle = capture.connection_handles[2]});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
   }
 
   // Send Number_of_Completed_Packets event that reports 1 packet on Connection
   // 0, 0 packets on Connection 1, and 1 packet on Connection 2. Checks in
   // send_to_host_fn will ensure we have reclaimed 2 of 3 credits.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy,
-      FlatMap<uint16_t, uint16_t, 3>({{{capture.connection_handles[0], 1},
-                                       {capture.connection_handles[1], 0},
-                                       {capture.connection_handles[2], 1}}})));
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy,
+                                   {{capture.connection_handles[0], 1},
+                                    {capture.connection_handles[1], 0},
+                                    {capture.connection_handles[2], 1}}));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 2);
   // Proxy host took all credits so will not pass NOCP event on to host.
-  EXPECT_EQ(capture.sends_called, 1);
+  EXPECT_EQ(capture.sends_called, 4);
+}
+
+TEST_F(NumberOfCompletedPacketsTest, InterlaceProxyAndHostCredits) {
+  struct {
+    int nocp_sends_called = 0;
+    uint16_t last_host_reclaimed = 0;
+  } capture;
+
+  pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
+      [&capture](H4PacketWithHci&& packet) {
+        PW_TEST_ASSERT_OK_AND_ASSIGN(
+            auto event_header,
+            MakeEmbossView<emboss::EventHeaderView>(packet.GetHciSpan().subspan(
+                0, emboss::EventHeader::IntrinsicSizeInBytes())));
+        if (event_header.event_code().Read() !=
+            emboss::EventCode::NUMBER_OF_COMPLETED_PACKETS) {
+          return;
+        }
+        capture.nocp_sends_called++;
+        PW_TEST_ASSERT_OK_AND_ASSIGN(
+            auto view,
+            MakeEmbossView<emboss::NumberOfCompletedPacketsEventView>(
+                packet.GetHciSpan()));
+        EXPECT_EQ(view.nocp_data()[0].connection_handle().Read(),
+                  kConnectionHandle);
+        capture.last_host_reclaimed =
+            view.nocp_data()[0].num_completed_packets().Read();
+      });
+  pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
+      []([[maybe_unused]] H4PacketWithH4&& packet) {});
+
+  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
+                              std::move(send_to_controller_fn),
+                              /*le_acl_credits_to_reserve=*/5,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 10));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+
+  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 5);
+
+  // Send Host packet.
+  std::array<uint8_t, 9> host_packet_arr = {
+      0x02,
+      0x23,
+      0x01,
+      0x04,
+      0x00,  // H4 type, Handle, Length
+      0x00,
+      0x00,
+      0x00,
+      0x00  // Payload
+  };
+  proxy.HandleH4HciFromHost(H4PacketWithH4(host_packet_arr));
+
+  // Send Proxy packet.
+  GattNotifyChannel channel =
+      BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+  std::array<uint8_t, 3> proxy_packet_arr1 = {1, 2, 3};
+  PW_TEST_EXPECT_OK(channel.Write(MultiBufFromArray(proxy_packet_arr1)).status);
+  RunDispatcher();
+
+  // Send another Host packet.
+  proxy.HandleH4HciFromHost(H4PacketWithH4(host_packet_arr));
+
+  // Send another Proxy packet.
+  std::array<uint8_t, 3> proxy_packet_arr2 = {4, 5, 6};
+  PW_TEST_EXPECT_OK(channel.Write(MultiBufFromArray(proxy_packet_arr2)).status);
+  RunDispatcher();
+
+  // 2 proxy packets pending.
+  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 3);
+
+  // Now send NOCP events and verify interlacing.
+
+  // 1st completed packet was Host.
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy, {{kConnectionHandle, 1}}));
+  EXPECT_EQ(capture.nocp_sends_called, 1);
+  EXPECT_EQ(capture.last_host_reclaimed, 1);
+  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 3);
+
+  // 2nd completed packet was Proxy.
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy, {{kConnectionHandle, 1}}));
+  // Proxy took the credit, so no NOCP sent to host.
+  EXPECT_EQ(capture.nocp_sends_called, 1);
+  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 4);
+
+  // 3rd and 4th completed packets were Host and Proxy.
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy, {{kConnectionHandle, 2}}));
+  // One for host, one for proxy. Host should get a NOCP with 1 packet.
+  EXPECT_EQ(capture.nocp_sends_called, 2);
+  EXPECT_EQ(capture.last_host_reclaimed, 1);
+  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 5);
 }
 
 TEST_F(NumberOfCompletedPacketsTest,
@@ -978,9 +1144,15 @@ TEST_F(NumberOfCompletedPacketsTest,
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 2));
-  EXPECT_EQ(capture.sends_called, 1);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.connection_handles[0], emboss::StatusCode::SUCCESS));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.connection_handles[1], emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(capture.sends_called, 3);
 
   std::array<uint8_t, 1> attribute_value = {0};
 
@@ -990,7 +1162,9 @@ TEST_F(NumberOfCompletedPacketsTest,
   {
     GattNotifyChannel channel = BuildGattNotifyChannel(
         proxy, {.handle = capture.connection_handles[0]});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 1);
   }
 
@@ -998,27 +1172,29 @@ TEST_F(NumberOfCompletedPacketsTest,
   {
     GattNotifyChannel channel = BuildGattNotifyChannel(
         proxy, {.handle = capture.connection_handles[1]});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
   }
 
   // Send Number_of_Completed_Packets event that reports 10 packets on
   // Connection 0 and 15 packets on Connection 1. Checks in send_to_host_fn
   // will ensure we have reclaimed exactly 2 credits, 1 from each Connection.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy,
-      FlatMap<uint16_t, uint16_t, 2>({{{capture.connection_handles[0], 10},
-                                       {capture.connection_handles[1], 15}}})));
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy,
+                                   {{capture.connection_handles[0], 10},
+                                    {capture.connection_handles[1], 15}}));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 2);
-  EXPECT_EQ(capture.sends_called, 2);
+  EXPECT_EQ(capture.sends_called, 4);
 }
 
 TEST_F(NumberOfCompletedPacketsTest, ProxyReclaimsOnlyItsUsedCredits) {
   constexpr size_t kNumConnections = 2;
   struct {
     int sends_called = 0;
-    const std::array<uint16_t, kNumConnections> connection_handles = {0x123,
-                                                                      0x456};
+    const std::array<uint16_t, kNumConnections> connection_handles = {
+        kConnectionHandle, kConnectionHandle2};
   } capture;
 
   pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
@@ -1057,9 +1233,17 @@ TEST_F(NumberOfCompletedPacketsTest, ProxyReclaimsOnlyItsUsedCredits) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/4,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 4));
-  EXPECT_EQ(capture.sends_called, 1);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.connection_handles[0], emboss::StatusCode::SUCCESS));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.connection_handles[1], emboss::StatusCode::SUCCESS));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle3, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(capture.sends_called, 4);
 
   std::array<uint8_t, 1> attribute_value = {0};
 
@@ -1068,27 +1252,38 @@ TEST_F(NumberOfCompletedPacketsTest, ProxyReclaimsOnlyItsUsedCredits) {
   {
     GattNotifyChannel channel = BuildGattNotifyChannel(
         proxy, {.handle = capture.connection_handles[0]});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+    multibuf::MultiBuf mbuf1 = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf1)).status);
+    RunDispatcher();
+
+    multibuf::MultiBuf mbuf2 = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf2)).status);
+    RunDispatcher();
   }
   {
     GattNotifyChannel channel =
-        BuildGattNotifyChannel(proxy, {.handle = 0xABC});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle3});
+    multibuf::MultiBuf mbuf1 = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf1)).status);
+    RunDispatcher();
+
+    multibuf::MultiBuf mbuf2 = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf2)).status);
+    RunDispatcher();
+
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
   }
 
   // Send Number_of_Completed_Packets event that reports 10 packets on
   // Connection 0 and 15 packets on Connection 1. Checks in send_to_host_fn
   // will ensure we have reclaimed only 2 credits.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy,
-      FlatMap<uint16_t, uint16_t, 2>({{{capture.connection_handles[0], 10},
-                                       {capture.connection_handles[1], 15}}})));
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy,
+                                   {{capture.connection_handles[0], 10},
+                                    {capture.connection_handles[1], 15}}));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 2);
   // NOCP has credits remaining so will be passed on to host.
-  EXPECT_EQ(capture.sends_called, 2);
+  EXPECT_EQ(capture.sends_called, 5);
 }
 
 TEST_F(NumberOfCompletedPacketsTest, EventUnmodifiedIfNoCreditsInUse) {
@@ -1134,17 +1329,19 @@ TEST_F(NumberOfCompletedPacketsTest, EventUnmodifiedIfNoCreditsInUse) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/10,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 10));
   EXPECT_EQ(capture.sends_called, 1);
 
   // Send Number_of_Completed_Packets event that reports 10 packets on
   // Connection 0 and 15 packets on Connection 1. Checks in send_to_host_fn
   // will ensure we have not modified the NOCP event.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy,
-      FlatMap<uint16_t, uint16_t, 2>({{{capture.connection_handles[0], 10},
-                                       {capture.connection_handles[1], 15}}})));
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy,
+                                   {{capture.connection_handles[0], 10},
+                                    {capture.connection_handles[1], 15}}));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 10);
   // NOCP has credits remaining so will be passed on to host.
   EXPECT_EQ(capture.sends_called, 2);
@@ -1184,7 +1381,7 @@ TEST_F(NumberOfCompletedPacketsTest, HandlesUnusualEvents) {
                   emboss::EventCode::NUMBER_OF_COMPLETED_PACKETS);
 
         // Event should be unmodified.
-        for (int i = 0; i < 5; ++i) {
+        for (size_t i = 0; i < 5; ++i) {
           EXPECT_EQ(view.nocp_data()[i].connection_handle().Read(),
                     capture.connection_handles[i]);
           EXPECT_EQ(view.nocp_data()[i].num_completed_packets().Read(), 0);
@@ -1196,25 +1393,26 @@ TEST_F(NumberOfCompletedPacketsTest, HandlesUnusualEvents) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/10,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 10));
   EXPECT_EQ(capture.sends_called, 1);
 
   // Send Number_of_Completed_Packets event with no entries.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy, FlatMap<uint16_t, uint16_t, 0>({{}})));
+  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(proxy, {{}}));
   // NOCP has no entries, so will not be passed on to host.
   EXPECT_EQ(capture.sends_called, 1);
 
   // Send Number_of_Completed_Packets event that reports 0 packets for various
   // connections.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy,
-      FlatMap<uint16_t, uint16_t, 5>({{{capture.connection_handles[0], 0},
-                                       {capture.connection_handles[1], 0},
-                                       {capture.connection_handles[2], 0},
-                                       {capture.connection_handles[3], 0},
-                                       {capture.connection_handles[4], 0}}})));
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy,
+                                   {{capture.connection_handles[0], 0},
+                                    {capture.connection_handles[1], 0},
+                                    {capture.connection_handles[2], 0},
+                                    {capture.connection_handles[3], 0},
+                                    {capture.connection_handles[4], 0}}));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 10);
   // Proxy host will not pass on a NOCP with no credits.
   EXPECT_EQ(capture.sends_called, 1);
@@ -1222,6 +1420,8 @@ TEST_F(NumberOfCompletedPacketsTest, HandlesUnusualEvents) {
 
 TEST_F(NumberOfCompletedPacketsTest, MultipleChannelsDifferentTransports) {
   static constexpr size_t kPayloadSize = 3;
+  const uint16_t kLeConnectionHandle = 0x123;
+  const uint16_t kBrEdrConnectionHandle = 0x456;
   struct {
     int sends_called = 0;
     std::array<uint8_t, kPayloadSize> payload = {
@@ -1236,46 +1436,66 @@ TEST_F(NumberOfCompletedPacketsTest, MultipleChannelsDifferentTransports) {
   pw::Function<void(H4PacketWithH4&&)>&& send_to_controller_fn(
       [&capture](H4PacketWithH4&&) { ++capture.sends_called; });
 
+  auto* allocator = GetProxyHostAllocator();
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/1);
+                              /*br_edr_acl_credits_to_reserve=*/1,
+                              allocator);
+  StartDispatcherOnCurrentThread(proxy);
   // Allow proxy to reserve BR/EDR 1 credit.
   PW_TEST_EXPECT_OK(SendReadBufferResponseFromController(proxy, 1));
   // Allow proxy to reserve LE 1 credit.
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kLeConnectionHandle, emboss::StatusCode::SUCCESS));
+  PW_TEST_EXPECT_OK(SendConnectionCompleteEvent(
+      proxy, kBrEdrConnectionHandle, emboss::StatusCode::SUCCESS));
 
   // Test that sending on one type of transport doesn't get blocked if the other
   // type of transport is out of credits.
 
-  L2capCoc le_channel =
-      BuildCoc(proxy, CocParameters{.handle = 0x123, .tx_credits = 2});
-  PW_TEST_EXPECT_OK(le_channel.Write(multibuf::MultiBuf{}).status);
+  L2capCoc le_channel = BuildCoc(
+      proxy, CocParameters{.handle = kLeConnectionHandle, .tx_credits = 2});
+  multibuf::MultiBuf empty = MakeEmptyMultiBuf();
+  PW_TEST_EXPECT_OK(le_channel.Write(std::move(empty)).status);
+  RunDispatcher();
   EXPECT_EQ(capture.sends_called, 1);
 
-  RfcommChannel bredr_channel =
-      BuildRfcomm(proxy, RfcommParameters{.handle = 0x456});
-  PW_TEST_EXPECT_OK(
-      bredr_channel.Write(MultiBufFromSpan(pw::span(capture.payload))).status);
+  BasicL2capChannel bredr_channel =
+      BuildBasicL2capChannel(proxy,
+                             {.handle = kBrEdrConnectionHandle,
+                              .transport = AclTransportType::kBrEdr});
+  auto mbuf_result = multibuf::FromSpan(
+      *allocator, as_writable_bytes(span(capture.payload)), [](ByteSpan) {});
+  ASSERT_TRUE(mbuf_result.has_value());
+  multibuf::MultiBuf mbuf = std::move(*mbuf_result);
+  PW_TEST_EXPECT_OK(bredr_channel.Write(std::move(mbuf)).status);
+  RunDispatcher();
+
   // Send should succeed even though no LE credits available
   EXPECT_EQ(capture.sends_called, 2);
 
   // Queue an LE write
-  PW_TEST_EXPECT_OK(le_channel.Write(multibuf::MultiBuf{}).status);
+  empty = MakeEmptyMultiBuf();
+  PW_TEST_EXPECT_OK(le_channel.Write(std::move(empty)).status);
+  RunDispatcher();
   EXPECT_EQ(capture.sends_called, 2);
 
   // Complete previous LE write
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy, FlatMap<uint16_t, uint16_t, 1>({{{0x123, 1}}})));
+  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(proxy, {{0x123, 1}}));
   EXPECT_EQ(capture.sends_called, 3);
 
   // Complete BR/EDR write
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy, FlatMap<uint16_t, uint16_t, 1>({{{0x456, 1}}})));
+  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(proxy, {{0x456, 1}}));
 
   // Write again
-  PW_TEST_EXPECT_OK(
-      bredr_channel.Write(MultiBufFromSpan(pw::span(capture.payload))).status);
+  mbuf_result = multibuf::FromSpan(
+      *allocator, as_writable_bytes(span(capture.payload)), [](ByteSpan) {});
+  ASSERT_TRUE(mbuf_result.has_value());
+  mbuf = std::move(*mbuf_result);
+  PW_TEST_EXPECT_OK(bredr_channel.Write(std::move(mbuf)).status);
+  RunDispatcher();
   EXPECT_EQ(capture.sends_called, 4);
 }
 
@@ -1286,7 +1506,6 @@ class DisconnectionCompleteTest : public ProxyHostTest {};
 TEST_F(DisconnectionCompleteTest, DisconnectionReclaimsCredits) {
   struct {
     int sends_called = 0;
-    uint16_t connection_handle = 0x123;
   } capture;
 
   pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
@@ -1312,7 +1531,7 @@ TEST_F(DisconnectionCompleteTest, DisconnectionReclaimsCredits) {
 
         // Event should be unmodified.
         EXPECT_EQ(view.nocp_data()[0].connection_handle().Read(),
-                  capture.connection_handle);
+                  kConnectionHandle);
         EXPECT_EQ(view.nocp_data()[0].num_completed_packets().Read(), 10);
       });
   pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
@@ -1321,39 +1540,48 @@ TEST_F(DisconnectionCompleteTest, DisconnectionReclaimsCredits) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/10,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 10));
-  EXPECT_EQ(capture.sends_called, 1);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle3, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(capture.sends_called, 3);
 
   std::array<uint8_t, 1> attribute_value = {0};
 
   {
     GattNotifyChannel channel =
-        BuildGattNotifyChannel(proxy, {.handle = capture.connection_handle});
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
 
     // Use up 3 of the 10 credits on the Connection that will be disconnected.
     for (int i = 0; i < 3; ++i) {
-      EXPECT_TRUE(
-          channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+      multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+      PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+      RunDispatcher();
     }
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 7);
   }
 
   // Use up 2 credits on a random Connection.
   {
-    GattNotifyChannel channel = BuildGattNotifyChannel(proxy, {});
+    GattNotifyChannel channel =
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle3});
 
     for (int i = 0; i < 2; ++i) {
-      EXPECT_TRUE(
-          channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+      multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+      PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+      RunDispatcher();
     }
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 5);
   }
 
   // Send Disconnection_Complete event, which should reclaim 3 credits.
-  PW_TEST_EXPECT_OK(
-      SendDisconnectionCompleteEvent(proxy, capture.connection_handle));
+  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kConnectionHandle));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 8);
+  EXPECT_EQ(capture.sends_called, 4);
 
   // Use 1 credit and reclaim it on a bunch of random channels. Then send
   // disconnect and ensure it was cleaned up in connections list. The send will
@@ -1362,13 +1590,19 @@ TEST_F(DisconnectionCompleteTest, DisconnectionReclaimsCredits) {
   // We already have an active connection at this point in the test, so loop
   // over the remaining slots + 1 which would otherwise fail if cleanup wasn't
   // working right.
-  for (uint16_t i = 0; i < ProxyHost::GetMaxNumAclConnections() - 2; ++i) {
+  size_t kNumRemainingConnections = ProxyHost::GetMaxNumAclConnections() - 2;
+  for (uint16_t i = 0; i < kNumRemainingConnections; ++i) {
     uint16_t handle = 0x234 + i;
+    PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+        proxy, handle, emboss::StatusCode::SUCCESS));
     GattNotifyChannel channel =
         BuildGattNotifyChannel(proxy, {.handle = handle});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
-    PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-        proxy, FlatMap<uint16_t, uint16_t, 1>({{{handle, 1}}})));
+
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
+
+    PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(proxy, {{handle, 1}}));
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 8);
     PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, handle));
   }
@@ -1376,17 +1610,15 @@ TEST_F(DisconnectionCompleteTest, DisconnectionReclaimsCredits) {
   // Send Number_of_Completed_Packets event that reports 10 packets, none of
   // which should be reclaimed because this Connection has disconnected. Checks
   // in send_to_host_fn will ensure we have not modified the NOCP event.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy,
-      FlatMap<uint16_t, uint16_t, 1>({{{capture.connection_handle, 10}}})));
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy, {{kConnectionHandle, 10}}));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 8);
   // NOCP has credits remaining so will be passed on to host.
-  EXPECT_EQ(capture.sends_called, 11);
+  EXPECT_EQ(static_cast<size_t>(capture.sends_called),
+            4 + (2 * kNumRemainingConnections) + 1);
 }
 
 TEST_F(DisconnectionCompleteTest, FailedDisconnectionHasNoEffect) {
-  uint16_t connection_handle = 0x123;
-
   pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
       []([[maybe_unused]] H4PacketWithHci&& packet) {});
   pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
@@ -1395,29 +1627,33 @@ TEST_F(DisconnectionCompleteTest, FailedDisconnectionHasNoEffect) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   std::array<uint8_t, 1> attribute_value = {0};
 
   // Use sole credit.
   GattNotifyChannel channel =
-      BuildGattNotifyChannel(proxy, {.handle = connection_handle});
-  EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+      BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+  multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+  PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+  RunDispatcher();
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
 
   // Send failed Disconnection_Complete event, should not reclaim credit.
   PW_TEST_EXPECT_OK(
       SendDisconnectionCompleteEvent(proxy,
-                                     connection_handle,
+                                     kConnectionHandle,
                                      /*direction=*/Direction::kFromController,
                                      /*successful=*/false));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
 }
 
 TEST_F(DisconnectionCompleteTest, DisconnectionOfUnusedConnectionHasNoEffect) {
-  uint16_t connection_handle = 0x123;
-
   pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
       []([[maybe_unused]] H4PacketWithHci&& packet) {});
   pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
@@ -1426,15 +1662,21 @@ TEST_F(DisconnectionCompleteTest, DisconnectionOfUnusedConnectionHasNoEffect) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   std::array<uint8_t, 1> attribute_value = {0};
 
   // Use sole credit.
   GattNotifyChannel channel =
-      BuildGattNotifyChannel(proxy, {.handle = connection_handle});
-  EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+      BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+  multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+  PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+  RunDispatcher();
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
 
   // Send Disconnection_Complete event to random Connection, should have no
@@ -1446,7 +1688,6 @@ TEST_F(DisconnectionCompleteTest, DisconnectionOfUnusedConnectionHasNoEffect) {
 TEST_F(DisconnectionCompleteTest, CanReuseConnectionHandleAfterDisconnection) {
   struct {
     int sends_called = 0;
-    uint16_t connection_handle = 0x123;
   } capture;
 
   pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
@@ -1472,7 +1713,7 @@ TEST_F(DisconnectionCompleteTest, CanReuseConnectionHandleAfterDisconnection) {
 
         // Should have reclaimed the 1 packet.
         EXPECT_EQ(view.nocp_data()[0].connection_handle().Read(),
-                  capture.connection_handle);
+                  kConnectionHandle);
         EXPECT_EQ(view.nocp_data()[0].num_completed_packets().Read(), 0);
       });
   pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
@@ -1481,42 +1722,52 @@ TEST_F(DisconnectionCompleteTest, CanReuseConnectionHandleAfterDisconnection) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
-  EXPECT_EQ(capture.sends_called, 1);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(capture.sends_called, 2);
 
   std::array<uint8_t, 1> attribute_value = {0};
 
   {
     // Establish connection over `connection_handle`.
     GattNotifyChannel channel =
-        BuildGattNotifyChannel(proxy, {.handle = capture.connection_handle});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
   }
 
-  // Disconnect `connection_handle`.
-  PW_TEST_EXPECT_OK(
-      SendDisconnectionCompleteEvent(proxy, capture.connection_handle));
+  // Disconnect
+  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kConnectionHandle));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 1);
-  EXPECT_EQ(capture.sends_called, 2);
+  EXPECT_EQ(capture.sends_called, 3);
+
+  // Reconnect
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   {
     // Re-establish connection over `connection_handle`.
     GattNotifyChannel channel =
-        BuildGattNotifyChannel(proxy, {.handle = capture.connection_handle});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
   }
 
   // Send Number_of_Completed_Packets event that reports 1 packet. Checks in
   // send_to_host_fn will ensure packet has been reclaimed.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy,
-      FlatMap<uint16_t, uint16_t, 1>({{{capture.connection_handle, 1}}})));
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy, {{kConnectionHandle, 1}}));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 1);
   // Since proxy reclaimed the one credit, it does not pass event on to host.
-  EXPECT_EQ(capture.sends_called, 2);
+  EXPECT_EQ(capture.sends_called, 4);
 }
 
 TEST_F(DisconnectionCompleteTest, DisconnectionErasesAclConnection) {
@@ -1525,18 +1776,25 @@ TEST_F(DisconnectionCompleteTest, DisconnectionErasesAclConnection) {
   int sends_called = 0;
   pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
       [&sends_called](H4PacketWithH4&&) { ++sends_called; });
+  pw::allocator::test::AllocatorForTest<34000> allocator;
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              &allocator);
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
 
   uint16_t connection_handle = 0x567;
   pw::Vector<L2capCoc, ProxyHost::GetMaxNumAclConnections()> channels;
   for (size_t i = 0; i < ProxyHost::GetMaxNumAclConnections(); ++i) {
-    channels.push_back(
-        BuildCoc(proxy, CocParameters{.handle = ++connection_handle}));
+    uint16_t handle = ++connection_handle;
+    PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+        proxy, handle, emboss::StatusCode::SUCCESS));
+    channels.push_back(BuildCoc(proxy, CocParameters{.handle = handle}));
   }
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, connection_handle + 1, emboss::StatusCode::SUCCESS));
   EXPECT_EQ(
       BuildCocWithResult(
           proxy,
@@ -1546,11 +1804,15 @@ TEST_F(DisconnectionCompleteTest, DisconnectionErasesAclConnection) {
 
   PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, connection_handle++));
   // After erasing the last ACL connection, there should be space for a new one.
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, connection_handle, emboss::StatusCode::SUCCESS));
   PW_TEST_ASSERT_OK_AND_ASSIGN(
       L2capCoc channel,
       BuildCocWithResult(proxy, CocParameters{.handle = connection_handle}));
   // Confirm signaling channels are functional.
   PW_TEST_EXPECT_OK(channel.SendAdditionalRxCredits(3));
+  RunDispatcher();
+
   EXPECT_EQ(sends_called, 1);
   channels.clear();
 }
@@ -1568,10 +1830,18 @@ TEST_F(DestructionTest, CanDestructWhenPacketsQueuedInSignalingChannel) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle2, emboss::StatusCode::SUCCESS));
 
-  L2capCoc channel = BuildCoc(proxy, CocParameters{.handle = 0x111});
-  L2capCoc channel2 = BuildCoc(proxy, CocParameters{.handle = 0x222});
+  L2capCoc channel =
+      BuildCoc(proxy, CocParameters{.handle = kConnectionHandle});
+  L2capCoc channel2 =
+      BuildCoc(proxy, CocParameters{.handle = kConnectionHandle2});
 
   PW_TEST_EXPECT_OK(channel.SendAdditionalRxCredits(1));
 }
@@ -1583,11 +1853,9 @@ class ResetTest : public ProxyHostTest {};
 TEST_F(ResetTest, ResetClearsActiveConnections) {
   struct {
     int sends_called = 0;
-    const uint16_t connection_handle = 0x123;
   } host_capture;
   struct {
     int sends_called = 0;
-    const uint16_t connection_handle = 0x123;
   } controller_capture;
 
   pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
@@ -1613,7 +1881,7 @@ TEST_F(ResetTest, ResetClearsActiveConnections) {
 
         // Should be unchanged.
         EXPECT_EQ(view.nocp_data()[0].connection_handle().Read(),
-                  host_capture.connection_handle);
+                  kConnectionHandle);
         EXPECT_EQ(view.nocp_data()[0].num_completed_packets().Read(), 1);
       });
   pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
@@ -1624,16 +1892,22 @@ TEST_F(ResetTest, ResetClearsActiveConnections) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 2));
-  EXPECT_EQ(host_capture.sends_called, 1);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(host_capture.sends_called, 2);
 
   std::array<uint8_t, 1> attribute_value = {0};
 
   {
-    GattNotifyChannel channel = BuildGattNotifyChannel(
-        proxy, {.handle = controller_capture.connection_handle});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+    GattNotifyChannel channel =
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(controller_capture.sends_called, 1);
   }
 
@@ -1646,23 +1920,27 @@ TEST_F(ResetTest, ResetClearsActiveConnections) {
 
   // Re-initialize AclDataChannel with 2 credits.
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 2));
-  EXPECT_EQ(host_capture.sends_called, 2);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle2, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(host_capture.sends_called, 4);
 
   {
     // Send ACL on random handle to expend one credit.
-    GattNotifyChannel channel = BuildGattNotifyChannel(proxy, {});
-    EXPECT_TRUE(channel.Write(MultiBufFromArray(attribute_value)).status.ok());
+    GattNotifyChannel channel =
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle2});
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(controller_capture.sends_called, 2);
   }
 
   // This should have no effect, as the reset has cleared our active connection
   // on this handle.
-  PW_TEST_EXPECT_OK(SendNumberOfCompletedPackets(
-      proxy,
-      FlatMap<uint16_t, uint16_t, 1>({{{host_capture.connection_handle, 1}}})));
+  PW_TEST_EXPECT_OK(
+      SendNumberOfCompletedPackets(proxy, {{kConnectionHandle, 1}}));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 1);
   // NOCP has credits remaining so will be passed on to host.
-  EXPECT_EQ(host_capture.sends_called, 3);
+  EXPECT_EQ(host_capture.sends_called, 5);
 }
 
 TEST_F(ResetTest, ProxyHandlesMultipleResets) {
@@ -1678,7 +1956,9 @@ TEST_F(ResetTest, ProxyHandlesMultipleResets) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
 
   proxy.Reset();
@@ -1689,10 +1969,14 @@ TEST_F(ResetTest, ProxyHandlesMultipleResets) {
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
   EXPECT_TRUE(proxy.HasSendLeAclCapability());
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
   {
-    GattNotifyChannel channel = BuildGattNotifyChannel(proxy, {});
-    EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value)).status,
-              PW_STATUS_OK);
+    GattNotifyChannel channel =
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
   }
   EXPECT_EQ(sends_called, 1);
 
@@ -1702,10 +1986,14 @@ TEST_F(ResetTest, ProxyHandlesMultipleResets) {
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 0);
   EXPECT_TRUE(proxy.HasSendLeAclCapability());
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
   {
-    GattNotifyChannel channel = BuildGattNotifyChannel(proxy, {});
-    EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value)).status,
-              PW_STATUS_OK);
+    GattNotifyChannel channel =
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
   }
   EXPECT_EQ(sends_called, 2);
 }
@@ -1713,11 +2001,9 @@ TEST_F(ResetTest, ProxyHandlesMultipleResets) {
 TEST_F(ResetTest, HandleHciReset) {
   struct {
     int sends_called = 0;
-    const uint16_t connection_handle = 0x123;
   } host_capture;
   struct {
     int sends_called = 0;
-    const uint16_t connection_handle = 0x123;
   } controller_capture;
 
   pw::Function<void(H4PacketWithHci&&)> send_to_host_fn(
@@ -1730,16 +2016,21 @@ TEST_F(ResetTest, HandleHciReset) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/2,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 2));
-  EXPECT_EQ(host_capture.sends_called, 1);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(host_capture.sends_called, 2);
 
   // Use 1 credit.
   std::array<uint8_t, 1> attribute_value = {0};
-  GattNotifyChannel channel = BuildGattNotifyChannel(
-      proxy, {.handle = controller_capture.connection_handle});
-  EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value)).status,
-            PW_STATUS_OK);
+  GattNotifyChannel channel =
+      BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+  multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+  PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+  RunDispatcher();
   EXPECT_EQ(controller_capture.sends_called, 1);
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 1);
 
@@ -1758,7 +2049,7 @@ TEST_F(ResetTest, HandleHciReset) {
 
   // Send new buffer response which shouldn't crash.
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 2));
-  EXPECT_EQ(host_capture.sends_called, 2);
+  EXPECT_EQ(host_capture.sends_called, 3);
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), 2);
 }
 
@@ -1767,18 +2058,12 @@ TEST_F(ResetTest, HandleHciReset) {
 class MultiSendTest : public ProxyHostTest {};
 
 TEST_F(MultiSendTest, CanOccupyAllThenReuseEachBuffer) {
-  constexpr size_t kAclBuffersSize =
-      ProxyHost::GetNumSimultaneousAclSendsSupported();
-  // Total number of expected sends for this test.
-  constexpr size_t kExpectedSendCount = (2 * kAclBuffersSize) + 1;
-  // We allocate some extra slots in case there is a bug (which will be caught
-  // by the test EXPECTs).
-  constexpr size_t kMaxSendCount = kExpectedSendCount + 5;
+  constexpr uint8_t kAclCredits = 20;
   struct {
     size_t sends_called = 0;
     // These are packets that have been sent towards controller, but not
     // released yet by container.
-    pw::Vector<H4PacketWithH4, kMaxSendCount> in_flight_packets{};
+    pw::Vector<H4PacketWithH4, 50> in_flight_packets{};
   } capture;
 
   pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
@@ -1790,97 +2075,75 @@ TEST_F(MultiSendTest, CanOccupyAllThenReuseEachBuffer) {
         capture.in_flight_packets.push_back(std::move(packet));
       });
 
+  allocator::test::AllocatorForTest<4096> allocator;
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
-                              /*le_acl_credits_to_reserve=*/kMaxSendCount,
-                              /*br_edr_acl_credits_to_reserve=*/0);
-  PW_TEST_EXPECT_OK(
-      SendLeReadBufferResponseFromController(proxy, kMaxSendCount));
+                              /*le_acl_credits_to_reserve=*/kAclCredits,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              &allocator);
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, kAclCredits));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
-  GattNotifyChannel channel = BuildGattNotifyChannel(proxy, {});
+  std::optional<GattNotifyChannel> channel =
+      BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
 
-  std::array<uint8_t, 1> attribute_value = {0xF};
+  std::array<uint8_t, 240> attribute_value = {};
 
-  // Occupy all H4 buffers.
-  for (size_t sent = 1; sent <= kAclBuffersSize; ++sent) {
-    EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value)).status,
-              PW_STATUS_OK);
-    // Each write is sent towards controller
-    EXPECT_EQ(capture.sends_called, sent);
-    EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), kMaxSendCount - sent);
-    // Container holds on to each H4 buffer.
-    EXPECT_EQ(capture.in_flight_packets.size(), sent);
-  }
+  // Occupy all H4 buffers and queue 1 packet.
+  size_t num_writes_0 = 0;
+  do {
+    auto mbuf_result = multibuf::FromSpan(
+        allocator, as_writable_bytes(span(attribute_value)), [](ByteSpan) {});
+    ASSERT_TRUE(mbuf_result.has_value());
+    multibuf::MultiBuf mbuf = std::move(*mbuf_result);
+    PW_TEST_EXPECT_OK(channel->Write(std::move(mbuf)).status);
+    RunDispatcher();
+    ++num_writes_0;
+  } while (capture.sends_called == num_writes_0);
+  // The final write should be queued and not sent.
+  EXPECT_EQ(capture.sends_called, num_writes_0 - 1);
 
-  // This was already verified in last iteration of loop above, but we EXPECT
-  // again to provide reader context for EXPECTs after the following Write.
-  EXPECT_EQ(capture.sends_called, kAclBuffersSize);
-  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), kMaxSendCount - kAclBuffersSize);
-  EXPECT_EQ(capture.in_flight_packets.size(), kAclBuffersSize);
-
-  // At this point all H4 buffers are in use. We can still write to channel, but
-  // those payloads will queue in the channel until H4 packets are freed.
-  PW_TEST_EXPECT_OK(channel.Write(MultiBufFromArray(attribute_value)).status);
-
-  // No send (since H4 buffers are all in use).
-  EXPECT_EQ(capture.sends_called, kAclBuffersSize);
-  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), kMaxSendCount - kAclBuffersSize);
-  // H4 buffers still all in use.
-  EXPECT_EQ(capture.in_flight_packets.size(), kAclBuffersSize);
-
-  // This simulates the container/controller releasing an H4 buffer. That
-  // should result in another send to controller.
-  {
-    // We move the H4 packet out of the container so we can dtor it separately
-    // from the container's pop_back. The dtor of the H4 packet will trigger a
-    // push_back on the same container in this test's send_to_controller_fn
-    // lambda. We don't want that to happen nested inside a container pop_back
-    // as some containers (including pw::Vector and std::vector) don't handle
-    // nested modifications well.
-    H4PacketWithH4 last_packet = std::move(capture.in_flight_packets.back());
-  }
-  // At this point the second to last in_flight_packets is the one we moved
-  // from. So erase that entry.
-  capture.in_flight_packets.erase(
-      std::prev(capture.in_flight_packets.end(), 2));
-
-  // Send of queued payload.
-  EXPECT_EQ(capture.sends_called, kAclBuffersSize + 1);
-  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(),
-            kMaxSendCount - kAclBuffersSize - 1);
-  // We freed a H4 buffer, but then sending the queued payload used it.
-  EXPECT_EQ(capture.in_flight_packets.size(), kAclBuffersSize);
+  // Release an H4 buffer, which should result in the queued packet being sent.
+  // Move the packet first to avoid a push_back to in_flight_packets during a
+  // pop_back.
+  std::optional<H4PacketWithH4> last_packet =
+      std::move(capture.in_flight_packets.back());
+  capture.in_flight_packets.pop_back();
+  last_packet.reset();
+  RunDispatcher();
+  EXPECT_EQ(capture.sends_called, num_writes_0);
 
   // Free up remaining slots.
   capture.in_flight_packets.clear();
+
   // There should have been no more sends since there were no payloads queued.
-  EXPECT_EQ(capture.sends_called, kAclBuffersSize + 1);
-  EXPECT_EQ(proxy.GetNumFreeLeAclPackets(),
-            kMaxSendCount - kAclBuffersSize - 1);
-  // And of course in flight packets are cleared (which indicates mean all H4
-  // buffers are free for use).
-  EXPECT_EQ(capture.in_flight_packets.size(), 0u);
+  EXPECT_EQ(capture.sends_called, num_writes_0);
 
   // Confirm we can now reoccupy each H4 buffer slot.
-  for (size_t sent = 1; sent <= kAclBuffersSize; ++sent) {
-    EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value)).status,
-              PW_STATUS_OK);
-    // Each write is sent towards controller
-    EXPECT_EQ(capture.sends_called, kAclBuffersSize + 1 + sent);
-    EXPECT_EQ(proxy.GetNumFreeLeAclPackets(),
-              kMaxSendCount - kAclBuffersSize - 1 - sent);
-    // Container holds on to each H4 buffer.
-    EXPECT_EQ(capture.in_flight_packets.size(), sent);
-  }
+  size_t num_writes_1 = 0;
+  capture.sends_called = 0;
+  do {
+    auto mbuf_result = multibuf::FromSpan(
+        allocator, as_writable_bytes(span(attribute_value)), [](ByteSpan) {});
+    ASSERT_TRUE(mbuf_result.has_value());
+    multibuf::MultiBuf mbuf = std::move(*mbuf_result);
+    PW_TEST_EXPECT_OK(channel->Write(std::move(mbuf)).status);
+    RunDispatcher();
+    ++num_writes_1;
+  } while (capture.sends_called == num_writes_1);
+  EXPECT_EQ(num_writes_0, num_writes_1);
+  // The final write should be queued and not sent.
+  EXPECT_EQ(capture.sends_called, num_writes_1 - 1);
 
-  // If captured packets are not reset here, they may destruct after the proxy
-  // and lead to a crash when trying to lock the proxy's destructed mutex.
+  // Free all packets before destroying ProxyHost to avoid UAF.
+  channel.reset();
   capture.in_flight_packets.clear();
 }
 
 TEST_F(MultiSendTest, CanRepeatedlyReuseOneBuffer) {
-  constexpr size_t kAclBuffersSize =
-      ProxyHost::GetNumSimultaneousAclSendsSupported();
+  constexpr size_t kAclBuffersSize = 10;
   struct {
     size_t sends_called = 0;
     // These are packets that have been sent towards controller, but not
@@ -1903,18 +2166,24 @@ TEST_F(MultiSendTest, CanRepeatedlyReuseOneBuffer) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/kTotalAclCredits,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(
       SendLeReadBufferResponseFromController(proxy, kTotalAclCredits));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
-  GattNotifyChannel channel = BuildGattNotifyChannel(proxy, {});
+  GattNotifyChannel channel =
+      BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
 
   std::array<uint8_t, 1> attribute_value = {0xF};
 
   // Occupy all H4 buffers.
   for (size_t sent = 1; sent <= kAclBuffersSize; ++sent) {
-    EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value)).status,
-              PW_STATUS_OK);
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     // Each write is sent towards controller
     EXPECT_EQ(capture.sends_called, sent);
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), kTotalAclCredits - sent);
@@ -1939,8 +2208,10 @@ TEST_F(MultiSendTest, CanRepeatedlyReuseOneBuffer) {
     // buffer slot).
     EXPECT_EQ(capture.in_flight_packets.size(), kAclBuffersSize - 1);
 
-    EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value)).status,
-              PW_STATUS_OK);
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
+
     // Send happened using that one free H4 buffer slot.
     EXPECT_EQ(capture.sends_called, kAclBuffersSize + sent);
     EXPECT_EQ(proxy.GetNumFreeLeAclPackets(),
@@ -1968,10 +2239,13 @@ TEST_F(MultiSendTest, CanSendOverManyDifferentConnections) {
         ++capture.sends_called;
       });
 
+  pw::allocator::test::AllocatorForTest<32768> allocator;
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               ProxyHost::GetMaxNumAclConnections(),
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              &allocator);
+  StartDispatcherOnCurrentThread(proxy);
 
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(
       proxy, ProxyHost::GetMaxNumAclConnections()));
@@ -1980,10 +2254,13 @@ TEST_F(MultiSendTest, CanSendOverManyDifferentConnections) {
        send++) {
     // Use current send count as the connection handle.
     uint16_t conn_handle = send;
+    PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+        proxy, conn_handle, emboss::StatusCode::SUCCESS));
     GattNotifyChannel channel =
         BuildGattNotifyChannel(proxy, {.handle = conn_handle});
-    EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value)).status,
-              PW_STATUS_OK);
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
     EXPECT_EQ(capture.sends_called, send);
   }
 }
@@ -1996,10 +2273,13 @@ TEST_F(MultiSendTest, AttemptToCreateOverMaxConnectionsFails) {
   pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
       []([[maybe_unused]] H4PacketWithH4&& packet) {});
 
+  pw::allocator::test::AllocatorForTest<34000> allocator;
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/kSends,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              &allocator);
+  StartDispatcherOnCurrentThread(proxy);
 
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, kSends));
 
@@ -2009,11 +2289,15 @@ TEST_F(MultiSendTest, AttemptToCreateOverMaxConnectionsFails) {
        send++) {
     // Use current send count as the connection handle.
     uint16_t conn_handle = send;
+    PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+        proxy, conn_handle, emboss::StatusCode::SUCCESS));
     GattNotifyChannel channel =
         BuildGattNotifyChannel(proxy, {.handle = conn_handle});
     channels.push_back(std::move(channel));
   }
 
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, /*handle=*/kSends, emboss::StatusCode::SUCCESS));
   // Last one should fail
   EXPECT_EQ(
       BuildGattNotifyChannelWithResult(proxy, {.handle = kSends}).status(),
@@ -2075,12 +2359,17 @@ TEST_F(BasicL2capChannelTest, BasicWrite) {
         }
       });
 
+  auto* allocator = GetProxyHostAllocator();
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              allocator);
+  StartDispatcherOnCurrentThread(proxy);
   // Allow proxy to reserve 1 LE credit.
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.handle, emboss::StatusCode::SUCCESS));
 
   BasicL2capChannel channel =
       BuildBasicL2capChannel(proxy,
@@ -2089,8 +2378,12 @@ TEST_F(BasicL2capChannelTest, BasicWrite) {
                               .remote_cid = capture.channel_id,
                               .transport = AclTransportType::kLe});
 
-  PW_TEST_EXPECT_OK(
-      channel.Write(MultiBufFromSpan(pw::span(capture.payload))).status);
+  auto mbuf_result = multibuf::FromSpan(
+      *allocator, as_writable_bytes(span(capture.payload)), [](ByteSpan) {});
+  ASSERT_TRUE(mbuf_result.has_value());
+  multibuf::MultiBuf mbuf = std::move(*mbuf_result);
+  PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+  RunDispatcher();
   EXPECT_EQ(capture.sends_called, 1);
 }
 
@@ -2100,28 +2393,39 @@ TEST_F(BasicL2capChannelTest, ErrorOnWriteTooLarge) {
   pw::Function<void(H4PacketWithH4 && packet)>&& send_to_controller_fn(
       [](H4PacketWithH4&&) { FAIL(); });
 
+  auto* allocator = GetProxyHostAllocator();
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              allocator);
+  StartDispatcherOnCurrentThread(proxy);
   // Allow proxy to reserve 1 credit.
-  PW_TEST_EXPECT_OK(SendReadBufferResponseFromController(proxy, 1));
+  const uint16_t kAclDataPacketLength = 100;
+  PW_TEST_EXPECT_OK(SendReadBufferResponseFromController(
+      proxy, /*num_credits_to_reserve=*/1, kAclDataPacketLength));
+  PW_TEST_ASSERT_OK(SendConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   std::array<uint8_t,
-             ProxyHost::GetMaxAclSendSize() -
-                 emboss::AclDataFrameHeader::IntrinsicSizeInBytes() -
+             kAclDataPacketLength -
                  emboss::BasicL2capHeader::IntrinsicSizeInBytes() + 1>
-      hci_arr;
+      one_byte_too_big_sdu;
 
   BasicL2capChannel channel =
       BuildBasicL2capChannel(proxy,
-                             {.handle = 0x123,
+                             {.handle = kConnectionHandle,
                               .local_cid = 0x123,
                               .remote_cid = 0x123,
-                              .transport = AclTransportType::kLe});
+                              .transport = AclTransportType::kBrEdr});
 
-  EXPECT_EQ(channel.Write(MultiBufFromSpan(pw::span(hci_arr))).status,
-            PW_STATUS_INVALID_ARGUMENT);
+  auto mbuf_result = multibuf::FromSpan(
+      *allocator, as_writable_bytes(span(one_byte_too_big_sdu)), [](ByteSpan) {
+      });
+  ASSERT_TRUE(mbuf_result.has_value());
+  multibuf::MultiBuf mbuf = std::move(*mbuf_result);
+  EXPECT_EQ(channel.Write(std::move(mbuf)).status, Status::InvalidArgument());
+  RunDispatcher();
 }
 
 TEST_F(BasicL2capChannelTest, CannotCreateChannelWithInvalidArgs) {
@@ -2133,10 +2437,11 @@ TEST_F(BasicL2capChannelTest, CannotCreateChannelWithInvalidArgs) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   // Connection handle too large by 1.
-
   Result<BasicL2capChannel> channel =
       BuildBasicL2capChannelWithResult(proxy,
                                        {.handle = 0x0FFF,
@@ -2145,11 +2450,14 @@ TEST_F(BasicL2capChannelTest, CannotCreateChannelWithInvalidArgs) {
                                         .transport = AclTransportType::kLe});
   EXPECT_EQ(channel.status(), Status::InvalidArgument());
 
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+
   // Local CID invalid (0).
   channel =
       BuildBasicL2capChannelWithResult(proxy,
                                        BasicL2capParameters{
-                                           .handle = 0x123,
+                                           .handle = kConnectionHandle,
                                            .local_cid = 0,
                                            .remote_cid = 0x123,
                                            .transport = AclTransportType::kLe,
@@ -2165,15 +2473,23 @@ TEST_F(BasicL2capChannelTest, BasicRead) {
   } capture;
 
   pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
-      [&capture](H4PacketWithHci&&) { ++capture.to_host_called; });
+      [&capture](H4PacketWithHci&& packet) {
+        if (packet.GetH4Type() == emboss::H4PacketType::ACL_DATA) {
+          ++capture.to_host_called;
+        }
+      });
   pw::Function<void(H4PacketWithH4 && packet)>&& send_to_controller_fn(
       [](H4PacketWithH4&&) {});
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
-
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   uint16_t handle = 334;
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, handle, emboss::StatusCode::SUCCESS));
+
   uint16_t local_cid = 443;
   BasicL2capChannel channel = BuildBasicL2capChannel(
       proxy,
@@ -2185,13 +2501,13 @@ TEST_F(BasicL2capChannelTest, BasicRead) {
           .payload_from_controller_fn =
               [&capture](multibuf::MultiBuf&& buffer) {
                 ++capture.sends_called;
-                std::optional<pw::ByteSpan> payload = buffer.ContiguousSpan();
+                PW_ASSERT(!buffer.empty());
+                ConstByteSpan payload = *buffer.ConstChunks().begin();
                 ConstByteSpan expected_bytes =
                     as_bytes(span(capture.expected_payload.data(),
                                   capture.expected_payload.size()));
-                EXPECT_TRUE(payload.has_value());
-                EXPECT_TRUE(std::equal(payload->begin(),
-                                       payload->end(),
+                EXPECT_TRUE(std::equal(payload.begin(),
+                                       payload.end(),
                                        expected_bytes.begin(),
                                        expected_bytes.end()));
                 return std::nullopt;
@@ -2245,6 +2561,9 @@ TEST_F(BasicL2capChannelTest, BasicForward) {
 
   pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
       [&capture](H4PacketWithHci&& packet) {
+        if (packet.GetH4Type() != emboss::H4PacketType::ACL_DATA) {
+          return;
+        }
         ++capture.to_host_called;
         EXPECT_TRUE(std::equal(packet.GetHciSpan().begin(),
                                packet.GetHciSpan().end(),
@@ -2256,24 +2575,28 @@ TEST_F(BasicL2capChannelTest, BasicForward) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
-
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   uint16_t handle = 334;
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, handle, emboss::StatusCode::SUCCESS));
+
   uint16_t local_cid = 443;
-  BasicL2capChannel channel =
-      BuildBasicL2capChannel(proxy,
-                             BasicL2capParameters{
-                                 .handle = handle,
-                                 .local_cid = local_cid,
-                                 .remote_cid = 0x123,
-                                 .transport = AclTransportType::kLe,
-                                 .payload_from_controller_fn =
-                                     [&capture](multibuf::MultiBuf&& buffer) {
-                                       ++capture.sends_called;
-                                       // Forward to host.
-                                       return std::move(buffer);
-                                     },
-                             });
+  BasicL2capChannel channel = BuildBasicL2capChannel(
+      proxy,
+      BasicL2capParameters{
+          .handle = handle,
+          .local_cid = local_cid,
+          .remote_cid = 0x123,
+          .transport = AclTransportType::kLe,
+          .payload_from_controller_fn =
+              [&capture](multibuf::MultiBuf&& buffer) {
+                ++capture.sends_called;
+                // Forward to host.
+                return multibuf::MultiBuf(std::move(buffer));
+              },
+      });
 
   Result<emboss::AclDataFrameWriter> acl =
       MakeEmbossWriter<emboss::AclDataFrameWriter>(capture.hci_arr);
@@ -2328,23 +2651,27 @@ TEST_F(BasicL2capChannelTest, ReadPacketToController) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   uint16_t handle = 0x334;
+  PW_TEST_ASSERT_OK(
+      SendConnectionCompleteEvent(proxy, handle, emboss::StatusCode::SUCCESS));
   uint16_t local_cid = 0x443;
   uint16_t remote_cid = 0x123;
-  BasicL2capChannel channel =
-      BuildBasicL2capChannel(proxy,
-                             BasicL2capParameters{
-                                 .handle = handle,
-                                 .local_cid = local_cid,
-                                 .remote_cid = remote_cid,
-                                 .transport = AclTransportType::kBrEdr,
-                                 .payload_from_host_fn =
-                                     [&capture](multibuf::MultiBuf&& buffer) {
-                                       ++capture.sends_called;
-                                       return std::move(buffer);
-                                     },
-                             });
+  BasicL2capChannel channel = BuildBasicL2capChannel(
+      proxy,
+      BasicL2capParameters{
+          .handle = handle,
+          .local_cid = local_cid,
+          .remote_cid = remote_cid,
+          .transport = AclTransportType::kBrEdr,
+          .payload_from_host_fn =
+              [&capture](multibuf::MultiBuf&& buffer) {
+                ++capture.sends_called;
+                return multibuf::MultiBuf(std::move(buffer));
+              },
+      });
 
   Result<emboss::AclDataFrameWriter> acl =
       MakeEmbossWriter<emboss::AclDataFrameWriter>(capture.hci_arr);
@@ -2374,6 +2701,346 @@ TEST_F(BasicL2capChannelTest, ReadPacketToController) {
   EXPECT_EQ(capture.sends_called, 1);
 }
 
+TEST_F(BasicL2capChannelTest, BasicModifyForwardToHost) {
+  struct {
+    int from_controller_called = 0;
+    int to_host_called = 0;
+    std::array<uint8_t, 3> expected_payload_to_host = {0xAB, 0xCD, 0xEF};
+    std::array<uint8_t, 3> payload_from_controller = {0xDE, 0xAD, 0xBE};
+    std::array<uint8_t,
+               emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                   emboss::BasicL2capHeader::IntrinsicSizeInBytes() + 3>
+        hci_arr{};
+  } capture;
+
+  H4PacketWithHci h4_packet{emboss::H4PacketType::ACL_DATA, capture.hci_arr};
+
+  pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
+      [&capture](H4PacketWithHci&& packet) {
+        if (packet.GetH4Type() != emboss::H4PacketType::ACL_DATA) {
+          return;
+        }
+        ++capture.to_host_called;
+        auto offset = emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                      emboss::BasicL2capHeader::IntrinsicSizeInBytes();
+        EXPECT_TRUE(std::equal(packet.GetHciSpan().begin() + offset,
+                               packet.GetHciSpan().end(),
+                               capture.expected_payload_to_host.begin(),
+                               capture.expected_payload_to_host.end()));
+      });
+  pw::Function<void(H4PacketWithH4 && packet)>&& send_to_controller_fn(
+      [](H4PacketWithH4&&) {});
+  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
+                              std::move(send_to_controller_fn),
+                              /*le_acl_credits_to_reserve=*/0,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  uint16_t handle = 334;
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, handle, emboss::StatusCode::SUCCESS));
+
+  uint16_t local_cid = 443;
+  BasicL2capChannel channel = BuildBasicL2capChannel(
+      proxy,
+      BasicL2capParameters{
+          .handle = handle,
+          .local_cid = local_cid,
+          .remote_cid = 0x123,
+          .transport = AclTransportType::kLe,
+          .payload_from_controller_fn =
+              [&capture](multibuf::MultiBuf&& buffer) {
+                ++capture.from_controller_called;
+                PW_ASSERT(!buffer.empty());
+                // Forward to host.
+                ByteSpan payload = buffer.ContiguousSpan().value();
+                ConstByteSpan modified_bytes =
+                    as_bytes(span(capture.expected_payload_to_host.data(),
+                                  capture.expected_payload_to_host.size()));
+
+                std::copy(modified_bytes.begin(),
+                          modified_bytes.end(),
+                          payload.begin());
+                return multibuf::MultiBuf(std::move(buffer));
+              },
+      });
+
+  Result<emboss::AclDataFrameWriter> acl =
+      MakeEmbossWriter<emboss::AclDataFrameWriter>(capture.hci_arr);
+  acl->header().handle().Write(handle);
+  acl->data_total_length().Write(
+      emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+      capture.payload_from_controller.size());
+
+  emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+      acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+  bframe.pdu_length().Write(capture.payload_from_controller.size());
+  bframe.channel_id().Write(local_cid);
+  std::copy(capture.payload_from_controller.begin(),
+            capture.payload_from_controller.end(),
+            capture.hci_arr.begin() +
+                emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                emboss::BasicL2capHeader::IntrinsicSizeInBytes());
+
+  // Send ACL data packet destined for the CoC we registered.
+  proxy.HandleH4HciFromController(std::move(h4_packet));
+  EXPECT_EQ(capture.from_controller_called, 1);
+  EXPECT_EQ(capture.to_host_called, 1);
+}
+
+TEST_F(BasicL2capChannelTest, BasicModifyForwardToController) {
+  struct {
+    int from_host_called = 0;
+    int to_controller_called = 0;
+    std::array<uint8_t, 3> expected_payload_to_controller = {0xAB, 0xCD, 0xEF};
+    std::array<uint8_t, 3> payload_from_host = {0xDE, 0xAD, 0xBE};
+    std::array<uint8_t,
+               emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                   emboss::BasicL2capHeader::IntrinsicSizeInBytes() + 3>
+        hci_arr{};
+  } capture;
+
+  std::array<uint8_t, sizeof(emboss::H4PacketType) + capture.hci_arr.size()>
+      h4_arr;
+  h4_arr[0] = cpp23::to_underlying(emboss::H4PacketType::ACL_DATA);
+  H4PacketWithH4 h4_packet{h4_arr};
+
+  pw::Function<void(H4PacketWithH4 && packet)>&& send_to_controller_fn(
+      [&capture](H4PacketWithH4&& packet) {
+        if (packet.GetH4Type() != emboss::H4PacketType::ACL_DATA) {
+          return;
+        }
+        ++capture.to_controller_called;
+        auto offset = emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                      emboss::BasicL2capHeader::IntrinsicSizeInBytes();
+        EXPECT_TRUE(std::equal(packet.GetHciSpan().begin() + offset,
+                               packet.GetHciSpan().end(),
+                               capture.expected_payload_to_controller.begin(),
+                               capture.expected_payload_to_controller.end()));
+      });
+  pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
+      [](H4PacketWithHci&&) {});
+  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
+                              std::move(send_to_controller_fn),
+                              /*le_acl_credits_to_reserve=*/0,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  uint16_t handle = 334;
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, handle, emboss::StatusCode::SUCCESS));
+
+  uint16_t local_cid = 443;
+  uint16_t remote_cid = 0x123;
+
+  BasicL2capChannel channel = BuildBasicL2capChannel(
+      proxy,
+      BasicL2capParameters{
+          .handle = handle,
+          .local_cid = local_cid,
+          .remote_cid = 0x123,
+          .transport = AclTransportType::kLe,
+          .payload_from_host_fn =
+              [&capture](multibuf::MultiBuf&& buffer) {
+                ++capture.from_host_called;
+                PW_ASSERT(!buffer.empty());
+                // Forward to host.
+                ByteSpan payload = buffer.ContiguousSpan().value();
+                ConstByteSpan modified_bytes = as_bytes(
+                    span(capture.expected_payload_to_controller.data(),
+                         capture.expected_payload_to_controller.size()));
+
+                std::copy(modified_bytes.begin(),
+                          modified_bytes.end(),
+                          payload.begin());
+                return multibuf::MultiBuf(std::move(buffer));
+              },
+      });
+
+  Result<emboss::AclDataFrameWriter> acl =
+      MakeEmbossWriter<emboss::AclDataFrameWriter>(capture.hci_arr);
+  acl->header().handle().Write(handle);
+  acl->data_total_length().Write(
+      emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+      capture.payload_from_host.size());
+
+  emboss::BasicL2capHeaderWriter l2cap_header =
+      emboss::MakeBasicL2capHeaderView(
+          acl->payload().BackingStorage().data(),
+          acl->payload().BackingStorage().SizeInBytes());
+  l2cap_header.pdu_length().Write(capture.payload_from_host.size());
+  l2cap_header.channel_id().Write(remote_cid);
+
+  std::copy(capture.payload_from_host.begin(),
+            capture.payload_from_host.end(),
+            capture.hci_arr.begin() +
+                emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                emboss::BasicL2capHeader::IntrinsicSizeInBytes());
+
+  std::copy(capture.hci_arr.begin(), capture.hci_arr.end(), h4_arr.begin() + 1);
+  proxy.HandleH4HciFromHost(std::move(h4_packet));
+
+  EXPECT_EQ(capture.from_host_called, 1);
+  EXPECT_EQ(capture.to_controller_called, 1);
+}
+
+// TODO: https://pwbug.dev/365161669 - Disable test at build-level once
+// joinability is a build-system constraint.
+#if PW_THREAD_JOINING_ENABLED
+// Have multiple threads write to a BasicL2cap channel. Verify all resulting ACL
+// packets are sent towards controller in the correct order per channel.
+// This test be run repetitively with googletest by using:
+// clang-format off
+// bazelisk --config=googletest //pw_bluetooth_proxy:pw_bluetooth_proxy_test --
+//   --gtest_filter=BasicL2capChannelTest.MultithreadedWrite --gtest_repeat=1000
+// clang-format on
+TEST_F(BasicL2capChannelTest, MultithreadedWrite) {
+  constexpr unsigned int kNumThreads = 40;
+  constexpr unsigned int kPacketsPerThread =
+      L2capChannel::QueueCapacity() - NumBufferedPayloads();
+
+  constexpr uint16_t kBaseLocalCid = 0xb000;   // 176
+  constexpr uint16_t kBaseRemoteCid = 0xc000;  // 192
+  constexpr uint16_t kPayloadSize = 10;
+
+  struct {
+    const uint16_t kExpectedPduLength = kPayloadSize;
+    const uint16_t kTestHandle = 0xaa;  // 170
+    const uint16_t kExpectedAclDataTotalLength =
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() + kExpectedPduLength;
+    sync::Mutex sends_by_channel_mutex;
+    std::array<unsigned int, kNumThreads> sends_by_channel
+        PW_GUARDED_BY(sends_by_channel_mutex){};
+  } capture;
+
+  pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
+      []([[maybe_unused]] H4PacketWithHci&& packet) {});
+  pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
+      [&capture](H4PacketWithH4&& packet) {
+        EXPECT_EQ(packet.GetH4Type(), emboss::H4PacketType::ACL_DATA);
+        EXPECT_EQ(packet.GetHciSpan().size(),
+                  static_cast<unsigned long>(
+                      emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                      capture.kExpectedAclDataTotalLength));
+
+        PW_TEST_ASSERT_OK_AND_ASSIGN(
+            auto acl,
+            MakeEmbossView<emboss::AclDataFrameView>(packet.GetHciSpan()));
+        EXPECT_EQ(acl.header().handle().Read(), capture.kTestHandle);
+        EXPECT_EQ(acl.header().packet_boundary_flag().Read(),
+                  emboss::AclDataPacketBoundaryFlag::FIRST_NON_FLUSHABLE);
+        EXPECT_EQ(acl.header().broadcast_flag().Read(),
+                  emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+        EXPECT_EQ(acl.data_total_length().Read(),
+                  capture.kExpectedAclDataTotalLength);
+
+        PW_TEST_ASSERT_OK_AND_ASSIGN(
+            emboss::BFrameView bframe,
+            MakeEmbossView<emboss::BFrameView>(
+                acl.payload().BackingStorage().data(), acl.SizeInBytes()));
+
+        EXPECT_EQ(bframe.pdu_length().Read(), capture.kExpectedPduLength);
+
+        // Each channel's remote cid has the thread index as its LSB.
+        uint16_t current_remote_cid = bframe.channel_id().Read();
+        unsigned int current_thread_id = current_remote_cid & ~kBaseRemoteCid;
+        {
+          std::lock_guard lock(capture.sends_by_channel_mutex);
+
+          // Each payload byte should match the send count (to verify ordering).
+          for (size_t i = 0; i < kPayloadSize; ++i) {
+            EXPECT_EQ(bframe.payload()[i].Read(),
+                      capture.sends_by_channel[current_thread_id]);
+          }
+          capture.sends_by_channel[current_thread_id]++;
+        }
+      });
+
+  allocator::test::AllocatorForTest<65536> allocator;
+  // Use libc allocators so msan can detect use after frees.
+  std::array<std::byte, 200 * 1024> packet_buffer{};
+  pw::multibuf::SimpleAllocator multibuf_allocator{
+      /*data_area=*/packet_buffer,
+      /*metadata_alloc=*/allocator::GetLibCAllocator()};
+
+  ProxyHost proxy =
+      ProxyHost(std::move(send_to_host_fn),
+                std::move(send_to_controller_fn),
+                /*le_acl_credits_to_reserve=*/kNumThreads * kPacketsPerThread,
+                /*br_edr_acl_credits_to_reserve=*/0,
+                &allocator);
+
+  // If using async, start a dispatcher thread.
+  StartDispatcherOnNewThread(proxy);
+
+  PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(
+      proxy, kNumThreads * kPacketsPerThread));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, capture.kTestHandle, emboss::StatusCode::SUCCESS));
+
+  struct ThreadCapture {
+    BasicL2capChannel channel;
+    multibuf::MultiBufAllocator& packet_allocator;
+  };
+
+  pw::Vector<ThreadCapture, kNumThreads> captures;
+  pw::thread::test::TestThreadContext context;
+  pw::Vector<pw::Thread, kNumThreads> threads;
+
+  for (unsigned int i = 0; i < kNumThreads; ++i) {
+    uint16_t local_cid = static_cast<uint16_t>(kBaseLocalCid + i);
+    // Each channel's remote cid has the thread index as its LSB. That is
+    // used to track packet ordering per channel.
+    uint16_t remote_cid = static_cast<uint16_t>(kBaseRemoteCid + i);
+    // TODO: https://pwbug.dev/422222575 -  Move channel creation, close, and
+    // destruction inside each thread once we have proper channel lifecycle
+    // locking.
+    ThreadCapture thread_capture{
+        BuildBasicL2capChannel(
+            proxy,
+            BasicL2capParameters{.handle = capture.kTestHandle,
+                                 .local_cid = local_cid,
+                                 .remote_cid = remote_cid}),
+        multibuf_allocator,
+    };
+    captures.emplace_back(std::move(thread_capture));
+  }
+
+  for (unsigned int thread_numb = 0; thread_numb < kNumThreads; ++thread_numb) {
+    ThreadCapture& thread_capture = captures[thread_numb];
+    threads.emplace_back(context.options(), [&thread_capture]() {
+      for (unsigned int packet_numb = 0; packet_numb < kPacketsPerThread;
+           ++packet_numb) {
+        auto mbuf_result =
+            thread_capture.packet_allocator.AllocateContiguous(kPayloadSize);
+        ASSERT_TRUE(mbuf_result.has_value());
+        multibuf::MultiBuf mbuf_inst = std::move(*mbuf_result);
+        std::fill(mbuf_inst.begin(),
+                  mbuf_inst.end(),
+                  static_cast<std::byte>(packet_numb));
+        PW_TEST_EXPECT_OK(
+            thread_capture.channel.Write(std::move(mbuf_inst)).status);
+      }
+    });
+  }
+
+  // Ensure the writer threads complete, drop the channels, and ensure the
+  // dispatcher thread completes.
+  for (auto& t : threads) {
+    t.join();
+  }
+  captures.clear();
+  JoinDispatcherThread();
+
+  {
+    std::lock_guard lock(capture.sends_by_channel_mutex);
+    for (unsigned int i = 0; i < kNumThreads; ++i) {
+      EXPECT_EQ(capture.sends_by_channel[i], kPacketsPerThread);
+    }
+  }
+}
+#endif  // PW_THREAD_JOINING_ENABLED
+
 // ########## L2capSignalingTest
 
 class L2capSignalingTest : public ProxyHostTest {};
@@ -2391,22 +3058,30 @@ TEST_F(L2capSignalingTest, FlowControlCreditIndDrainsQueue) {
       ProxyHost(std::move(send_to_host_fn),
                 std::move(send_to_controller_fn),
                 /*le_acl_credits_to_reserve=*/L2capCoc::QueueCapacity(),
-                /*br_edr_acl_credits_to_reserve=*/0);
+                /*br_edr_acl_credits_to_reserve=*/0,
+                GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   PW_TEST_EXPECT_OK(
       SendLeReadBufferResponseFromController(proxy, L2capCoc::QueueCapacity()));
   EXPECT_EQ(proxy.GetNumFreeLeAclPackets(), L2capCoc::QueueCapacity());
 
-  uint16_t handle = 123;
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+
   uint16_t remote_cid = 456;
-  L2capCoc channel = BuildCoc(
-      proxy,
-      CocParameters{
-          .handle = handle, .remote_cid = remote_cid, .tx_credits = 0});
+  L2capCoc channel = BuildCoc(proxy,
+                              CocParameters{.handle = kConnectionHandle,
+                                            .remote_cid = remote_cid,
+                                            .tx_credits = 0});
 
   for (size_t i = 0; i < L2capCoc::QueueCapacity(); ++i) {
-    PW_TEST_EXPECT_OK(channel.Write(multibuf::MultiBuf{}).status);
+    multibuf::MultiBuf empty = MakeEmptyMultiBuf();
+    PW_TEST_EXPECT_OK(channel.Write(std::move(empty)).status);
+    RunDispatcher();
   }
-  EXPECT_EQ(channel.Write(multibuf::MultiBuf{}).status, Status::Unavailable());
+  multibuf::MultiBuf empty = MakeEmptyMultiBuf();
+  EXPECT_EQ(channel.Write(std::move(empty)).status, Status::Unavailable());
+  RunDispatcher();
   EXPECT_EQ(sends_called, 0u);
 
   constexpr size_t kL2capLength =
@@ -2421,7 +3096,7 @@ TEST_F(L2capSignalingTest, FlowControlCreditIndDrainsQueue) {
 
   Result<emboss::AclDataFrameWriter> acl =
       MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_arr);
-  acl->header().handle().Write(handle);
+  acl->header().handle().Write(kConnectionHandle);
   acl->data_total_length().Write(kL2capLength);
 
   emboss::CFrameWriter l2cap = emboss::MakeCFrameView(
@@ -2444,7 +3119,7 @@ TEST_F(L2capSignalingTest, FlowControlCreditIndDrainsQueue) {
   ind.credits().Write(L2capCoc::QueueCapacity());
 
   proxy.HandleH4HciFromController(std::move(flow_control_credit_ind));
-
+  RunDispatcher();
   EXPECT_EQ(sends_called, L2capCoc::QueueCapacity());
 }
 
@@ -2458,15 +3133,18 @@ TEST_F(L2capSignalingTest, ChannelClosedWithErrorIfCreditsExceeded) {
       ProxyHost(std::move(send_to_host_fn),
                 std::move(send_to_controller_fn),
                 /*le_acl_credits_to_reserve=*/L2capCoc::QueueCapacity(),
-                /*br_edr_acl_credits_to_reserve=*/0);
+                /*br_edr_acl_credits_to_reserve=*/0,
+                GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
-  uint16_t handle = 123;
   uint16_t remote_cid = 456;
   int events_received = 0;
   L2capCoc channel = BuildCoc(
       proxy,
       CocParameters{
-          .handle = handle,
+          .handle = kConnectionHandle,
           .remote_cid = remote_cid,
           // Initialize with max credit count.
           .tx_credits =
@@ -2488,7 +3166,7 @@ TEST_F(L2capSignalingTest, ChannelClosedWithErrorIfCreditsExceeded) {
 
   Result<emboss::AclDataFrameWriter> acl =
       MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_arr);
-  acl->header().handle().Write(handle);
+  acl->header().handle().Write(kConnectionHandle);
   acl->data_total_length().Write(kL2capLength);
 
   emboss::CFrameWriter l2cap =
@@ -2527,7 +3205,9 @@ TEST_F(L2capSignalingTest, SignalsArePassedOnToHost) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   EXPECT_EQ(forwards_to_host, 0);
 
@@ -2537,7 +3217,6 @@ TEST_F(L2capSignalingTest, SignalsArePassedOnToHost) {
 }
 
 TEST_F(L2capSignalingTest, SignalsArePassedOnToHostAfterAclDisconnect) {
-  uint16_t kConnHandle = 0x33;
   int sends_to_host = 0;
   int sends_to_controller = 0;
   pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
@@ -2548,36 +3227,44 @@ TEST_F(L2capSignalingTest, SignalsArePassedOnToHostAfterAclDisconnect) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   // Allow proxy to reserve 1 credit.
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
-  EXPECT_EQ(sends_to_host, 1);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(sends_to_host, 2);
 
-  // Send GATT Notify which should create ACL connection for kConnHandle.
   std::array<uint8_t, 1> attribute_value = {0};
   {
     GattNotifyChannel channel =
-        BuildGattNotifyChannel(proxy, {.handle = kConnHandle});
-    PW_TEST_EXPECT_OK(channel.Write(MultiBufFromArray(attribute_value)).status);
+        BuildGattNotifyChannel(proxy, {.handle = kConnectionHandle});
+    multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
   }
   EXPECT_EQ(sends_to_controller, 1);
 
   // Disconnect that connection.
-  PW_TEST_EXPECT_OK(
-      SendDisconnectionCompleteEvent(proxy, /*handle=*/kConnHandle));
-  EXPECT_EQ(sends_to_host, 2);
+  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kConnectionHandle));
+  EXPECT_EQ(sends_to_host, 3);
 
   // Send signal again using the same connection. Signal should be passed on
   // to host.
   PW_TEST_EXPECT_OK(SendL2capConnectionReq(
-      proxy, Direction::kFromController, /*handle=*/kConnHandle, 55, 56));
-  EXPECT_EQ(sends_to_host, 3);
+      proxy, Direction::kFromController, kConnectionHandle, 55, 56));
+  EXPECT_EQ(sends_to_host, 4);
 
   // Trigger credit send for L2capCoc to verify new signalling channel
   // object is present and working.
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
   {
-    L2capCoc channel = BuildCoc(proxy, CocParameters{.handle = kConnHandle});
+    L2capCoc channel =
+        BuildCoc(proxy, CocParameters{.handle = kConnectionHandle});
     PW_TEST_EXPECT_OK(channel.SendAdditionalRxCredits(7));
+    RunDispatcher();
   }
   EXPECT_EQ(sends_to_controller, 2);
 }
@@ -2594,12 +3281,17 @@ TEST_F(L2capSignalingTest,
       ProxyHost(std::move(send_to_host_fn),
                 std::move(send_to_controller_fn),
                 /*le_acl_credits_to_reserve=*/L2capCoc::QueueCapacity(),
-                /*br_edr_acl_credits_to_reserve=*/0);
+                /*br_edr_acl_credits_to_reserve=*/0,
+                GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(forwards_to_host, 1);
 
-  uint16_t handle = 123;
   uint16_t remote_cid = 456;
   L2capCoc channel = BuildCoc(
-      proxy, CocParameters{.handle = handle, .remote_cid = remote_cid});
+      proxy,
+      CocParameters{.handle = kConnectionHandle, .remote_cid = remote_cid});
 
   constexpr size_t kL2capLength =
       emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
@@ -2613,7 +3305,7 @@ TEST_F(L2capSignalingTest,
 
   Result<emboss::AclDataFrameWriter> acl =
       MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_arr);
-  acl->header().handle().Write(handle);
+  acl->header().handle().Write(kConnectionHandle);
   acl->data_total_length().Write(kL2capLength);
 
   emboss::CFrameWriter l2cap =
@@ -2638,12 +3330,11 @@ TEST_F(L2capSignalingTest,
 
   proxy.HandleH4HciFromController(std::move(flow_control_credit_ind));
 
-  EXPECT_EQ(forwards_to_host, 1);
+  EXPECT_EQ(forwards_to_host, 2);
 }
 
 TEST_F(L2capSignalingTest, RxAdditionalCreditsSent) {
   struct {
-    uint16_t handle = 123;
     uint16_t local_cid = 456;
     uint16_t credits = 3;
     int sends_called = 0;
@@ -2657,7 +3348,7 @@ TEST_F(L2capSignalingTest, RxAdditionalCreditsSent) {
         PW_TEST_ASSERT_OK_AND_ASSIGN(
             auto acl,
             MakeEmbossView<emboss::AclDataFrameView>(packet.GetHciSpan()));
-        EXPECT_EQ(acl.header().handle().Read(), capture.handle);
+        EXPECT_EQ(acl.header().handle().Read(), kConnectionHandle);
         EXPECT_EQ(
             acl.data_total_length().Read(),
             emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
@@ -2688,16 +3379,21 @@ TEST_F(L2capSignalingTest, RxAdditionalCreditsSent) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   // Allow proxy to reserve 1 LE credit.
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   // Build channel so ACL connection is registered.
-  L2capCoc channel = BuildCoc(
-      proxy,
-      CocParameters{.handle = capture.handle, .local_cid = capture.local_cid});
+  L2capCoc channel = BuildCoc(proxy,
+                              CocParameters{.handle = kConnectionHandle,
+                                            .local_cid = capture.local_cid});
 
   PW_TEST_EXPECT_OK(channel.SendAdditionalRxCredits(capture.credits));
+  RunDispatcher();
 
   EXPECT_EQ(capture.sends_called, 1);
 }
@@ -2710,12 +3406,14 @@ TEST_F(L2capSignalingTest, RemoteLocalCidCollisionBetweenProfiles) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/5);
+                              /*br_edr_acl_credits_to_reserve=*/5,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   // We are receiving the connection and disconnection request for two different
   // channels where one channel has same local CID and the others remote CID.
-  constexpr uint16_t kHandle = 0x123;
-
   constexpr uint8_t kPsm = 0x19;
   constexpr uint16_t kRemoteCID = 0x65;
   constexpr uint16_t kLocalCID = 0x46;
@@ -2725,13 +3423,16 @@ TEST_F(L2capSignalingTest, RemoteLocalCidCollisionBetweenProfiles) {
   constexpr uint16_t kLocalCID2 = 0x4f;
 
   // Receive L2capConnectionReq on first PSM
-  EXPECT_EQ(SendL2capConnectionReq(
-                proxy, Direction::kFromController, kHandle, kRemoteCID, kPsm),
+  EXPECT_EQ(SendL2capConnectionReq(proxy,
+                                   Direction::kFromController,
+                                   kConnectionHandle,
+                                   kRemoteCID,
+                                   kPsm),
             pw::OkStatus());
   EXPECT_EQ(
       SendL2capConnectionRsp(proxy,
                              Direction::kFromHost,
-                             kHandle,
+                             kConnectionHandle,
                              kRemoteCID,
                              kLocalCID,
                              emboss::L2capConnectionRspResultCode::SUCCESSFUL),
@@ -2739,9 +3440,6 @@ TEST_F(L2capSignalingTest, RemoteLocalCidCollisionBetweenProfiles) {
 
   // Acquire first channel with the event_fn_
   uint8_t reset_called = 0;
-  pw::multibuf::test::SimpleAllocatorForTest</*kDataSizeBytes=*/1024,
-                                             /*kMetaSizeBytes=*/256>
-      multibuf_allocator_{};
 
   auto event_fn([&reset_called](L2capChannelEvent event) -> void {
     switch (event) {
@@ -2757,20 +3455,25 @@ TEST_F(L2capSignalingTest, RemoteLocalCidCollisionBetweenProfiles) {
         break;
     }
   });
-  BasicL2capChannel channel = BuildBasicL2capChannel(proxy,
-                                                     {.handle = kHandle,
-                                                      .local_cid = kLocalCID,
-                                                      .remote_cid = kRemoteCID,
-                                                      .event_fn = event_fn});
+  BasicL2capChannel channel =
+      BuildBasicL2capChannel(proxy,
+                             {.handle = kConnectionHandle,
+                              .local_cid = kLocalCID,
+                              .remote_cid = kRemoteCID,
+                              .transport = AclTransportType::kBrEdr,
+                              .event_fn = event_fn});
 
   // Receive L2capConnectionReq on second PSM
-  EXPECT_EQ(SendL2capConnectionReq(
-                proxy, Direction::kFromController, kHandle, kRemoteCID2, kPsm2),
+  EXPECT_EQ(SendL2capConnectionReq(proxy,
+                                   Direction::kFromController,
+                                   kConnectionHandle,
+                                   kRemoteCID2,
+                                   kPsm2),
             pw::OkStatus());
   EXPECT_EQ(
       SendL2capConnectionRsp(proxy,
                              Direction::kFromHost,
-                             kHandle,
+                             kConnectionHandle,
                              kRemoteCID2,
                              kLocalCID2,
                              emboss::L2capConnectionRspResultCode::SUCCESSFUL),
@@ -2780,7 +3483,7 @@ TEST_F(L2capSignalingTest, RemoteLocalCidCollisionBetweenProfiles) {
   EXPECT_EQ(SendL2capDisconnectRsp(proxy,
                                    Direction::kFromController,
                                    AclTransportType::kBrEdr,
-                                   kHandle,
+                                   kConnectionHandle,
                                    kLocalCID2,
                                    kRemoteCID2),
             pw::OkStatus());
@@ -2792,7 +3495,7 @@ TEST_F(L2capSignalingTest, RemoteLocalCidCollisionBetweenProfiles) {
   EXPECT_EQ(SendL2capDisconnectRsp(proxy,
                                    Direction::kFromController,
                                    AclTransportType::kBrEdr,
-                                   kHandle,
+                                   kConnectionHandle,
                                    kLocalCID,
                                    kRemoteCID),
             pw::OkStatus());
@@ -2817,7 +3520,9 @@ TEST_F(AcluSignalingChannelTest, HandlesMultipleCommands) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   constexpr uint16_t kHandle = 123;
 
@@ -2892,7 +3597,9 @@ TEST_F(AcluSignalingChannelTest, InvalidPacketForwarded) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   constexpr uint16_t kHandle = 123;
 
@@ -2947,7 +3654,9 @@ TEST_F(ProxyHostConnectionEventTest, ConnectionCompletePassthroughOk) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   PW_TEST_EXPECT_OK(
       SendConnectionCompleteEvent(proxy, 1, emboss::StatusCode::SUCCESS));
@@ -2971,7 +3680,9 @@ TEST_F(ProxyHostConnectionEventTest,
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   PW_TEST_EXPECT_OK(SendConnectionCompleteEvent(
       proxy, 1, emboss::StatusCode::CONNECTION_FAILED_TO_BE_ESTABLISHED));
@@ -2991,7 +3702,9 @@ TEST_F(ProxyHostConnectionEventTest, LeConnectionCompletePassthroughOk) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   PW_TEST_EXPECT_OK(
       SendLeConnectionCompleteEvent(proxy, 1, emboss::StatusCode::SUCCESS));
@@ -3055,7 +3768,9 @@ TEST_F(L2capStatusTrackerTest, L2capConfigurationMTUCalled) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy_ptr = &proxy;
 
@@ -3072,7 +3787,6 @@ TEST_F(L2capStatusTrackerTest, L2capConfigurationMTUCalled) {
   PW_TEST_EXPECT_OK(SendL2capConnectionReq(
       proxy, Direction::kFromController, kHandle, kRemoteCid, kPsm));
   EXPECT_FALSE(info.has_value());
-
   // Send success rsp
   PW_TEST_EXPECT_OK(
       SendL2capConnectionRsp(proxy,
@@ -3142,7 +3856,9 @@ TEST_F(L2capStatusTrackerTest, L2capConfigurationNoOption) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   proxy_ptr = &proxy;
 
@@ -3210,7 +3926,9 @@ TEST_F(L2capStatusTrackerTest, L2capEventsControllerInitiated) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   proxy_ptr = &proxy;
 
   constexpr uint16_t kSourceCid = 30;
@@ -3311,7 +4029,9 @@ TEST_F(L2capStatusTrackerTest, L2capEventsHostInitiated) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   proxy_ptr = &proxy;
 
   constexpr uint16_t kSourceCid = 30;
@@ -3410,7 +4130,9 @@ TEST_F(ProxyHostConnectionEventTest, HciDisconnectionAlertsListeners) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   constexpr uint16_t kPsm = 1;
 
@@ -3455,28 +4177,30 @@ TEST_F(ProxyHostConnectionEventTest, HciDisconnectionAlertsListeners) {
   };
 
   for (size_t i = 0; i < 3; ++i) {
-    PW_TEST_EXPECT_OK(SendL2capConnectionReq(proxy,
-                                             Direction::kFromController,
-                                             i == 1 ? Handle2 : Handle1,
-                                             kStartSourceCid + i,
-                                             kPsm));
+    PW_TEST_EXPECT_OK(
+        SendL2capConnectionReq(proxy,
+                               Direction::kFromController,
+                               i == 1 ? Handle2 : Handle1,
+                               static_cast<uint16_t>(kStartSourceCid + i),
+                               kPsm));
     PW_TEST_EXPECT_OK(SendL2capConnectionRsp(
         proxy,
         Direction::kFromHost,
         i == 1 ? Handle2 : Handle1,
-        kStartSourceCid + i,
-        kStartDestinationCid + i,
+        static_cast<uint16_t>(kStartSourceCid + i),
+        static_cast<uint16_t>(kStartDestinationCid + i),
         emboss::L2capConnectionRspResultCode::SUCCESSFUL));
-    PW_TEST_EXPECT_OK(SendL2capConfigureReq(proxy,
-                                            Direction::kFromController,
-                                            i == 1 ? Handle2 : Handle1,
-                                            kStartDestinationCid + i,
-                                            l2cap_options));
+    PW_TEST_EXPECT_OK(
+        SendL2capConfigureReq(proxy,
+                              Direction::kFromController,
+                              i == 1 ? Handle2 : Handle1,
+                              static_cast<uint16_t>(kStartDestinationCid + i),
+                              l2cap_options));
     PW_TEST_EXPECT_OK(
         SendL2capConfigureRsp(proxy,
                               Direction::kFromHost,
                               i == 1 ? Handle2 : Handle1,
-                              kStartSourceCid + i,
+                              static_cast<uint16_t>(kStartSourceCid + i),
                               emboss::L2capConfigurationResult::SUCCESS));
   }
 
@@ -3504,9 +4228,14 @@ TEST_F(ProxyHostConnectionEventTest,
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle + 1, emboss::StatusCode::SUCCESS));
 
-  constexpr uint16_t kHandle = 0x123;
   constexpr uint16_t kStartingCid = 0x111;
   int events_received = 0;
   auto event_fn = [&events_received](L2capChannelEvent event) {
@@ -3514,40 +4243,42 @@ TEST_F(ProxyHostConnectionEventTest,
     EXPECT_EQ(event, L2capChannelEvent::kChannelClosedByOther);
   };
   BasicL2capChannel chan1 = BuildBasicL2capChannel(proxy,
-                                                   {.handle = kHandle,
+                                                   {.handle = kConnectionHandle,
                                                     .local_cid = kStartingCid,
                                                     .remote_cid = kStartingCid,
                                                     .event_fn = event_fn});
+
   // chan2 is on a different connection so should not be closed
   BasicL2capChannel chan2 =
       BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle + 1,
+                             {.handle = kConnectionHandle + 1,
                               .local_cid = kStartingCid + 1,
                               .remote_cid = kStartingCid + 1,
                               .event_fn = event_fn});
+
   BasicL2capChannel chan3 =
       BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle,
+                             {.handle = kConnectionHandle,
                               .local_cid = kStartingCid + 2,
                               .remote_cid = kStartingCid + 2,
                               .event_fn = event_fn});
 
-  EXPECT_EQ(chan1.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan3.state(), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan1), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan2), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan3), L2capChannel::State::kRunning);
 
-  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kHandle));
+  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kConnectionHandle));
 
   EXPECT_EQ(events_received, 2);
-  EXPECT_EQ(chan1.state(), L2capChannel::State::kClosed);
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan3.state(), L2capChannel::State::kClosed);
+  EXPECT_EQ(GetState(chan1), L2capChannel::State::kClosed);
+  EXPECT_EQ(GetState(chan2), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan3), L2capChannel::State::kClosed);
 
   // Confirm L2CAP_DISCONNECTION_RSP packet does not result in another event.
   PW_TEST_EXPECT_OK(SendL2capDisconnectRsp(proxy,
                                            Direction::kFromHost,
                                            AclTransportType::kLe,
-                                           kHandle,
+                                           kConnectionHandle,
                                            kStartingCid,
                                            kStartingCid));
   EXPECT_EQ(events_received, 2);
@@ -3562,9 +4293,12 @@ TEST_F(ProxyHostConnectionEventTest,
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
-  constexpr uint16_t kHandle = 0x123;
   constexpr uint16_t kStartingSourceCid = 0x111;
   constexpr uint16_t kStartingDestinationCid = 0x211;
   int events_received = 0;
@@ -3574,100 +4308,54 @@ TEST_F(ProxyHostConnectionEventTest,
   };
   BasicL2capChannel chan1 =
       BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle,
+                             {.handle = kConnectionHandle,
                               .local_cid = kStartingDestinationCid,
                               .remote_cid = kStartingSourceCid,
                               .event_fn = event_fn});
+
   BasicL2capChannel chan2 =
       BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle,
+                             {.handle = kConnectionHandle,
                               .local_cid = kStartingDestinationCid + 1,
                               .remote_cid = kStartingSourceCid + 1,
                               .event_fn = event_fn});
+
   BasicL2capChannel chan3 =
       BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle,
+                             {.handle = kConnectionHandle,
                               .local_cid = kStartingDestinationCid + 2,
                               .remote_cid = kStartingSourceCid + 2,
                               .event_fn = event_fn});
 
-  EXPECT_EQ(chan1.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan3.state(), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan1), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan2), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan3), L2capChannel::State::kRunning);
 
   // Close chan1's & chan2's underlying L2CAP connections.
   PW_TEST_EXPECT_OK(
       SendL2capDisconnectRsp(proxy,
                              Direction::kFromHost,
                              AclTransportType::kLe,
-                             kHandle,
+                             kConnectionHandle,
                              /*source_cid=*/kStartingSourceCid,
                              /*destination_cid=*/kStartingDestinationCid));
   PW_TEST_EXPECT_OK(
       SendL2capDisconnectRsp(proxy,
                              Direction::kFromHost,
                              AclTransportType::kLe,
-                             kHandle,
+                             kConnectionHandle,
                              /*source_cid=*/kStartingSourceCid + 2,
                              /*destination_cid=*/kStartingDestinationCid + 2));
 
   EXPECT_EQ(events_received, 2);
-  EXPECT_EQ(chan1.state(), L2capChannel::State::kClosed);
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan3.state(), L2capChannel::State::kClosed);
+  EXPECT_EQ(GetState(chan1), L2capChannel::State::kClosed);
+  EXPECT_EQ(GetState(chan2), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan3), L2capChannel::State::kClosed);
 
   // Confirm HCI disconnection only closes remaining channel.
-  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kHandle));
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kClosed);
+  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kConnectionHandle));
+  EXPECT_EQ(GetState(chan2), L2capChannel::State::kClosed);
   EXPECT_EQ(events_received, 3);
-}
-
-TEST_F(ProxyHostConnectionEventTest, HciDisconnectionFromHostClosesChannels) {
-  pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
-      [](H4PacketWithH4&&) {});
-  pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
-      [](H4PacketWithHci&&) {});
-  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
-                              std::move(send_to_controller_fn),
-                              /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
-
-  constexpr uint16_t kHandle = 0x123;
-  constexpr uint16_t kStartingCid = 0x111;
-  int events_received = 0;
-  auto event_fn = [&events_received](L2capChannelEvent event) {
-    ++events_received;
-    EXPECT_EQ(event, L2capChannelEvent::kChannelClosedByOther);
-  };
-  BasicL2capChannel chan1 = BuildBasicL2capChannel(proxy,
-                                                   {.handle = kHandle,
-                                                    .local_cid = kStartingCid,
-                                                    .remote_cid = kStartingCid,
-                                                    .event_fn = event_fn});
-  BasicL2capChannel chan2 =
-      BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle + 1,
-                              .local_cid = kStartingCid + 1,
-                              .remote_cid = kStartingCid + 1,
-                              .event_fn = event_fn});
-  BasicL2capChannel chan3 =
-      BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle,
-                              .local_cid = kStartingCid + 2,
-                              .remote_cid = kStartingCid + 2,
-                              .event_fn = event_fn});
-
-  EXPECT_EQ(chan1.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan3.state(), L2capChannel::State::kRunning);
-
-  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(
-      proxy, kHandle, /*direction=*/Direction::kFromHost));
-
-  EXPECT_EQ(chan1.state(), L2capChannel::State::kClosed);
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan3.state(), L2capChannel::State::kClosed);
-  EXPECT_EQ(events_received, 2);
 }
 
 TEST_F(ProxyHostConnectionEventTest,
@@ -3679,9 +4367,12 @@ TEST_F(ProxyHostConnectionEventTest,
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
-  constexpr uint16_t kHandle = 0x123;
   constexpr uint16_t kStartingCid = 0x111;
   int events_received = 0;
   auto event_fn = [&events_received](L2capChannelEvent event) {
@@ -3689,49 +4380,51 @@ TEST_F(ProxyHostConnectionEventTest,
     EXPECT_EQ(event, L2capChannelEvent::kChannelClosedByOther);
   };
   BasicL2capChannel chan1 = BuildBasicL2capChannel(proxy,
-                                                   {.handle = kHandle,
+                                                   {.handle = kConnectionHandle,
                                                     .local_cid = kStartingCid,
                                                     .remote_cid = kStartingCid,
                                                     .event_fn = event_fn});
+
   BasicL2capChannel chan2 =
       BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle,
+                             {.handle = kConnectionHandle,
                               .local_cid = kStartingCid + 1,
                               .remote_cid = kStartingCid + 1,
                               .event_fn = event_fn});
+
   BasicL2capChannel chan3 =
       BuildBasicL2capChannel(proxy,
-                             {.handle = kHandle,
+                             {.handle = kConnectionHandle,
                               .local_cid = kStartingCid + 2,
                               .remote_cid = kStartingCid + 2,
                               .event_fn = event_fn});
 
-  EXPECT_EQ(chan1.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan3.state(), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan1), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan2), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan3), L2capChannel::State::kRunning);
 
   // Close chan1's & chan2's underlying L2CAP connections.
   PW_TEST_EXPECT_OK(SendL2capDisconnectRsp(proxy,
                                            Direction::kFromController,
                                            AclTransportType::kLe,
-                                           kHandle,
+                                           kConnectionHandle,
                                            kStartingCid,
                                            kStartingCid));
   PW_TEST_EXPECT_OK(SendL2capDisconnectRsp(proxy,
                                            Direction::kFromController,
                                            AclTransportType::kLe,
-                                           kHandle,
+                                           kConnectionHandle,
                                            kStartingCid + 2,
                                            kStartingCid + 2));
 
   EXPECT_EQ(events_received, 2);
-  EXPECT_EQ(chan1.state(), L2capChannel::State::kClosed);
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kRunning);
-  EXPECT_EQ(chan3.state(), L2capChannel::State::kClosed);
+  EXPECT_EQ(GetState(chan1), L2capChannel::State::kClosed);
+  EXPECT_EQ(GetState(chan2), L2capChannel::State::kRunning);
+  EXPECT_EQ(GetState(chan3), L2capChannel::State::kClosed);
 
   // Confirm HCI disconnection only closes remaining channel.
-  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kHandle));
-  EXPECT_EQ(chan2.state(), L2capChannel::State::kClosed);
+  PW_TEST_EXPECT_OK(SendDisconnectionCompleteEvent(proxy, kConnectionHandle));
+  EXPECT_EQ(GetState(chan2), L2capChannel::State::kClosed);
   EXPECT_EQ(events_received, 3);
 }
 
@@ -3750,7 +4443,8 @@ class AclFragTest : public ProxyHostTest {
     return ProxyHost(pw::bind_member<&AclFragTest::SendToHost>(this),
                      pw::bind_member<&AclFragTest::SendToController>(this),
                      /*le_acl_credits_to_reserve=*/0,
-                     /*br_edr_acl_credits_to_reserve=*/0);
+                     /*br_edr_acl_credits_to_reserve=*/0,
+                     GetProxyHostAllocator());
   }
 
   BasicL2capChannel GetL2capChannel(
@@ -3776,17 +4470,13 @@ class AclFragTest : public ProxyHostTest {
   // Also dtor them (in some cases they may have been allocated in the test).
   void ExpectClientReceivedPayloadsAndClear(
       std::initializer_list<ConstByteSpan> expected_payloads) {
-    EXPECT_EQ(payloads_from_controller_.size(), expected_payloads.size());
-    if (payloads_from_controller_.size() != expected_payloads.size()) {
-      return;
-    }
-
+    ASSERT_EQ(payloads_from_controller_.size(), expected_payloads.size());
     auto payloads_iter = payloads_from_controller_.begin();
     for (ConstByteSpan expected : expected_payloads) {
-      std::optional<pw::ByteSpan> payload = (payloads_iter++)->ContiguousSpan();
-      PW_CHECK(payload.has_value());
+      const multibuf::MultiBuf& mbuf = *payloads_iter++;
+      ConstByteSpan payload = mbuf.ContiguousSpan().value();
       EXPECT_TRUE(std::equal(
-          payload->begin(), payload->end(), expected.begin(), expected.end()));
+          payload.begin(), payload.end(), expected.begin(), expected.end()));
     }
     payloads_from_controller_.clear();
   }
@@ -3816,6 +4506,10 @@ class AclFragTest : public ProxyHostTest {
 
 TEST_F(AclFragTest, AclBiggerThanL2capDropped) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
   BasicL2capChannel channel = GetL2capChannel(proxy);
 
   // Send an ACL packet with more data than L2CAP header indicates.
@@ -3823,12 +4517,16 @@ TEST_F(AclFragTest, AclBiggerThanL2capDropped) {
   SendL2capBFrame(proxy, kHandle, kPayload, 1, kLocalCid);
 
   // Should be dropped.
-  EXPECT_EQ(packets_sent_to_host_, 0);
+  EXPECT_EQ(packets_sent_to_host_, 1);
   ExpectClientReceivedPayloadsAndClear({});
 }
 
 TEST_F(AclFragTest, RecombinationWorksWithEmptyFirstPayload) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
   BasicL2capChannel channel = GetL2capChannel(proxy);
 
   static constexpr std::array<uint8_t, 4> kPayload = {0xA1, 0xB2, 0xC3, 0xD2};
@@ -3841,7 +4539,7 @@ TEST_F(AclFragTest, RecombinationWorksWithEmptyFirstPayload) {
   PW_LOG_INFO("Sending frag 2: ACL(CONT) + payload2");
   SendAclContinuingFrag(proxy, kHandle, kPayload);
 
-  EXPECT_EQ(packets_sent_to_host_, 0);
+  EXPECT_EQ(packets_sent_to_host_, 1);
   ExpectClientReceivedPayloadsAndClear({
       as_bytes(span(kPayload)),
   });
@@ -3855,13 +4553,14 @@ TEST_F(AclFragTest, RecombinationWorksWithEmptyFirstPayload) {
 // allocator's memory after channel dtor.
 TEST_F(AclFragTest, ChannelDtorDuringRecombinationDropsPdu) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
   static constexpr std::array<uint8_t, 4> kPayload = {0xA1, 0xB2, 0xC3, 0xD2};
 
   {
-    pw::multibuf::test::SimpleAllocatorForTest</*kDataSizeBytes=*/1024,
-                                               /*kMetaSizeBytes=*/2 * 1024>
-        rx_allocator{};
-    BasicL2capChannel channel = GetL2capChannel(proxy, &rx_allocator);
+    BasicL2capChannel channel = GetL2capChannel(proxy);
 
     // Fragment 1: ACL Header + L2CAP B-Frame Header + (no payload)
     PW_LOG_INFO("Sending frag 1: ACL + L2CAP header");
@@ -3879,7 +4578,7 @@ TEST_F(AclFragTest, ChannelDtorDuringRecombinationDropsPdu) {
 
   // Since channel was destroyed before 2nd fragment was sent, PDU should have
   // been dropped.
-  EXPECT_EQ(packets_sent_to_host_, 0);
+  EXPECT_EQ(packets_sent_to_host_, 1);
   ExpectClientReceivedPayloadsAndClear({});
 
   // Open up channel again to verify rx still works after completing above.
@@ -3891,13 +4590,14 @@ TEST_F(AclFragTest, ChannelDtorDuringRecombinationDropsPdu) {
 // same cid. Verify recombination is properly dropped.
 TEST_F(AclFragTest, ChannelDtorAndNewChannelDuringRecombination) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
   static constexpr std::array<uint8_t, 4> kPayload = {0xA1, 0xB2, 0xC3, 0xD2};
 
   {
-    pw::multibuf::test::SimpleAllocatorForTest</*kDataSizeBytes=*/1024,
-                                               /*kMetaSizeBytes=*/2 * 1024>
-        rx_allocator{};
-    BasicL2capChannel channel = GetL2capChannel(proxy, &rx_allocator);
+    BasicL2capChannel channel = GetL2capChannel(proxy);
 
     // Fragment 1: ACL Header + L2CAP B-Frame Header + (no payload)
     PW_LOG_INFO("Sending frag 1: ACL + L2CAP header");
@@ -3918,7 +4618,7 @@ TEST_F(AclFragTest, ChannelDtorAndNewChannelDuringRecombination) {
 
   // Since channel1 was destroyed before 2nd fragment was sent, its PDU should
   // have been dropped even though channel2 with same cid was created.
-  EXPECT_EQ(packets_sent_to_host_, 0);
+  EXPECT_EQ(packets_sent_to_host_, 1);
   ExpectClientReceivedPayloadsAndClear({});
 
   // Verify rx to channel2 still works.
@@ -3931,12 +4631,19 @@ TEST_F(AclFragTest, ChannelDtorAndNewChannelDuringRecombination) {
 // TODO: https://pwbug.dev/404275508 - We should probably do something different
 // in this case (like stopping channel or at least sending it an event).
 TEST_F(AclFragTest, ChannelCantAllocateMultibuf) {
-  // Intentionally use allocator without enough room for PDU buf.
-  pw::multibuf::test::SimpleAllocatorForTest</*kDataSizeBytes=*/1,
-                                             /*kMetaSizeBytes=*/2 * 1024>
-      rx_allocator{};
   ProxyHost proxy = GetProxy();
-  BasicL2capChannel channel = GetL2capChannel(proxy, &rx_allocator);
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
+
+  // Intentionally use allocator without enough room for PDU buf.
+  std::array<std::byte, 1> packet_buffer{};
+  pw::multibuf::SimpleAllocator multibuf_allocator{
+      /*data_area=*/packet_buffer,
+      /*metadata_alloc=*/allocator::GetLibCAllocator()};
+
+  BasicL2capChannel channel = GetL2capChannel(proxy, &multibuf_allocator);
 
   static constexpr std::array<uint8_t, 4> kPayload = {0xA1, 0xB2, 0xC3, 0xD2};
 
@@ -3949,7 +4656,7 @@ TEST_F(AclFragTest, ChannelCantAllocateMultibuf) {
   SendAclContinuingFrag(proxy, kHandle, kPayload);
 
   // Both packets should have been sent to host.
-  EXPECT_EQ(packets_sent_to_host_, 2);
+  EXPECT_EQ(packets_sent_to_host_, 3);
   // No payloads should have been sent to the client.
   ExpectClientReceivedPayloadsAndClear({});
 }
@@ -3980,13 +4687,16 @@ TEST_F(AclFragTest, ChannelHasNoRxAllocator) {
       hci_cont{};
 
   struct {
-    int to_host_called = 0;
+    size_t to_host_called = 0;
     std::array<H4PacketWithHci, 2> h4s;
   } capture{.h4s = {H4PacketWithHci{emboss::H4PacketType::ACL_DATA, hci_first},
                     H4PacketWithHci{emboss::H4PacketType::ACL_DATA, hci_cont}}};
 
   pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
       [&capture](H4PacketWithHci&& packet) {
+        if (packet.GetH4Type() != emboss::H4PacketType::ACL_DATA) {
+          return;
+        }
         auto expected_hci = capture.h4s[capture.to_host_called].GetHciSpan();
         EXPECT_TRUE(std::equal(packet.GetHciSpan().begin(),
                                packet.GetHciSpan().end(),
@@ -3999,7 +4709,11 @@ TEST_F(AclFragTest, ChannelHasNoRxAllocator) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
 
   GattNotifyChannel channel = BuildGattNotifyChannel(proxy,
                                                      {
@@ -4037,7 +4751,7 @@ TEST_F(AclFragTest, ChannelHasNoRxAllocator) {
     // ACL fragment should be delivered to host since channel can't
     // recombine. An error should be logged also, but we don't have way in
     // Pigweed to test that here.
-    EXPECT_EQ(capture.to_host_called, 1);
+    EXPECT_EQ(capture.to_host_called, 1u);
     ExpectClientReceivedPayloadsAndClear({});
   }
 
@@ -4067,7 +4781,7 @@ TEST_F(AclFragTest, ChannelHasNoRxAllocator) {
     // ACL fragment should be delivered to host since channel can't recombine.
     // The fact there were two fragments also verifies that recombination didn't
     // happen.
-    EXPECT_EQ(capture.to_host_called, 2);
+    EXPECT_EQ(capture.to_host_called, 2u);
     ExpectClientReceivedPayloadsAndClear({});
   }
 }
@@ -4103,8 +4817,10 @@ TEST_F(AclFragTest, UnhandledRecombinedPdu) {
     Result<emboss::AclDataFrameWriter> acl =
         MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_recombined);
     acl->header().handle().Write(kHandle);
+    // Controller to Host are always flushable (except for loopback), per
+    // Volume 4, Part E, 5.4.2, Packet_Boundary_Flag table.
     acl->header().packet_boundary_flag().Write(
-        emboss::AclDataPacketBoundaryFlag::FIRST_NON_FLUSHABLE);
+        emboss::AclDataPacketBoundaryFlag::FIRST_FLUSHABLE);
     acl->header().broadcast_flag().Write(
         emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
     acl->data_total_length().Write(
@@ -4150,23 +4866,28 @@ TEST_F(AclFragTest, UnhandledRecombinedPdu) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
 
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(
       proxy, /*num_credits_to_reserve=*/0));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
   EXPECT_EQ(capture.to_host_acls, 0);
 
-  BasicL2capChannel channel =
-      BuildBasicL2capChannel(proxy,
-                             BasicL2capParameters{
-                                 .handle = kHandle,
-                                 .local_cid = kLocalCid,
-                                 .payload_from_controller_fn =
-                                     [&capture](multibuf::MultiBuf&& buffer) {
-                                       capture.channel_pdus_received++;
-                                       return std::move(buffer);  // Unhandled
-                                     },
-                             });
+  BasicL2capChannel channel = BuildBasicL2capChannel(
+      proxy,
+      BasicL2capParameters{
+          .handle = kHandle,
+          .local_cid = kLocalCid,
+          .payload_from_controller_fn =
+              [&capture](multibuf::MultiBuf&& buffer) {
+                capture.channel_pdus_received++;
+                // Unhandled
+                return multibuf::MultiBuf(std::move(buffer));
+              },
+      });
 
   EXPECT_EQ(capture.channel_pdus_received, 0);
 
@@ -4234,8 +4955,257 @@ TEST_F(AclFragTest, UnhandledRecombinedPdu) {
   }
 }
 
+TEST_F(AclFragTest, RecombineMaxValidSizePdu) {
+  // L2CAP Basic Header is 4 bytes.
+  // We want total L2CAP frame to be 2048 bytes (the proxy limit).
+  // So L2CAP payload is 2044 bytes.
+  constexpr uint32_t kL2capPayloadSize = 2044;
+  constexpr uint32_t kFirstFragmentPayloadSize = 100;
+  constexpr uint32_t kSecondFragmentPayloadSize =
+      kL2capPayloadSize - kFirstFragmentPayloadSize;
+
+  // Create a custom allocator with enough memory for the 2048-byte recombined
+  // buffer. Needs to hold at least kH4AclHeaderSize (5) + 2048 = 2053 bytes.
+  // We'll allocate 16384 bytes to be safe.
+  std::array<std::byte, 16384> recombine_buffer_storage;
+  pw::multibuf::SimpleAllocator recombine_allocator{
+      recombine_buffer_storage, allocator::GetLibCAllocator()};
+
+  // Pre-allocate the expected H4 packet that the proxy will output.
+  // Size will be 1 (H4 indicator) + 4 (ACL header) + 4 (L2CAP header) +
+  // kL2capPayloadSize = 2053 bytes.
+  constexpr size_t kExpectedH4Size =
+      1 + emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+      emboss::BasicL2capHeader::IntrinsicSizeInBytes() + kL2capPayloadSize;
+  std::array<uint8_t, kExpectedH4Size> expected_h4;
+  {
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(
+            pw::span(expected_h4).subspan(1));
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::FIRST_FLUSHABLE);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() + kL2capPayloadSize);
+
+    emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+        acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+    bframe.pdu_length().Write(kL2capPayloadSize);
+    bframe.channel_id().Write(kLocalCid);
+    // Fill payload with some recognizable pattern, e.g., 0xA5.
+    std::fill(bframe.payload().BackingStorage().begin(),
+              bframe.payload().BackingStorage().end(),
+              0xA5);
+  }
+
+  struct {
+    int channel_pdus_received = 0;
+    int to_host_acls = 0;
+    pw::span<const uint8_t> expected_h4;
+  } capture;
+  capture.expected_h4 = expected_h4;
+
+  pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
+      [&capture](H4PacketWithHci&& packet) {
+        if (packet.GetH4Type() == emboss::H4PacketType::EVENT) {
+          return;
+        }
+        ++capture.to_host_acls;
+        EXPECT_EQ(packet.GetH4Type(), emboss::H4PacketType::ACL_DATA);
+
+        // Verify size.
+        ASSERT_EQ(packet.GetHciSpan().size() + 1, capture.expected_h4.size());
+
+        // Verify contents.
+        auto expected_hci = capture.expected_h4.subspan(1);
+        EXPECT_TRUE(std::equal(packet.GetHciSpan().begin(),
+                               packet.GetHciSpan().end(),
+                               expected_hci.begin(),
+                               expected_hci.end()));
+      });
+  pw::Function<void(H4PacketWithH4 && packet)>&& send_to_controller_fn(
+      [](H4PacketWithH4&&) {});
+  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
+                              std::move(send_to_controller_fn),
+                              /*le_acl_credits_to_reserve=*/0,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+
+  PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(
+      proxy, /*num_credits_to_reserve=*/0));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(capture.to_host_acls, 0);
+
+  BasicL2capChannel channel = BuildBasicL2capChannel(
+      proxy,
+      BasicL2capParameters{
+          .rx_multibuf_allocator = &recombine_allocator,
+          .handle = kHandle,
+          .local_cid = kLocalCid,
+          .payload_from_controller_fn =
+              [&capture](multibuf::MultiBuf&& buffer) {
+                capture.channel_pdus_received++;
+                // Return unhandled to trigger forwarding
+                return multibuf::MultiBuf(std::move(buffer));
+              },
+      });
+
+  // Construct and send fragment 1.
+  {
+    constexpr size_t kFirstFragmentHciSize =
+        emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kFirstFragmentPayloadSize;
+    std::array<uint8_t, kFirstFragmentHciSize> hci_first;
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_first);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::FIRST_NON_FLUSHABLE);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kFirstFragmentPayloadSize);
+
+    emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+        acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+    bframe.pdu_length().Write(
+        kL2capPayloadSize);  // The TOTAL payload size is 2044.
+    bframe.channel_id().Write(kLocalCid);
+    std::fill(bframe.payload().BackingStorage().begin(),
+              bframe.payload().BackingStorage().end(),
+              0xA5);
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_first};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    EXPECT_EQ(capture.to_host_acls, 0);
+    EXPECT_EQ(capture.channel_pdus_received, 0);
+  }
+
+  // Construct and send fragment 2 (continuing fragment).
+  {
+    constexpr size_t kSecondFragmentHciSize =
+        emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+        kSecondFragmentPayloadSize;
+    std::array<uint8_t, kSecondFragmentHciSize> hci_cont;
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_cont);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::CONTINUING_FRAGMENT);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(kSecondFragmentPayloadSize);
+
+    std::fill(acl->payload().BackingStorage().begin(),
+              acl->payload().BackingStorage().end(),
+              0xA5);
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_cont};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    // Recombined ACL packet should be delivered to host since channel rejected
+    // it.
+    EXPECT_EQ(capture.to_host_acls, 1);
+    // Channel received the PDU, but rejected it.
+    EXPECT_EQ(capture.channel_pdus_received, 1);
+  }
+}
+
+TEST_F(AclFragTest, PassThroughLargePdu) {
+  // L2CAP Basic Header is 4 bytes.
+  // We want total L2CAP frame to be 2049 bytes (which exceeds the 2048-byte
+  // proxy limit). So L2CAP payload is 2045 bytes.
+  constexpr uint32_t kL2capPayloadSize = 2045;
+  constexpr uint32_t kFirstFragmentPayloadSize = 100;
+  constexpr uint32_t kSecondFragmentPayloadSize =
+      kL2capPayloadSize - kFirstFragmentPayloadSize;
+
+  ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
+
+  BasicL2capChannel channel = GetL2capChannel(proxy);
+
+  // Construct and send fragment 1.
+  {
+    constexpr size_t kFirstFragmentHciSize =
+        emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kFirstFragmentPayloadSize;
+    std::array<uint8_t, kFirstFragmentHciSize> hci_first;
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_first);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::FIRST_NON_FLUSHABLE);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kFirstFragmentPayloadSize);
+
+    emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+        acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+    bframe.pdu_length().Write(
+        kL2capPayloadSize);  // The TOTAL payload size is 2045.
+    bframe.channel_id().Write(kLocalCid);
+    std::fill(bframe.payload().BackingStorage().begin(),
+              bframe.payload().BackingStorage().end(),
+              0xA5);
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_first};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    // First fragment should be passed through to host.
+    EXPECT_EQ(packets_sent_to_host_, 2);
+  }
+
+  // Construct and send fragment 2 (continuing fragment).
+  {
+    constexpr size_t kSecondFragmentHciSize =
+        emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+        kSecondFragmentPayloadSize;
+    std::array<uint8_t, kSecondFragmentHciSize> hci_cont;
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_cont);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::CONTINUING_FRAGMENT);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(kSecondFragmentPayloadSize);
+
+    std::fill(acl->payload().BackingStorage().begin(),
+              acl->payload().BackingStorage().end(),
+              0xA5);
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_cont};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    // Second fragment should also be passed through to host.
+    EXPECT_EQ(packets_sent_to_host_, 3);
+  }
+
+  // Channel should NOT have received anything.
+  ExpectClientReceivedPayloadsAndClear({});
+}
+
 TEST_F(AclFragTest, RecombinationWorksWithSplitPayloads) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
   BasicL2capChannel channel = GetL2capChannel(proxy);
 
   static constexpr std::array<uint8_t, 2> kPayloadFrag1 = {0xA1, 0xB2};
@@ -4254,7 +5224,7 @@ TEST_F(AclFragTest, RecombinationWorksWithSplitPayloads) {
     SendAclContinuingFrag(proxy, kHandle, kPayloadFrag2);
   }
 
-  EXPECT_EQ(packets_sent_to_host_, 0);
+  EXPECT_EQ(packets_sent_to_host_, 1);
   ExpectClientReceivedPayloadsAndClear({
       as_bytes(span(kPayload)),
       as_bytes(span(kPayload)),
@@ -4267,6 +5237,10 @@ TEST_F(AclFragTest, RecombinationWorksWithSplitPayloads) {
 
 TEST_F(AclFragTest, UnexpectedContinuingFragment) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
   BasicL2capChannel channel = GetL2capChannel(proxy);
 
   static constexpr std::array<uint8_t, 4> kPayload = {0xA1, 0xB2, 0xC3, 0xD2};
@@ -4276,13 +5250,17 @@ TEST_F(AclFragTest, UnexpectedContinuingFragment) {
   SendAclContinuingFrag(proxy, kHandle, kPayload);
 
   ExpectClientReceivedPayloadsAndClear({});
-  EXPECT_EQ(packets_sent_to_host_, 1);  // Should be passed on to host
+  EXPECT_EQ(packets_sent_to_host_, 2);  // Should be passed on to host
 
   VerifyNormalOperationAfterRecombination(proxy);
 }
 
 TEST_F(AclFragTest, UnexpectedFirstFragment) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
   BasicL2capChannel channel = GetL2capChannel(proxy);
 
   static constexpr std::array<uint8_t, 2> kPayloadFrag1 = {0xA1, 0xB2};
@@ -4305,7 +5283,7 @@ TEST_F(AclFragTest, UnexpectedFirstFragment) {
   SendAclContinuingFrag(proxy, kHandle, kPayloadFrag2);
 
   // Nothing should be sent to the host. The first fragment of PDU A is dropped.
-  EXPECT_EQ(packets_sent_to_host_, 0);
+  EXPECT_EQ(packets_sent_to_host_, 1);
 
   // PDU B is delivered.
   ExpectClientReceivedPayloadsAndClear({
@@ -4317,6 +5295,10 @@ TEST_F(AclFragTest, UnexpectedFirstFragment) {
 
 TEST_F(AclFragTest, ContinuingFragmentTooLarge) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
   BasicL2capChannel channel = GetL2capChannel(proxy);
 
   static constexpr std::array<uint8_t, 2> kPayloadFrag1 = {0xA1, 0xB2};
@@ -4335,7 +5317,7 @@ TEST_F(AclFragTest, ContinuingFragmentTooLarge) {
   ExpectClientReceivedPayloadsAndClear({});
 
   // This was for a channel owned by the proxy so it should have been dropped.
-  EXPECT_EQ(packets_sent_to_host_, 0);
+  EXPECT_EQ(packets_sent_to_host_, 1);
 
   VerifyNormalOperationAfterRecombination(proxy);
 }
@@ -4343,6 +5325,10 @@ TEST_F(AclFragTest, ContinuingFragmentTooLarge) {
 TEST_F(AclFragTest,
        CanReceiveUnfragmentedPduOnOneChannelWhileRecombiningOnAnother) {
   ProxyHost proxy = GetProxy();
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 1);
 
   // Channel 1
   static constexpr std::array<uint8_t, 2> kPayload1Frag1 = {0xA1, 0xB2};
@@ -4360,11 +5346,11 @@ TEST_F(AclFragTest,
           .payload_from_controller_fn =
               [&channel1_sends_called](multibuf::MultiBuf&& buffer) {
                 ++channel1_sends_called;
-                std::optional<pw::ByteSpan> payload = buffer.ContiguousSpan();
+                PW_ASSERT(!buffer.empty());
+                ConstByteSpan payload = *buffer.ConstChunks().begin();
                 ConstByteSpan expected_bytes = as_bytes(span(kPayload1));
-                EXPECT_TRUE(payload.has_value());
-                EXPECT_TRUE(std::equal(payload->begin(),
-                                       payload->end(),
+                EXPECT_TRUE(std::equal(payload.begin(),
+                                       payload.end(),
                                        expected_bytes.begin(),
                                        expected_bytes.end()));
                 return std::nullopt;
@@ -4373,6 +5359,9 @@ TEST_F(AclFragTest,
 
   // Channel 2
   static constexpr uint16_t kHandle2 = 0x4D2;
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle2, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(packets_sent_to_host_, 2);
   static constexpr uint16_t kLocalCid2 = 0xC2D;
   static constexpr std::array<uint8_t, 4> kPayload2 = {0x33, 0x66, 0x99, 0xCC};
 
@@ -4387,11 +5376,11 @@ TEST_F(AclFragTest,
           .payload_from_controller_fn =
               [&channel2_sends_called](multibuf::MultiBuf&& buffer) {
                 ++channel2_sends_called;
-                std::optional<pw::ByteSpan> payload = buffer.ContiguousSpan();
+                PW_ASSERT(!buffer.empty());
+                ConstByteSpan payload = *buffer.ConstChunks().begin();
                 ConstByteSpan expected_bytes = as_bytes(span(kPayload2));
-                EXPECT_TRUE(payload.has_value());
-                EXPECT_TRUE(std::equal(payload->begin(),
-                                       payload->end(),
+                EXPECT_TRUE(std::equal(payload.begin(),
+                                       payload.end(),
                                        expected_bytes.begin(),
                                        expected_bytes.end()));
                 return std::nullopt;
@@ -4411,7 +5400,259 @@ TEST_F(AclFragTest,
   SendAclContinuingFrag(proxy, kHandle, kPayload1Frag2);
 
   EXPECT_EQ(channel1_sends_called, 1);
-  EXPECT_EQ(packets_sent_to_host_, 0);
+  EXPECT_EQ(packets_sent_to_host_, 2);
+}
+
+TEST_F(ProxyHostTest, ClientProvidedAllocatorUsedForH4) {
+  std::array<uint8_t, 100> payload = {};
+  pw::allocator::test::AllocatorForTest<4096> allocator;
+
+  struct {
+    int sends_called = 0;
+    pw::Vector<H4PacketWithH4, 5> sent_packets;
+  } capture;
+
+  pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
+      []([[maybe_unused]] H4PacketWithHci&& packet) {});
+  pw::Function<void(H4PacketWithH4 && packet)>&& send_to_controller_fn(
+      [&capture](H4PacketWithH4&& packet) {
+        ++capture.sends_called;
+        capture.sent_packets.emplace_back(std::move(packet));
+      });
+
+  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
+                              std::move(send_to_controller_fn),
+                              /*le_acl_credits_to_reserve=*/10,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              &allocator);
+  StartDispatcherOnCurrentThread(proxy);
+  size_t initial = allocator.GetAllocated();
+
+  // Allow proxy to reserve 1 LE credit.
+  PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 10));
+
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_GT(allocator.GetAllocated(), initial);
+  size_t allocated_for_connection = allocator.GetAllocated();
+
+  constexpr uint16_t remote_channel_id = 0x1234;
+  constexpr uint16_t local_channel_id = 0x4321;
+
+  {
+    BasicL2capChannel channel =
+        BuildBasicL2capChannel(proxy,
+                               {.handle = kConnectionHandle,
+                                .local_cid = local_channel_id,
+                                .remote_cid = remote_channel_id,
+                                .transport = AclTransportType::kLe});
+
+    auto mbuf_result = multibuf::FromSpan(
+        allocator, as_writable_bytes(span(payload)), [](ByteSpan) {});
+    ASSERT_TRUE(mbuf_result.has_value());
+    multibuf::MultiBuf mbuf = std::move(*mbuf_result);
+    PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+    RunDispatcher();
+    EXPECT_EQ(capture.sends_called, 1);
+  }
+  EXPECT_GT(allocator.GetAllocated(),
+            initial + allocated_for_connection + payload.size());
+
+  capture.sent_packets.clear();
+  proxy.Reset();
+  EXPECT_EQ(allocator.GetAllocated(), initial);
+}
+
+TEST_F(ProxyHostTest, NotEnoughMemoryToAllocateConnection) {
+  // Allocator is too small to hold connection state.
+  pw::allocator::test::AllocatorForTest<0x600> allocator;
+
+  size_t host_called = 0;
+  pw::Function<void(H4PacketWithH4 && packet)> send_to_controller_fn(
+      []([[maybe_unused]] H4PacketWithH4&& packet) {});
+
+  pw::Function<void(H4PacketWithHci && packet)> send_to_host_fn(
+      [&host_called]([[maybe_unused]] H4PacketWithHci&& packet) {
+        ++host_called;
+      });
+
+  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
+                              std::move(send_to_controller_fn),
+                              /*le_acl_credits_to_reserve=*/0,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              &allocator);
+  StartDispatcherOnCurrentThread(proxy);
+
+  // Connection should silently fail for connection complete events.
+  allocator.Exhaust();
+  PW_TEST_EXPECT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
+  EXPECT_EQ(host_called, 1U);
+
+  Result<BasicL2capChannel> channel =
+      BuildBasicL2capChannelWithResult(proxy,
+                                       {.handle = kConnectionHandle,
+                                        .local_cid = 0x123,
+                                        .remote_cid = 0x456,
+                                        .transport = AclTransportType::kLe});
+  EXPECT_EQ(channel.status(), Status::InvalidArgument());
+}
+
+TEST_F(AclFragTest, UnhandledRecombinedPduBeforeMaxLeAclLengthKnown) {
+  constexpr uint8_t kPayloadFragmentSize = 3;
+  constexpr uint8_t kRecombinedPayloadSize = kPayloadFragmentSize * 2;
+  std::array<uint8_t, kPayloadFragmentSize> payload_first = {0x04, 0x05, 0x06};
+  std::array<uint8_t, kPayloadFragmentSize> payload_cont = {0x07, 0x08, 0x09};
+
+  std::array<uint8_t,
+             emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                 emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+                 kPayloadFragmentSize>
+      hci_first{};
+  std::array<uint8_t,
+             emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                 emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+                 kPayloadFragmentSize>
+      hci_cont{};
+
+  std::array<uint8_t,
+             emboss::AclDataFrameHeader::IntrinsicSizeInBytes() +
+                 emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+                 kRecombinedPayloadSize>
+      hci_recombined{};
+
+  {
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_recombined);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::FIRST_FLUSHABLE);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kRecombinedPayloadSize);
+
+    emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+        acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+    // We are going to send twice the expected payload (over two fragments).
+    bframe.pdu_length().Write(kRecombinedPayloadSize);
+    bframe.channel_id().Write(kLocalCid);
+    std::copy(payload_first.begin(),
+              payload_first.end(),
+              bframe.payload().BackingStorage().begin());
+    std::copy(payload_cont.begin(),
+              payload_cont.end(),
+              bframe.payload().BackingStorage().begin() + kPayloadFragmentSize);
+  }
+
+  struct {
+    int channel_pdus_received = 0;
+    int to_host_acls = 0;
+    H4PacketWithHci h4;
+  } capture{
+      .h4 = H4PacketWithHci{emboss::H4PacketType::ACL_DATA, hci_recombined}};
+
+  pw::Function<void(H4PacketWithHci && packet)>&& send_to_host_fn(
+      [&capture](H4PacketWithHci&& packet) {
+        if (packet.GetH4Type() == emboss::H4PacketType::EVENT) {
+          return;
+        }
+        EXPECT_EQ(packet.GetH4Type(), emboss::H4PacketType::ACL_DATA);
+        ++capture.to_host_acls;
+        auto expected_hci = capture.h4.GetHciSpan();
+        EXPECT_TRUE(std::equal(packet.GetHciSpan().begin(),
+                               packet.GetHciSpan().end(),
+                               expected_hci.begin(),
+                               expected_hci.end()));
+      });
+  pw::Function<void(H4PacketWithH4 && packet)>&& send_to_controller_fn(
+      [](H4PacketWithH4&&) {});
+  ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
+                              std::move(send_to_controller_fn),
+                              /*le_acl_credits_to_reserve=*/0,
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kHandle, emboss::StatusCode::SUCCESS));
+
+  // IMPORTANT: No LE Read Buffer Size response is sent from the controller!
+
+  BasicL2capChannel channel = BuildBasicL2capChannel(
+      proxy,
+      BasicL2capParameters{
+          .handle = kHandle,
+          .local_cid = kLocalCid,
+          .payload_from_controller_fn =
+              [&capture](multibuf::MultiBuf&& buffer) {
+                capture.channel_pdus_received++;
+                // Unhandled
+                return multibuf::MultiBuf(std::move(buffer));
+              },
+      });
+
+  EXPECT_EQ(capture.channel_pdus_received, 0);
+
+  {
+    // Define and send first fragment.
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_first);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::FIRST_NON_FLUSHABLE);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    acl->data_total_length().Write(
+        emboss::BasicL2capHeader::IntrinsicSizeInBytes() +
+        kPayloadFragmentSize);
+
+    emboss::BFrameWriter bframe = emboss::MakeBFrameView(
+        acl->payload().BackingStorage().data(), acl->payload().SizeInBytes());
+    bframe.pdu_length().Write(kRecombinedPayloadSize);
+    bframe.channel_id().Write(kLocalCid);
+    std::copy(payload_first.begin(),
+              payload_first.end(),
+              bframe.payload().BackingStorage().begin());
+
+    std::array<uint8_t, hci_first.size()> hci_send{};
+    std::copy(hci_first.begin(), hci_first.end(), hci_send.begin());
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_send};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+    EXPECT_EQ(capture.to_host_acls, 0);
+    EXPECT_EQ(capture.channel_pdus_received, 0);
+  }
+
+  {
+    // Define and send 2nd fragment.
+    Result<emboss::AclDataFrameWriter> acl =
+        MakeEmbossWriter<emboss::AclDataFrameWriter>(hci_cont);
+    acl->header().handle().Write(kHandle);
+    acl->header().packet_boundary_flag().Write(
+        emboss::AclDataPacketBoundaryFlag::CONTINUING_FRAGMENT);
+    acl->header().broadcast_flag().Write(
+        emboss::AclDataPacketBroadcastFlag::POINT_TO_POINT);
+    // Just contains the 2nd payload with no l2cap headers.
+    acl->data_total_length().Write(kPayloadFragmentSize);
+
+    // Entire ACL payload is just the fragment.
+    std::copy(payload_cont.begin(),
+              payload_cont.end(),
+              acl->payload().BackingStorage().begin());
+
+    std::array<uint8_t, hci_cont.size()> hci_send{};
+    std::copy(hci_cont.begin(), hci_cont.end(), hci_send.begin());
+
+    H4PacketWithHci h4_send{emboss::H4PacketType::ACL_DATA, hci_send};
+    proxy.HandleH4HciFromController(std::move(h4_send));
+
+    // Recombined ACL packet should be delivered to host since channel rejected
+    // it.
+    EXPECT_EQ(capture.to_host_acls, 1);
+    // Channel received the PDU, but rejected it.
+    EXPECT_EQ(capture.channel_pdus_received, 1);
+  }
 }
 
 }  // namespace

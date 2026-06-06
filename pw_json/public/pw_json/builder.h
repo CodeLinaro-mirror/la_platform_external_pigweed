@@ -40,8 +40,7 @@
 
 namespace pw {
 
-/// @defgroup pw_json_builder_api
-/// @{
+/// @submodule{pw_json,builder_api}
 
 /// A `JsonArray` nested inside an object or array. Only provides functions for
 /// appending values to the nested array.
@@ -142,16 +141,9 @@ class JsonValue {
   /// `StartObject` was called on the `JsonBuilder`. Setting the `JsonValue` to
   /// a JSON object or array is also an error.
   ///
-  /// @returns @rst
-  ///
-  /// .. pw-status-codes::
-  ///
-  ///    OK: The value serialized successfully.
-  ///
-  ///    RESOURCE_EXHAUSTED: There is insufficient buffer space to
-  ///    serialize.
-  ///
-  /// @endrst
+  /// @returns
+  /// * @OK: The value serialized successfully.
+  /// * @RESOURCE_EXHAUSTED: There is insufficient buffer space to serialize.
   template <typename T>
   constexpr Status Set(const T& value);
 
@@ -243,15 +235,9 @@ class JsonObject {
   /// It is an error to call `Add()` if the underlying `JsonBuilder` is no
   /// longer an object.
   ///
-  /// @returns @rst
-  ///
-  /// .. pw-status-codes::
-  ///
-  ///    OK: The value was appended successfully.
-  ///
-  ///    RESOURCE_EXHAUSTED: Insufficient buffer space to serialize.
-  ///
-  /// @endrst
+  /// @returns
+  /// * @OK: The value was appended successfully.
+  /// * @RESOURCE_EXHAUSTED: Insufficient buffer space to serialize.
   template <typename T>
   constexpr JsonObject& Add(std::string_view key, const T& value);
 
@@ -310,7 +296,7 @@ class JsonBuilder : private JsonValue, private JsonArray, private JsonObject {
   /// The maximum size of the JSON string, excluding the null terminator.
   constexpr size_t max_size() const { return max_size_; }
 
-  /// True if @cpp_func{status} is @pw_status{OK}; no errors have occurred.
+  /// True if @cpp_func{status} is `pw::OkStatus()`; no errors have occurred.
   [[nodiscard]] constexpr bool ok() const { return status().ok(); }
 
   /// Returns the `JsonBuilder`'s status, which reflects the first error that
@@ -318,19 +304,13 @@ class JsonBuilder : private JsonValue, private JsonArray, private JsonObject {
   /// status remains until it is reset with `clear`, `clear_status`, or
   /// `SetValue`.
   ///
-  /// @returns @rst
-  ///
-  /// .. pw-status-codes::
-  ///
-  ///    OK: All previous updates have succeeded.
-  ///
-  ///    RESOURCE_EXHAUSTED: An update did not fit in the buffer.
-  ///
-  /// @endrst
+  /// @returns
+  /// * @OK: All previous updates have succeeded.
+  /// * @RESOURCE_EXHAUSTED: An update did not fit in the buffer.
   constexpr Status status() const { return static_cast<Status::Code>(status_); }
 
   /// Returns the status from the most recent change to the JSON. This is set
-  /// with each JSON update and may be @pw_status{OK} while `status()` is not.
+  /// with each JSON update and may be `pw::OkStatus()` while `status()` is not.
   constexpr Status last_status() const {
     return static_cast<Status::Code>(last_status_);
   }
@@ -579,7 +559,7 @@ class JsonBuffer final : public JsonBuilder {
 
   char static_buffer_[kMaxSize + 1];
 };
-/// @}
+/// @endsubmodule
 
 // Implementation details
 namespace json_impl {
@@ -676,8 +656,8 @@ constexpr StatusWithSize WriteQuotedString(std::string_view value,
   }
   // If the string might fit, try to copy it. May still run out of room due to
   // escaping.
-  const int written =
-      EscapedStringCopy(buffer + 1 /* quote */, buffer_size - kOverhead, value);
+  const int written = EscapedStringCopy(
+      buffer + 1 /* quote */, static_cast<int>(buffer_size - kOverhead), value);
   if (written < 0) {
     return StatusWithSize::ResourceExhausted();
   }
@@ -725,7 +705,8 @@ constexpr StatusWithSize SerializeJson(const T& value,
   } else if constexpr (std::is_convertible_v<T, std::string_view>) {  // strings
     return WriteQuotedString(value, buffer, remaining);
   } else if constexpr (std::is_floating_point_v<T>) {
-    return string::FloatAsIntToString(value, {buffer, remaining});
+    return string::FloatAsIntToString(static_cast<float>(value),
+                                      {buffer, remaining});
   } else if constexpr (std::is_same_v<T, bool>) {  // boolean
     return WriteString(value ? "true" : "false", buffer, remaining);
   } else if constexpr (std::is_integral_v<T>) {  // integers
@@ -962,6 +943,8 @@ constexpr bool JsonBuilder::JsonObjectAddKey(std::string_view key) {
     return false;
   }
 
+  const size_t original_size = json_size_;
+
   // If this is the first key, just drop the }. Otherwise, add a comma.
   if (size() == 2) {
     json_size_ = 1;
@@ -974,6 +957,10 @@ constexpr bool JsonBuilder::JsonObjectAddKey(std::string_view key) {
   auto written =
       json_impl::WriteQuotedString(key, &buffer_[json_size_], remaining() - 3);
   if (!written.ok()) {
+    update_status(written.status());
+    json_size_ = original_size;
+    buffer_[json_size_ - 1] = '}';
+    buffer_[json_size_] = '\0';
     return false;
   }
 

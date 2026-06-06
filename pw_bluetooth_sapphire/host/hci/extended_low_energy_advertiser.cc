@@ -22,8 +22,11 @@ namespace bt::hci {
 namespace pwemb = pw::bluetooth::emboss;
 
 ExtendedLowEnergyAdvertiser::ExtendedLowEnergyAdvertiser(
-    hci::Transport::WeakPtr hci_ptr, uint16_t max_advertising_data_length)
-    : LowEnergyAdvertiser(std::move(hci_ptr), max_advertising_data_length) {
+    hci::Transport::WeakPtr hci_ptr,
+    pw::async::Dispatcher& dispatcher,
+    uint16_t max_advertising_data_length)
+    : LowEnergyAdvertiser(
+          std::move(hci_ptr), dispatcher, max_advertising_data_length) {
   event_handler_id_ = hci()->command_channel()->AddLEMetaEventHandler(
       hci_spec::kLEAdvertisingSetTerminatedSubeventCode,
       [this](const EventPacket& event) {
@@ -101,6 +104,7 @@ std::optional<LowEnergyAdvertiser::SetAdvertisingParams>
 ExtendedLowEnergyAdvertiser::BuildSetAdvertisingParams(
     const DeviceAddress& address,
     const AdvertisingEventProperties& properties,
+    const AdvertisingOptions& options,
     pwemb::LEOwnAddressType own_address_type,
     const AdvertisingIntervalRange& interval) {
   auto packet = hci::CommandPacket::New<
@@ -143,8 +147,7 @@ ExtendedLowEnergyAdvertiser::BuildSetAdvertisingParams(
   view.own_address_type().Write(own_address_type);
   view.advertising_filter_policy().Write(
       pwemb::LEAdvertisingFilterPolicy::ALLOW_ALL);
-  view.advertising_tx_power().Write(
-      hci_spec::kLEExtendedAdvertisingTxPowerNoPreference);
+  view.advertising_tx_power().Write(options.max_tx_power);
   view.scan_request_notification_enable().Write(
       pwemb::GenericEnableParam::DISABLE);
 
@@ -498,7 +501,7 @@ void ExtendedLowEnergyAdvertiser::StartAdvertising(
   // if there is an operation currently in progress, enqueue this operation and
   // we will get to it the next time we have a chance
   if (!hci_cmd_runner().IsReady()) {
-    bt_log(INFO,
+    bt_log(DEBUG,
            "hci-le",
            "hci cmd runner not ready, queuing advertisement commands for now");
 
@@ -590,7 +593,7 @@ void ExtendedLowEnergyAdvertiser::StopAdvertising(
   // we will get to it the next time we have a chance
   if (!hci_cmd_runner().IsReady()) {
     bt_log(
-        INFO,
+        DEBUG,
         "hci-le",
         "hci cmd runner not ready, queueing stop advertising command for now");
     op_queue_.push(

@@ -89,10 +89,10 @@ class IsoStreamImpl final : public IsoStream {
                 uint8_t cis_id,
                 hci_spec::ConnectionHandle cis_handle,
                 hci::Transport::WeakPtr hci,
+                pw::async::Dispatcher& dispatcher,
                 CisEstablishedCallback on_established_cb,
                 pw::Callback<void()> on_closed_cb,
-                pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider,
-                pw::chrono::VirtualSystemClock& clock);
+                pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider);
 
   // IsoStream overrides
   bool OnCisEstablished(const hci::EventPacket& event) override;
@@ -178,11 +178,10 @@ class IsoStreamImpl final : public IsoStream {
   // Created on HCI_LE_CIS_Established event with success status.
   std::optional<hci::Connection> link_;
   hci::Transport::WeakPtr hci_;
+  pw::async::Dispatcher& dispatcher_;
 
   std::optional<pw::bluetooth_sapphire::Lease> wake_lease_;
   pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider_;
-
-  pw::chrono::VirtualSystemClock& clock_;
 
   WeakSelf<IsoStreamImpl> weak_self_;
   BT_DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(IsoStreamImpl);
@@ -193,10 +192,10 @@ IsoStreamImpl::IsoStreamImpl(
     uint8_t cis_id,
     hci_spec::ConnectionHandle cis_handle,
     hci::Transport::WeakPtr hci,
+    pw::async::Dispatcher& dispatcher,
     CisEstablishedCallback on_established_cb,
     pw::Callback<void()> on_closed_cb,
-    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider,
-    pw::chrono::VirtualSystemClock& clock)
+    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider)
     : IsoStream(),
       state_(IsoStreamState::kNotEstablished),
       cig_id_(cig_id),
@@ -207,8 +206,8 @@ IsoStreamImpl::IsoStreamImpl(
           fit::bind_member<&IsoStreamImpl::HandleCompletePacket>(this)),
       on_closed_cb_(std::move(on_closed_cb)),
       hci_(std::move(hci)),
+      dispatcher_(dispatcher),
       wake_lease_provider_(wake_lease_provider),
-      clock_(clock),
       weak_self_(this) {
   PW_CHECK(hci_.is_alive());
 
@@ -269,7 +268,8 @@ bool IsoStreamImpl::OnCisEstablished(const hci::EventPacket& event) {
                                     cis_handle = cis_hci_handle_]() {
     hci->iso_data_channel()->ClearControllerPacketCount(cis_handle);
   };
-  link_.emplace(cis_hci_handle_, hci_, std::move(on_disconnection_complete));
+  link_.emplace(
+      cis_hci_handle_, hci_, dispatcher_, std::move(on_disconnection_complete));
   link_->set_peer_disconnect_callback(
       [this](const hci::Connection&, pw::bluetooth::emboss::StatusCode) {
         bt_log(INFO, "iso", "CIS Disconnected at handle %#x", cis_hci_handle_);
@@ -303,7 +303,7 @@ bool IsoStreamImpl::OnCisEstablished(const hci::EventPacket& event) {
 
   cis_established_cb_(status, GetWeakPtr(), cis_params_);
 
-  reference_time_ = clock_.now();
+  reference_time_ = dispatcher_.now();
 
   iso_interval_usec_ = cis_params_.iso_interval *
                        CisEstablishedParameters::kIsoIntervalToMicroseconds;
@@ -383,66 +383,72 @@ void IsoStreamImpl::SetupDataPath(
   WeakSelf<IsoStreamImpl>::WeakPtr self = weak_self_.GetWeakPtr();
 
   bt_log(INFO, "iso", "sending LE_Setup_ISO_Data_Path command");
-  hci_->command_channel()->SendCommand(
-      std::move(cmd_packet),
-      [on_complete_callback = std::move(on_complete_cb),
-       self,
-       cis_handle = cis_hci_handle_,
-       target_data_path_state,
-       direction,
-       on_incoming_data_available_callback =
-           std::move(on_incoming_data_available_cb)](
-          auto, const hci::EventPacket& cmd_complete) mutable {
-        if (!self.is_alive()) {
-          on_complete_callback(kStreamClosed);
-          return;
-        }
+  hci_->command_channel()
+      ->SendCommand(
+          std::move(cmd_packet),
+          [on_complete_callback = std::move(on_complete_cb),
+           self,
+           cis_handle = cis_hci_handle_,
+           target_data_path_state,
+           direction,
+           on_incoming_data_available_callback =
+               std::move(on_incoming_data_available_cb)](
+              auto, const hci::EventPacket& cmd_complete) mutable {
+            if (!self.is_alive()) {
+              on_complete_callback(kStreamClosed);
+              return;
+            }
 
-        auto return_params =
-            cmd_complete.view<pw::bluetooth::emboss::
-                                  LESetupISODataPathCommandCompleteEventView>();
-        pw::bluetooth::emboss::StatusCode status =
-            return_params.status().Read();
-        hci_spec::ConnectionHandle connection_handle =
-            return_params.connection_handle().Read();
+            auto return_params =
+                cmd_complete
+                    .view<pw::bluetooth::emboss::
+                              LESetupISODataPathCommandCompleteEventView>();
+            pw::bluetooth::emboss::StatusCode status =
+                return_params.status().Read();
+            hci_spec::ConnectionHandle connection_handle =
+                return_params.connection_handle().Read();
 
-        if (status != pw::bluetooth::emboss::StatusCode::SUCCESS) {
-          bt_log(ERROR,
-                 "iso",
-                 "failed to setup ISO data path for handle 0x%x (status: 0x%x)",
-                 connection_handle,
-                 static_cast<uint8_t>(status));
-          *target_data_path_state = DataPathState::kNotSetUp;
-          on_complete_callback(kStreamRejectedByController);
-          return;
-        }
+            if (status != pw::bluetooth::emboss::StatusCode::SUCCESS) {
+              bt_log(ERROR,
+                     "iso",
+                     "failed to setup ISO data path for handle 0x%x (status: "
+                     "0x%x)",
+                     connection_handle,
+                     static_cast<uint8_t>(status));
+              *target_data_path_state = DataPathState::kNotSetUp;
+              on_complete_callback(kStreamRejectedByController);
+              return;
+            }
 
-        // It's hard to know what is the right thing to do here. The controller
-        // accepted our request, but we don't agree on the connection handle ID.
-        // Something is amiss, so we will refuse to consider the data path
-        // setup even though the controller may think otherwise.
-        if (connection_handle != cis_handle) {
-          bt_log(ERROR,
-                 "iso",
-                 "handle mismatch in ISO data path setup completion (expected: "
-                 "0x%x, actual: %x)",
-                 cis_handle,
-                 connection_handle);
-          *target_data_path_state = DataPathState::kNotSetUp;
-          on_complete_callback(kStreamRejectedByController);
-          return;
-        }
+            // It's hard to know what is the right thing to do here. The
+            // controller accepted our request, but we don't agree on the
+            // connection handle ID. Something is amiss, so we will refuse to
+            // consider the data path setup even though the controller may think
+            // otherwise.
+            if (connection_handle != cis_handle) {
+              bt_log(ERROR,
+                     "iso",
+                     "handle mismatch in ISO data path setup completion "
+                     "(expected: "
+                     "0x%x, actual: %x)",
+                     cis_handle,
+                     connection_handle);
+              *target_data_path_state = DataPathState::kNotSetUp;
+              on_complete_callback(kStreamRejectedByController);
+              return;
+            }
 
-        // Note that |direction| is a spec-defined value of dataflow direction
-        // relative to the controller, so this may look backwards.
-        if (direction == pw::bluetooth::emboss::DataPathDirection::OUTPUT) {
-          self->on_incoming_data_available_cb_ =
-              std::move(on_incoming_data_available_callback);
-        }
-        *target_data_path_state = DataPathState::kSetUp;
-        bt_log(INFO, "iso", "successfully set up data path");
-        on_complete_callback(kSuccess);
-      });
+            // Note that |direction| is a spec-defined value of dataflow
+            // direction relative to the controller, so this may look backwards.
+            if (direction == pw::bluetooth::emboss::DataPathDirection::OUTPUT) {
+              self->on_incoming_data_available_cb_ =
+                  std::move(on_incoming_data_available_callback);
+            }
+            *target_data_path_state = DataPathState::kSetUp;
+            bt_log(INFO, "iso", "successfully set up data path");
+            on_complete_callback(kSuccess);
+          })
+      .IgnoreError();
 }
 
 void IsoStreamImpl::ReceiveInboundPacket(pw::span<const std::byte> packet) {
@@ -574,7 +580,7 @@ void IsoStreamImpl::Send(pw::ConstByteSpan data) {
       hci_->iso_data_channel()->buffer_info().max_data_length();
 
   // Calculate the current interval sequence number
-  auto now = clock_.now();
+  auto now = dispatcher_.now();
   auto elapsed_time = now - reference_time_;
   uint64_t elapsed_usec =
       std::chrono::duration_cast<std::chrono::microseconds>(elapsed_time)
@@ -655,18 +661,18 @@ std::unique_ptr<IsoStream> IsoStream::Create(
     uint8_t cis_id,
     hci_spec::ConnectionHandle cis_handle,
     hci::Transport::WeakPtr hci,
+    pw::async::Dispatcher& dispatcher,
     CisEstablishedCallback on_established_cb,
     pw::Callback<void()> on_closed_cb,
-    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider,
-    pw::chrono::VirtualSystemClock& clock) {
+    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider) {
   return std::make_unique<IsoStreamImpl>(cig_id,
                                          cis_id,
                                          cis_handle,
                                          std::move(hci),
+                                         dispatcher,
                                          std::move(on_established_cb),
                                          std::move(on_closed_cb),
-                                         wake_lease_provider,
-                                         clock);
+                                         wake_lease_provider);
 }
 
 }  // namespace bt::iso

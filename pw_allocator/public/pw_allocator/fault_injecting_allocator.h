@@ -18,12 +18,14 @@
 
 namespace pw::allocator::test {
 
+/// @submodule{pw_allocator,impl_test}
+
 /// Forwarding allocator for injecting failures. Forwards calls to a real
 /// allocator implementation, or artificially fails if requested.
 ///
 /// @warning FaultInjectingAllocator is NOT thread safe, even if used with
 /// `SynchronizedAllocator`.
-class FaultInjectingAllocator : public Allocator {
+class FaultInjectingAllocator : public pw::Allocator {
  public:
   explicit constexpr FaultInjectingAllocator(Allocator& allocator)
       : Allocator(allocator.capabilities()),
@@ -64,7 +66,7 @@ class FaultInjectingAllocator : public Allocator {
   /// Returns a reference to the wrapped allocator.
   Allocator& real_allocator() { return allocator_; }
 
- private:
+ protected:
   void* DoAllocate(Layout layout) override {
     return allow_allocate_ ? allocator_.Allocate(layout) : nullptr;
   }
@@ -78,6 +80,7 @@ class FaultInjectingAllocator : public Allocator {
     return allow_reallocate_ ? allocator_.Reallocate(ptr, new_layout) : nullptr;
   }
 
+ private:
   Allocator& allocator_;
 
   // Flags for whether to allow calls to pass through.
@@ -85,5 +88,7 @@ class FaultInjectingAllocator : public Allocator {
   bool allow_resize_;
   bool allow_reallocate_;
 };
+
+/// @endsubmodule
 
 }  // namespace pw::allocator::test

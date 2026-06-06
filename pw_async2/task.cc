@@ -12,87 +12,227 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-#include "pw_async2/task.h"
+#include "pw_async2/internal/logging.h"
+// logging.h must be included first
 
 #include <mutex>
 
+#include "pw_allocator/allocator.h"
+#include "pw_allocator/internal/control_block.h"
 #include "pw_assert/check.h"
-#include "pw_async2/dispatcher_base.h"
+#include "pw_async2/dispatcher.h"
+#include "pw_async2/internal/config.h"
+#include "pw_async2/task.h"
+#include "pw_async2_private/yield.h"
+#include "pw_log/log.h"
+#include "pw_preprocessor/compiler.h"
+#include "pw_thread/sleep.h"
+
+#define PW_TASK_NAME_FMT() PW_LOG_TOKEN_FMT("pw_async2")
 
 namespace pw::async2 {
+
+Task::~Task() {
+  PW_DCHECK_INT_EQ(
+      state_,
+      State::kUnposted,
+      "Tasks must be deregistered before they are destroyed; "
+      "the " PW_TASK_NAME_FMT() " task is still posted to a dispatcher",
+      name_);
+}
 
 void Task::RemoveAllWakersLocked() {
   while (!wakers_.empty()) {
     Waker& waker = wakers_.front();
     wakers_.pop_front();
-    waker.task_ = nullptr;
+    waker.ClearTask();
   }
-}
-
-void Task::AddWakerLocked(Waker& waker) {
-  waker.task_ = this;
-  wakers_.push_front(waker);
-}
-
-void Task::RemoveWakerLocked(Waker& waker) {
-  wakers_.remove(waker);
-  waker.task_ = nullptr;
-#if PW_ASYNC2_DEBUG_WAIT_REASON
-  waker.wait_reason_ = log::kDefaultToken;
-#endif  // PW_ASYNC2_DEBUG_WAIT_REASON
 }
 
 bool Task::IsRegistered() const {
-  std::lock_guard lock(impl::dispatcher_lock());
-  return state_ != Task::State::kUnposted;
+  std::lock_guard lock(internal::lock());
+  return state_ != State::kUnposted;
 }
 
 void Task::Deregister() {
-  pw::sync::Mutex* task_execution_lock;
-  {
-    // Fast path: the task is not running.
-    std::lock_guard lock(impl::dispatcher_lock());
-    if (TryDeregister()) {
-      return;
-    }
-    // The task was running, so we have to wait for the task to stop being
-    // run by acquiring the `task_lock`.
-    task_execution_lock = &dispatcher_->task_execution_lock_;
+  while (!TryDeregister()) {
+    internal::YieldToAnyThread();
   }
-
-  // NOTE: there is a race here where `task_execution_lock_` may be
-  // invalidated by concurrent destruction of the dispatcher.
-  //
-  // This restriction is documented above, but is still fairly footgun-y.
-  std::lock_guard task_lock(*task_execution_lock);
-  std::lock_guard lock(impl::dispatcher_lock());
-  PW_CHECK(TryDeregister());
 }
 
 bool Task::TryDeregister() {
+  // This function does not use std::lock_guard since the UnpostAndReleaseRef
+  // function releases the lock. Lock correctness is ensured by Clang's
+  // thread safety annotations.
+  internal::lock().lock();
+
   switch (state_) {
-    case Task::State::kUnposted:
+    case State::kUnposted:
+      internal::lock().unlock();
       return true;
-    case Task::State::kSleeping:
+    case State::kSleeping:
       dispatcher_->RemoveSleepingTaskLocked(*this);
       break;
-    case Task::State::kRunning:
+    case State::kWokenWhileRunning:
+      dispatcher_->RemoveWokenTaskLocked(*this);
+      [[fallthrough]];
+    case State::kRunning:
+      // Mark the task as deregistered. The dispatcher thread running the task
+      // completes deregistration and moves the task to the unposted state.
+      state_ = State::kDeregisteredButRunning;
+      [[fallthrough]];
+    case State::kDeregisteredButRunning:
+      internal::lock().unlock();
       return false;
-    case Task::State::kWoken:
+    case State::kWoken:
       dispatcher_->RemoveWokenTaskLocked(*this);
       break;
   }
-  state_ = Task::State::kUnposted;
-  RemoveAllWakersLocked();
 
-  // Wake the dispatcher up if this was the last task so that it can see that
-  // all tasks have completed.
-  if (dispatcher_->woken_.empty() && dispatcher_->sleeping_.empty() &&
-      dispatcher_->wants_wake_) {
-    dispatcher_->Wake();
-  }
-  dispatcher_ = nullptr;
+  dispatcher_->DeregisterTask(*this);
   return true;
+}
+
+void Task::Join() {
+  while (true) {
+    {
+      std::lock_guard lock(internal::lock());
+      if (state_ == State::kUnposted) {
+        return;
+      }
+    }
+    internal::YieldToAnyThread();
+  }
+}
+
+allocator::internal::ControlBlock* Task::Unpost() {
+  state_ = State::kUnposted;
+  dispatcher_ = nullptr;
+  RemoveAllWakersLocked();
+  return std::exchange(control_block_, nullptr);
+}
+
+void Task::UnpostAndReleaseRef() {
+  allocator::internal::ControlBlock* const control_block = Unpost();
+  internal::lock().unlock();
+
+  if (control_block != nullptr) {
+    ReleaseSharedRef(control_block);
+  }
+}
+
+void Task::UnpostAndReleaseRefFromDispatcherDestructor() {
+  allocator::internal::ControlBlock* const control_block = Unpost();
+  if (control_block != nullptr) {
+    internal::lock().unlock();
+    ReleaseSharedRef(control_block);
+    internal::lock().lock();
+  }
+}
+
+// Called by the dispatcher to run this task.
+RunTaskResult Task::RunInDispatcher() {
+  PW_LOG_DEBUG("Dispatcher running task " PW_TASK_NAME_FMT() ":%p",
+               name_,
+               static_cast<const void*>(this));
+
+  // Reset the waker requirement flag before every run.
+  waker_requirement_ = kWakerNeeded;
+
+  // The task is pended without the lock held.
+  const bool complete = Pend(*this).IsReady();
+
+  // This function does not use std::lock_guard since the UnpostAndReleaseRef
+  // function releases the lock. Lock correctness is ensured by Clang's
+  // thread safety annotations.
+  internal::lock().lock();
+
+  if (complete || state_ == State::kDeregisteredButRunning) {
+    switch (state_) {
+      case State::kUnposted:
+        // Invalid state -- if unregistered from another thread, the state
+        // becomes kDeregisteredButRunning.
+      case State::kSleeping:
+        // If the task is sleeping, then another thread must have run the
+        // dispatcher, which is invalid.
+        PW_DASSERT(false);
+        PW_UNREACHABLE;
+      case State::kRunning:
+      case State::kDeregisteredButRunning:
+        break;
+      case State::kWokenWhileRunning:
+      case State::kWoken:
+        dispatcher_->RemoveWokenTaskLocked(*this);
+        break;
+    }
+    PW_LOG_DEBUG("Task " PW_TASK_NAME_FMT() ":%p completed",
+                 name_,
+                 static_cast<const void*>(this));
+
+    UnpostAndReleaseRef();
+    return RunTaskResult::kCompleted;
+  }
+
+  if (state_ == State::kRunning) {
+    PW_LOG_DEBUG(
+        "Dispatcher adding task " PW_TASK_NAME_FMT() ":%p to sleep queue",
+        name_,
+        static_cast<const void*>(this));
+
+    if (waker_requirement_ == kWakerNeeded) {
+      PW_CHECK(!wakers_.empty(),
+               "Task " PW_TASK_NAME_FMT()
+               ":%p returned Pending() without registering a waker",
+               name_,
+               static_cast<const void*>(this));
+      state_ = State::kSleeping;
+      dispatcher_->AddSleepingTaskLocked(*this);
+    } else {
+      state_ = State::kUnposted;
+      dispatcher_ = nullptr;
+    }
+  } else if (state_ == State::kWokenWhileRunning) {
+    state_ = State::kWoken;
+  }
+  internal::lock().unlock();
+
+  PW_LOG_DEBUG(
+      "Task " PW_TASK_NAME_FMT() ":%p finished its run and is still pending",
+      name_,
+      static_cast<const void*>(this));
+  return RunTaskResult::kActive;
+}
+
+void Task::Wake() {
+  PW_LOG_DEBUG("Dispatcher waking task " PW_TASK_NAME_FMT() ":%p",
+               name_,
+               static_cast<const void*>(this));
+
+  switch (state_) {
+    case State::kUnposted:
+      PW_UNREACHABLE;
+    case State::kSleeping:
+      dispatcher_->RemoveSleepingTaskLocked(*this);
+      // Wake away!
+      state_ = State::kWoken;
+      break;
+    case State::kRunning:
+      // Wake again to indicate that this task should be run once more,
+      // as the state of the world may have changed since the task
+      // started running.
+      state_ = State::kWokenWhileRunning;
+      break;
+    case State::kDeregisteredButRunning:
+      internal::lock().unlock();
+      return;  // Do nothing: will be deregistered when the run finishes
+    case State::kWokenWhileRunning:
+    case State::kWoken:
+      // Do nothing: this has already been woken.
+      internal::lock().unlock();
+      return;
+  }
+  dispatcher_->AddWokenTaskLocked(*this);
+  dispatcher_->Wake();
 }
 
 }  // namespace pw::async2

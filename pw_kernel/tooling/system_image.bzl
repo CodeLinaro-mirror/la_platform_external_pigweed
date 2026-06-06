@@ -23,6 +23,9 @@ def _target_transition_impl(_, attr):
     flags = {
         "//command_line_option:platforms": str(attr.platform),
         str(Label("//pw_kernel/target:system_config_file")): str(attr.system_config),
+        str(Label("//pw_kernel/userspace:userspace_build")): attr.userspace,
+        # Only unittests should ever enable tests
+        str(Label("//pw_kernel:enable_tests")): False,
     }
 
     return flags
@@ -33,6 +36,32 @@ _target_transition = transition(
     outputs = [
         "//command_line_option:platforms",
         str(Label("//pw_kernel/target:system_config_file")),
+        str(Label("//pw_kernel/userspace:userspace_build")),
+        str(Label("//pw_kernel:enable_tests")),
+    ],
+)
+
+def _app_target_transition_impl(_, attr):
+    flags = {
+        "//command_line_option:platforms": str(attr.platform),
+        str(Label("//pw_kernel/target:system_config_file")): str(attr.system_config),
+        str(Label("//pw_kernel/userspace:userspace_build")): True,
+        str(Label("//pw_kernel/userspace:is_app_build")): True,
+        # Only unittests should ever enable tests
+        str(Label("//pw_kernel:enable_tests")): False,
+    }
+
+    return flags
+
+_app_target_transition = transition(
+    implementation = _app_target_transition_impl,
+    inputs = [],
+    outputs = [
+        "//command_line_option:platforms",
+        str(Label("//pw_kernel/target:system_config_file")),
+        str(Label("//pw_kernel/userspace:userspace_build")),
+        str(Label("//pw_kernel/userspace:is_app_build")),
+        str(Label("//pw_kernel:enable_tests")),
     ],
 )
 
@@ -87,13 +116,13 @@ def _system_image_impl(ctx):
         SystemImageInfo(bin = output_bin, elf = output_elf),
     ]
 
-system_image = rule(
+_system_image = rule(
     implementation = _system_image_impl,
     executable = True,
     attrs = {
         "apps": attr.label_list(
             doc = "List of application images.",
-            cfg = _target_transition,
+            cfg = _app_target_transition,
         ),
         "kernel": attr.label(
             doc = "Kernel image.",
@@ -109,6 +138,10 @@ system_image = rule(
             doc = "Optional System config file which defines the system.",
             allow_single_file = True,
         ),
+        "userspace": attr.bool(
+            doc = "Whether to include userspace support in the kernel.",
+            default = True,
+        ),
         "_system_assembler": attr.label(
             executable = True,
             cfg = "exec",
@@ -117,5 +150,50 @@ system_image = rule(
     },
     toolchains = use_cpp_toolchain(),
     fragments = ["cpp"],
-    doc = "Assemble a system image combining apps and kernel",
+    doc = "Assemble a system image combining apps and kernel.",
+)
+
+def system_image(name, userspace = True, **kwargs):
+    target_compatible_with = kwargs.pop("target_compatible_with", [])
+
+    if userspace:
+        target_compatible_with = target_compatible_with + select({
+            "@pigweed//pw_kernel/userspace:no_userspace_support": ["@platforms//:incompatible"],
+            "//conditions:default": [],
+        })
+
+    _system_image(
+        name = name,
+        userspace = userspace,
+        target_compatible_with = target_compatible_with,
+        **kwargs
+    )
+
+def _system_image_test_impl(ctx):
+    executable_symlink = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.symlink(
+        output = executable_symlink,
+        target_file = ctx.attr.image[SystemImageInfo].elf,
+    )
+
+    return [
+        DefaultInfo(
+            executable = executable_symlink,
+            runfiles = ctx.attr.image[DefaultInfo].default_runfiles,
+        ),
+    ]
+
+system_image_test = rule(
+    implementation = _system_image_test_impl,
+    test = True,
+    attrs = {
+        "image": attr.label(
+            doc = "The system_image target to test.",
+            mandatory = True,
+            providers = [DefaultInfo],
+            executable = True,
+            cfg = "target",
+        ),
+    },
+    doc = "Defines a test for a system_image target.",
 )

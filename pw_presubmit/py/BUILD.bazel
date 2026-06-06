@@ -15,16 +15,32 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@bazel_skylib//rules:native_binary.bzl", "native_binary")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_python//python/entry_points:py_console_script_binary.bzl", "py_console_script_binary")
 load("//pw_build:pw_py_importable_runfile.bzl", "pw_py_importable_runfile")
-load("//pw_build:python.bzl", "pw_py_binary", "pw_py_test")
+load("//pw_build:python.bzl", "pw_py_binary", "pw_py_library", "pw_py_test")
 
 package(default_visibility = ["//visibility:public"])
 
 licenses(["notice"])
 
-py_library(
+pw_py_library(
+    name = "core",
+    srcs = [
+        "pw_presubmit/private/__init__.py",
+        "pw_presubmit/private/check.py",
+        "pw_presubmit/private/events.py",
+        "pw_presubmit/private/result.py",
+        "pw_presubmit/private/step.py",
+        "pw_presubmit/private/tools.py",
+    ],
+    imports = ["."],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//pw_cli/py",
+    ],
+)
+
+pw_py_library(
     name = "pw_presubmit",
     srcs = [
         "pw_presubmit/__init__.py",
@@ -46,9 +62,12 @@ py_library(
         "pw_presubmit/ninja_parser.py",
         "pw_presubmit/npm_presubmit.py",
         "pw_presubmit/owners_checks.py",
-        "pw_presubmit/pigweed_presubmit.py",
         "pw_presubmit/presubmit.py",
         "pw_presubmit/presubmit_context.py",
+        "pw_presubmit/private/build_common.py",
+        "pw_presubmit/private/orchestrator.py",
+        "pw_presubmit/private/v2_cli.py",
+        "pw_presubmit/pw_internal_namespace.py",
         "pw_presubmit/python_checks.py",
         "pw_presubmit/repo.py",
         "pw_presubmit/shell_checks.py",
@@ -56,25 +75,61 @@ py_library(
         "pw_presubmit/todo_check.py",
         "pw_presubmit/tools.py",
         "pw_presubmit/upstream_checks.py",
+        "pw_presubmit/v2.py",
     ],
     imports = ["."],
-    # TODO: b/433321728 - Imports private parts of pw_env_setup.
-    tags = [
-        "nomypy",
-        "nopylint",
-    ],
     deps = [
+        ":core",
         ":format_core",
         "//pw_build/py:pw_build",
-        "//pw_cli/py:pw_cli",
+        "//pw_build/py:pw_project_builder",
+        "//pw_cli/py",
         "//pw_config_loader/py:pw_config_loader",
         "//pw_env_setup/py:pw_env_setup",
-        "//pw_package/py:pw_package",
         "@rules_python//python/runfiles",
     ],
 )
 
-py_library(
+# Use a separate library to isolate the pw_package and transitive
+# pw_env_setup_private deps, which are not supported in the Bazel build.
+pw_py_library(
+    name = "build_with_pw_package",
+    srcs = ["pw_presubmit/build_with_pw_package.py"],
+    imports = ["."],
+    deps = [
+        ":pw_presubmit",
+        "//pw_package/py:pw_package",
+    ],
+)
+
+pw_py_library(
+    name = "pigweed_presubmit",
+    srcs = ["pw_presubmit/pigweed_presubmit.py"],
+    imports = ["."],
+    visibility = ["//pw_build/py:__pkg__"],
+    deps = [
+        ":build_with_pw_package",
+        ":core",
+        ":pw_presubmit",
+        ":upstream_programs",
+        "//pw_cli/py",
+        "//pw_env_setup/py:pw_env_setup_private",
+        "//pw_package/py:pw_package",
+    ],
+)
+
+pw_py_library(
+    name = "upstream_programs",
+    srcs = ["pw_presubmit/private/upstream_programs.py"],
+    imports = ["."],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":formatters",
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_library(
     name = "format_core",
     srcs = [
         "pw_presubmit/format/__init__.py",
@@ -105,7 +160,7 @@ py_library(
     imports = ["."],
     visibility = ["//visibility:private"],
     deps = [
-        "//pw_cli/py:pw_cli",
+        "//pw_cli/py",
         "//pw_config_loader/py:pw_config_loader",
     ],
 )
@@ -156,7 +211,7 @@ pw_py_importable_runfile(
 
 pw_py_importable_runfile(
     name = "prettier_runfiles",
-    src = "//:prettier",
+    src = "//pw_web:prettier",
     executable = True,
     tags = ["manual"],
     visibility = ["//visibility:private"],
@@ -404,17 +459,19 @@ write_file(
     visibility = ["//visibility:private"],
 )
 
-pw_py_binary(
-    name = "format",
-    srcs = ["pigweed_format/__main__.py"],
+pw_py_library(
+    name = "formatters",
+    srcs = [
+        "pw_presubmit/format/formatters.py",
+        "pw_presubmit/format/step.py",
+    ],
     data = [
         ":disabled_formatters",
     ],
-    main = "pigweed_format/__main__.py",
     deps = [
+        ":core",
         ":format_core",
         "//pw_build/py:pw_build",
-        "@rules_python//python/runfiles",
     ] + select({
         ":python_formatter_is_enabled": [":black_runfiles"],
         "//conditions:default": [],
@@ -444,9 +501,30 @@ pw_py_binary(
 )
 
 pw_py_binary(
+    name = "format",
+    srcs = ["pigweed_format/__main__.py"],
+    main = "pigweed_format/__main__.py",
+    deps = [
+        ":formatters",
+        "//pw_build/py:pw_build",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+pw_py_binary(
     name = "local_presubmit",
-    srcs = ["pw_presubmit/pigweed_local_presubmit.py"],
-    main = "pw_presubmit/pigweed_local_presubmit.py",
+    srcs = ["pigweed_local_presubmit.py"],
+    main = "pigweed_local_presubmit.py",
+    deps = [
+        ":pw_presubmit",
+        ":upstream_programs",
+    ],
+)
+
+pw_py_binary(
+    name = "keep_sorted",
+    srcs = ["pw_presubmit/keep_sorted.py"],
+    main = "pw_presubmit/keep_sorted.py",
     deps = [":pw_presubmit"],
 )
 
@@ -458,7 +536,7 @@ pw_py_test(
     ],
 )
 
-py_library(
+pw_py_library(
     name = "format_testing_utils",
     srcs = ["format_testing_utils.py"],
     deps = ["//pw_cli/py:pw_cli"],
@@ -479,24 +557,22 @@ pw_py_test(
 pw_py_test(
     name = "bazel_format_test",
     srcs = ["bazel_format_test.py"],
-    # TODO(b/314139942): Requires buildifier on the path.
     data = [
         "pw_presubmit/format/test_data/bazel_test_data.bazel",
         "pw_presubmit/format/test_data/bazel_test_data_golden.bazel",
         "pw_presubmit/format/test_data/malformed_file.txt",
     ],
-    tags = ["manual"],
     deps = [
+        ":buildifier_runfiles",
         ":format_testing_utils",
         ":pw_presubmit",
+        "//pw_build/py:pw_build",
     ],
 )
 
 pw_py_test(
     name = "context_test",
     srcs = ["context_test.py"],
-    # TODO(b/374120469): Make PW_PROJECT_ROOT optional for pw presubmit
-    tags = ["manual"],
     deps = [
         ":pw_presubmit",
     ],
@@ -513,16 +589,16 @@ pw_py_test(
 pw_py_test(
     name = "cpp_format_test",
     srcs = ["cpp_format_test.py"],
-    # TODO(b/314139942): Requires clang-format on the path.
     data = [
         "pw_presubmit/format/test_data/clang_format_config",
         "pw_presubmit/format/test_data/cpp_test_data.cc",
         "pw_presubmit/format/test_data/cpp_test_data_golden.cc",
     ],
-    tags = ["manual"],
     deps = [
         ":format_testing_utils",
         ":pw_presubmit",
+        "//pw_build/py:pw_build",
+        "@llvm_toolchain//:py_clang_format",
     ],
 )
 
@@ -535,9 +611,19 @@ pw_py_test(
 )
 
 pw_py_test(
+    name = "format_step_test",
+    srcs = ["format_step_test.py"],
+    deps = [
+        ":formatters",
+        ":pw_presubmit",
+        ":upstream_programs",
+    ],
+)
+
+pw_py_test(
     name = "gitmodules_test",
     srcs = ["gitmodules_test.py"],
-    # TODO(b/314139942): Requires git on the path.
+    # TODO: b/314139942 - Requires git on the path.
     tags = ["manual"],
     deps = [
         ":pw_presubmit",
@@ -552,11 +638,11 @@ pw_py_test(
         "pw_presubmit/format/test_data/gn_test_data_golden.gn",
         "pw_presubmit/format/test_data/malformed_file.txt",
     ],
-    # TODO(b/314139942): Requires GN on the path.
-    tags = ["manual"],
     deps = [
         ":format_testing_utils",
+        ":gn_runfiles",
         ":pw_presubmit",
+        "//pw_build/py:pw_build",
     ],
 )
 
@@ -593,18 +679,52 @@ pw_py_test(
 )
 
 pw_py_test(
+    name = "step_test",
+    srcs = ["step_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
+    name = "orchestrator_test",
+    srcs = ["orchestrator_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
+    name = "v2_cli_test",
+    srcs = ["v2_cli_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
+    name = "examples_test",
+    srcs = ["examples.py"],
+    main = "examples.py",
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
     name = "python_format_test",
     srcs = ["python_format_test.py"],
     data = [
+        "pw_presubmit/format/test_data/black_config.toml",
         "pw_presubmit/format/test_data/malformed_file.txt",
         "pw_presubmit/format/test_data/python_test_data.py",
         "pw_presubmit/format/test_data/python_test_data_golden.py",
     ],
-    # TODO(b/314139942): Requires black on the path.
-    tags = ["manual"],
     deps = [
+        ":black_runfiles",
         ":format_testing_utils",
         ":pw_presubmit",
+        "//pw_build/py:pw_build",
         "@pigweed_python_packages//black",
     ],
 )
@@ -656,6 +776,9 @@ pw_py_test(
     ],
     deps = [
         ":format_core",
+        ":format_testing_utils",
+        "//pw_build/py:pw_build",
+        "@llvm_toolchain//:py_clang_format",
     ],
 )
 
@@ -676,6 +799,14 @@ pw_py_test(
 )
 
 pw_py_test(
+    name = "upstream_checks_test",
+    srcs = ["upstream_checks_test.py"],
+    deps = [
+        ":pw_presubmit",
+    ],
+)
+
+pw_py_test(
     name = "tools_test",
     srcs = ["tools_test.py"],
     deps = [
@@ -690,4 +821,10 @@ native_binary(
     src = ":format",
     args = ["--check"],
     tags = ["manual"],
+)
+
+filegroup(
+    name = "examples",
+    srcs = ["examples.py"],
+    visibility = ["//pw_presubmit:__subpackages__"],
 )

@@ -118,5 +118,4 @@ Get started
 -------------
 API reference
 -------------
-.. doxygengroup:: pw_alignment
-   :members:
+Moved: :cc:`pw_alignment`

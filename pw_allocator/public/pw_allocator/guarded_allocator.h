@@ -50,7 +50,7 @@ namespace internal {
 /// Since this base class is only concerned with adjusting layouts and sizes
 /// and is agnostic to specific allocator and block details, all of its methods
 /// are static.
-class GenericGuardedAllocator : public Allocator {
+class GenericGuardedAllocator : public pw::Allocator {
  protected:
   constexpr explicit GenericGuardedAllocator(const Capabilities& capabilities)
       : Allocator(capabilities) {}
@@ -84,6 +84,8 @@ class GenericGuardedAllocator : public Allocator {
 };
 
 }  // namespace internal
+
+/// @submodule{pw_allocator,forwarding}
 
 /// GuardedAllocator that can detect heap overflows in a thread-safe manner.
 ///
@@ -144,15 +146,12 @@ class GuardedAllocator : public internal::GenericGuardedAllocator {
   /// suffix.
   void* ValidateAll();
 
- private:
+ protected:
   /// @copydoc Allocator::Allocate
   void* DoAllocate(Layout layout) override;
 
   /// @copydoc Allocator::Deallocate
   void DoDeallocate(void* ptr) override;
-
-  /// @copydoc Allocator::Deallocate
-  void DoDeallocate(void* ptr, Layout) override { DoDeallocate(ptr); }
 
   /// @copydoc Allocator::Resize
   bool DoResize(void* ptr, size_t new_size) override;
@@ -160,6 +159,7 @@ class GuardedAllocator : public internal::GenericGuardedAllocator {
   /// @copydoc Deallocator::GetInfo
   Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) const override;
 
+ private:
   LockType lock_;
   sync::Borrowable<BlockAllocatorType, LockType> borrowable_;
 
@@ -168,6 +168,8 @@ class GuardedAllocator : public internal::GenericGuardedAllocator {
   // safety analysis.
   BlockType* block_;
 };
+
+/// @}
 
 // Template method implementations.
 
@@ -192,7 +194,7 @@ void* GuardedAllocator<BlockAllocatorType, LockType>::ValidateOne() {
 
   // Find the next used block.
   BlockType* prev = block_;
-  while (!block_->Used()) {
+  while (block_->IsFree()) {
     BlockType* next = block_->Next();
     if (next == end) {
       // Loop around.
@@ -215,7 +217,7 @@ template <typename BlockAllocatorType, typename LockType>
 void* GuardedAllocator<BlockAllocatorType, LockType>::ValidateAll() {
   auto allocator = borrowable_.acquire();
   for (BlockType* block : allocator->blocks()) {
-    if (!block->Used()) {
+    if (block->IsFree()) {
       continue;
     }
     void* ptr = block->UsableSpace();
@@ -240,7 +242,7 @@ void* GuardedAllocator<BlockAllocatorType, LockType>::DoAllocate(
 
   // Bytes may be shifted to the previous block.
   BlockType* prev = block->Prev();
-  if (prev != nullptr && prev->Used()) {
+  if (prev != nullptr && !prev->IsFree()) {
     Base::AddSuffix(prev->UsableSpace(), prev->InnerSize());
   }
 
@@ -262,7 +264,7 @@ void GuardedAllocator<BlockAllocatorType, LockType>::DoDeallocate(void* ptr) {
   allocator->Deallocate(ptr);
 
   // Bytes may have been shifted from the previous block.
-  if (prev != nullptr && prev->Used()) {
+  if (prev != nullptr && !prev->IsFree()) {
     Base::AddSuffix(prev->UsableSpace(), prev->InnerSize());
   }
 }

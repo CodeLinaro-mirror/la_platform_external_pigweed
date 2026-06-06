@@ -14,8 +14,11 @@
 
 #include "pw_clock_tree/clock_tree.h"
 
+#include "pw_clock_tree/external_source.h"
 #include "pw_preprocessor/util.h"
 #include "pw_unit_test/framework.h"
+
+using namespace std::chrono_literals;
 
 namespace pw::clock_tree {
 namespace {
@@ -453,6 +456,49 @@ TEST(ClockTree, ClockDividerSetBlocking) {
 
 TEST(ClockTree, ClockDividerSetNonBlocking) {
   TestClockDividerSet<ElementNonBlockingMightFail>();
+}
+
+template <typename ElementType>
+class DependentElementTest : public DependentElement<ElementType> {
+ public:
+  template <typename SourceType>
+  constexpr DependentElementTest(SourceType& source)
+      : DependentElement<ElementType>(source) {}
+
+  using DependentElement<ElementType>::SetSource;
+
+ private:
+  pw::Status DoEnable() final { return pw::OkStatus(); }
+
+  pw::Status DoDisable() final { return pw::OkStatus(); }
+};
+
+TEST(ClockTree, DependentElementSetSource) {
+  ClockSourceTest<ElementNonBlockingCannotFail> source_a;
+  ClockSourceTest<ElementBlocking> source_b;
+  DependentElementTest<ElementBlocking> dependent(source_a);
+
+  EXPECT_EQ(source_a.ref_count(), 0u);
+  EXPECT_EQ(source_b.ref_count(), 0u);
+
+  // Set source to a and acquire
+  dependent.SetSource(source_a);
+  PW_TEST_EXPECT_OK(dependent.Acquire());
+  EXPECT_EQ(source_a.ref_count(), 1u);
+
+  // Release
+  PW_TEST_EXPECT_OK(dependent.Release());
+  EXPECT_EQ(source_a.ref_count(), 0u);
+
+  // Set source to b and acquire
+  dependent.SetSource(source_b);
+  PW_TEST_EXPECT_OK(dependent.Acquire());
+  EXPECT_EQ(source_a.ref_count(), 0u);
+  EXPECT_EQ(source_b.ref_count(), 1u);
+
+  // Release
+  PW_TEST_EXPECT_OK(dependent.Release());
+  EXPECT_EQ(source_b.ref_count(), 0u);
 }
 
 // Validate that if the `DoEnable` function fails that gets called as part
@@ -904,13 +950,42 @@ TEST(ClockTree, ClockFailureRelease2NonBlocking) {
 
 TEST(ClockTree, ElementMayBlock) {
   ClockSourceTest<ElementNonBlockingCannotFail> clock_non_blocking_cannot_fail;
-  EXPECT_FALSE(clock_non_blocking_cannot_fail.may_block());
+  EXPECT_FALSE(clock_non_blocking_cannot_fail.kMayBlock);
 
   ClockSourceTest<ElementNonBlockingMightFail> clock_non_blocking_might_fail;
-  EXPECT_FALSE(clock_non_blocking_might_fail.may_block());
+  EXPECT_FALSE(clock_non_blocking_might_fail.kMayBlock);
 
   ClockSourceTest<ElementBlocking> clock_blocking;
-  EXPECT_TRUE(clock_blocking.may_block());
+  EXPECT_TRUE(clock_blocking.kMayBlock);
+
+  Element& element_non_blocking_cannot_fail = clock_non_blocking_cannot_fail;
+  EXPECT_TRUE(element_non_blocking_cannot_fail.kMayBlock);
+
+  Element& element_non_blocking_might_fail = clock_non_blocking_might_fail;
+  EXPECT_TRUE(element_non_blocking_might_fail.kMayBlock);
+
+  Element& element_blocking = clock_blocking;
+  EXPECT_TRUE(element_blocking.kMayBlock);
+}
+
+TEST(ClockTree, ElementMayFail) {
+  ClockSourceTest<ElementNonBlockingCannotFail> clock_non_blocking_cannot_fail;
+  EXPECT_FALSE(clock_non_blocking_cannot_fail.kMayFail);
+
+  ClockSourceTest<ElementNonBlockingMightFail> clock_non_blocking_might_fail;
+  EXPECT_TRUE(clock_non_blocking_might_fail.kMayFail);
+
+  ClockSourceTest<ElementBlocking> clock_blocking;
+  EXPECT_TRUE(clock_blocking.kMayFail);
+
+  Element& element_non_blocking_cannot_fail = clock_non_blocking_cannot_fail;
+  EXPECT_TRUE(element_non_blocking_cannot_fail.kMayFail);
+
+  Element& element_non_blocking_might_fail = clock_non_blocking_might_fail;
+  EXPECT_TRUE(element_non_blocking_might_fail.kMayFail);
+
+  Element& element_blocking = clock_blocking;
+  EXPECT_TRUE(element_blocking.kMayFail);
 }
 
 TEST(ClockTree, ClockDividerMayBlock) {
@@ -923,16 +998,38 @@ TEST(ClockTree, ClockDividerMayBlock) {
   ClockDividerTest<ElementNonBlockingCannotFail>
       clock_divider_non_blocking_cannot_fail(
           clock_non_blocking_cannot_fail, 1, 1, test_data);
-  EXPECT_FALSE(clock_divider_non_blocking_cannot_fail.may_block());
+  EXPECT_FALSE(clock_divider_non_blocking_cannot_fail.kMayBlock);
 
   ClockDividerTest<ElementNonBlockingMightFail>
       clock_divider_non_blocking_might_fail(
           clock_non_blocking_might_fail, 1, 1, test_data);
-  EXPECT_FALSE(clock_divider_non_blocking_might_fail.may_block());
+  EXPECT_FALSE(clock_divider_non_blocking_might_fail.kMayBlock);
 
   ClockDividerTest<ElementBlocking> clock_divider_blocking(
       clock_blocking, 1, 1, test_data);
-  EXPECT_TRUE(clock_divider_blocking.may_block());
+  EXPECT_TRUE(clock_divider_blocking.kMayBlock);
+}
+
+TEST(ClockTree, ClockDividerMayFail) {
+  struct clock_divider_test_data test_data;
+
+  ClockSourceTest<ElementNonBlockingCannotFail> clock_non_blocking_cannot_fail;
+  ClockSourceTest<ElementNonBlockingMightFail> clock_non_blocking_might_fail;
+  ClockSourceTest<ElementBlocking> clock_blocking;
+
+  ClockDividerTest<ElementNonBlockingCannotFail>
+      clock_divider_non_blocking_cannot_fail(
+          clock_non_blocking_cannot_fail, 1, 1, test_data);
+  EXPECT_FALSE(clock_divider_non_blocking_cannot_fail.kMayFail);
+
+  ClockDividerTest<ElementNonBlockingMightFail>
+      clock_divider_non_blocking_might_fail(
+          clock_non_blocking_might_fail, 1, 1, test_data);
+  EXPECT_TRUE(clock_divider_non_blocking_might_fail.kMayFail);
+
+  ClockDividerTest<ElementBlocking> clock_divider_blocking(
+      clock_blocking, 1, 1, test_data);
+  EXPECT_TRUE(clock_divider_blocking.kMayFail);
 }
 
 // Validate the behavior of the ClockSourceNoOp class
@@ -986,6 +1083,71 @@ TEST(ClockTree, ClockSourceNoOp) {
 
   clock_divider_a.Release();
   EXPECT_EQ(clock_source_no_op.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  EXPECT_EQ(test_data.num_calls, test_data.num_expected_calls);
+}
+
+// Validate the behavior of the ClockSourceNoOpBlocking class
+TEST(ClockTree, ClockSourceNoOpBlocking) {
+  const uint32_t kClockDividerA = 23;
+  const uint32_t kClockDividerB = 42;
+
+  struct clock_divider_test_call_data call_data[] = {
+      {kClockDividerA, 2, ClockOperation::kAcquire, pw::OkStatus()},
+      {kClockDividerB, 4, ClockOperation::kAcquire, pw::OkStatus()},
+      {kClockDividerB, 4, ClockOperation::kRelease, pw::OkStatus()},
+      {kClockDividerA, 2, ClockOperation::kRelease, pw::OkStatus()}};
+
+  struct clock_divider_test_data test_data;
+  INIT_TEST_DATA(test_data, call_data);
+
+  ClockSourceNoOpBlocking clock_source_no_op_blocking;
+  ClockDividerTest<ElementBlocking> clock_divider_a(
+      clock_source_no_op_blocking, kClockDividerA, 2, test_data);
+  ClockDividerTest<ElementBlocking> clock_divider_b(
+      clock_source_no_op_blocking, kClockDividerB, 4, test_data);
+
+  EXPECT_EQ(clock_source_no_op_blocking.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  pw::Status status;
+
+  status = clock_divider_a.Acquire();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(clock_source_no_op_blocking.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  status = clock_divider_a.Acquire();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(clock_source_no_op_blocking.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 2u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  status = clock_divider_b.Acquire();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(clock_source_no_op_blocking.ref_count(), 2u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 2u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 1u);
+
+  status = clock_divider_b.Release();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(clock_source_no_op_blocking.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 2u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  status = clock_divider_a.Release();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(clock_source_no_op_blocking.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  status = clock_divider_a.Release();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(clock_source_no_op_blocking.ref_count(), 0u);
   EXPECT_EQ(clock_divider_a.ref_count(), 0u);
   EXPECT_EQ(clock_divider_b.ref_count(), 0u);
 
@@ -1211,5 +1373,117 @@ TEST(OptionalElement, PassesThroughStatus) {
   EXPECT_EQ(op.Release(), Status::Unavailable());
 }
 
+TEST(ClockTreeDeathTest, ReleaseWithoutAcquireCrashes) {
+  ClockSourceTest<ElementBlocking> clock_a;
+  EXPECT_DEATH_IF_SUPPORTED(clock_a.Release().IgnoreError(), ".*");
+
+  ClockSourceTest<ElementNonBlockingMightFail> clock_b;
+  EXPECT_DEATH_IF_SUPPORTED(clock_b.Release().IgnoreError(), ".*");
+}
+
+class TestDigitalOut : public pw::digital_io::DigitalOut {
+ public:
+  TestDigitalOut() {}
+
+ private:
+  Status DoEnable(bool) override { return OkStatus(); }
+  Status DoSetState(pw::digital_io::State) override { return OkStatus(); }
+};
+
+static void TestExternalClockSource(
+    ExternalClockSource& external_clock_source) {
+  const uint32_t kClockDividerA = 23;
+  const uint32_t kClockDividerB = 42;
+
+  struct clock_divider_test_call_data call_data[] = {
+      {kClockDividerA, 2, ClockOperation::kAcquire, pw::OkStatus()},
+      {kClockDividerB, 4, ClockOperation::kAcquire, pw::OkStatus()},
+      {kClockDividerB, 4, ClockOperation::kRelease, pw::OkStatus()},
+      {kClockDividerA, 2, ClockOperation::kRelease, pw::OkStatus()}};
+
+  struct clock_divider_test_data test_data;
+  INIT_TEST_DATA(test_data, call_data);
+
+  ClockDividerTest<ElementBlocking> clock_divider_a(
+      external_clock_source, kClockDividerA, 2, test_data);
+  ClockDividerTest<ElementBlocking> clock_divider_b(
+      external_clock_source, kClockDividerB, 4, test_data);
+
+  EXPECT_EQ(external_clock_source.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  pw::Status status;
+
+  status = clock_divider_a.Acquire();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(external_clock_source.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  status = clock_divider_a.Acquire();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(external_clock_source.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 2u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  status = clock_divider_b.Acquire();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(external_clock_source.ref_count(), 2u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 2u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 1u);
+
+  status = clock_divider_b.Release();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(external_clock_source.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 2u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  status = clock_divider_a.Release();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(external_clock_source.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 1u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  status = clock_divider_a.Release();
+  EXPECT_EQ(status.code(), PW_STATUS_OK);
+  EXPECT_EQ(external_clock_source.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+
+  EXPECT_EQ(test_data.num_calls, test_data.num_expected_calls);
+  EXPECT_EQ(external_clock_source.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_a.ref_count(), 0u);
+  EXPECT_EQ(clock_divider_b.ref_count(), 0u);
+}
+
+TEST(ExternalClockSource, AcquireRelease) {
+  TestDigitalOut digital_io_line;
+  EXPECT_EQ(digital_io_line.Enable(), PW_STATUS_OK);
+  EXPECT_EQ(digital_io_line.SetStateInactive(), PW_STATUS_OK);
+
+  ExternalClockSource external_clock_source(digital_io_line, 10ms, 5ms);
+
+  TestExternalClockSource(external_clock_source);
+}
+
+TEST(ExternalClockSource, SetOutLineAcquireRelease) {
+  TestDigitalOut digital_io_line;
+  EXPECT_EQ(digital_io_line.Enable(), PW_STATUS_OK);
+  EXPECT_EQ(digital_io_line.SetStateInactive(), PW_STATUS_OK);
+
+  ExternalClockSource external_clock_source(10ms, 5ms);
+  external_clock_source.SetOutLine(digital_io_line);
+
+  TestExternalClockSource(external_clock_source);
+}
+
+TEST(ExternalClockSource, NoOutLineSet) {
+  ExternalClockSource external_clock_source;
+
+  EXPECT_EQ(external_clock_source.ref_count(), 0u);
+  EXPECT_EQ(external_clock_source.Acquire(), PW_STATUS_FAILED_PRECONDITION);
+  EXPECT_EQ(external_clock_source.ref_count(), 0u);
+}
 }  // namespace
 }  // namespace pw::clock_tree

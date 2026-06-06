@@ -16,27 +16,22 @@
 
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import MagicMock, mock_open, patch
 
 from pw_presubmit import cpp_checks
 
-# pylint: disable=attribute-defined-outside-init
-
-
-def _temproot():
-    root = Path(os.environ['_PW_ACTUAL_ENVIRONMENT_ROOT']) / 'temp'
-    root.mkdir(exist_ok=True)
-    return root
-
 
 class TestPragmaOnce(unittest.TestCase):
     """Test pragma_once check."""
 
-    def _run(self, contents: str) -> None:
+    def setUp(self) -> None:
         self.ctx = MagicMock()
         self.ctx.fail = MagicMock()
         self.ctx.format_options.filter_paths = lambda x: x
+
+    def _run(self, contents: str) -> None:
         path = MagicMock(spec=Path('include/foo.h'))
 
         def mocked_open_read(*args, **kwargs):
@@ -44,7 +39,7 @@ class TestPragmaOnce(unittest.TestCase):
 
         with patch.object(path, 'open', mocked_open_read):
             self.ctx.paths = [path]
-            cpp_checks.pragma_once(self.ctx)
+            cpp_checks.pragma_once.run(self.ctx)
 
     def test_empty(self) -> None:
         self._run('')
@@ -62,6 +57,54 @@ class TestPragmaOnce(unittest.TestCase):
         self._run('#pragma thrice')
         self.ctx.fail.assert_called()
 
+    def test_fix(self) -> None:
+        self.ctx = MagicMock()
+        self.ctx.fail = MagicMock()
+        self.ctx.format_options.filter_paths = lambda x: x
+
+        with tempfile.NamedTemporaryFile('w+', delete=False) as f:
+            f.write('// Comment\n\n#include <foo>\n')
+            path = Path(f.name)
+
+        self.ctx.paths = [path]
+
+        try:
+            cpp_checks.pragma_once.fix(self.ctx)
+
+            with open(path) as f:
+                content = f.read()
+
+            self.assertEqual(
+                content, '// Comment\n#pragma once\n\n#include <foo>\n'
+            )
+
+        finally:
+            os.unlink(path)
+
+    def test_fix_adds_blank_line(self) -> None:
+        self.ctx = MagicMock()
+        self.ctx.fail = MagicMock()
+        self.ctx.format_options.filter_paths = lambda x: x
+
+        with tempfile.NamedTemporaryFile('w+', delete=False) as f:
+            f.write('// Comment\n#include <foo>\n')
+            path = Path(f.name)
+
+        self.ctx.paths = [path]
+
+        try:
+            cpp_checks.pragma_once.fix(self.ctx)
+
+            with open(path) as f:
+                content = f.read()
+
+            self.assertEqual(
+                content, '// Comment\n#pragma once\n\n#include <foo>\n'
+            )
+
+        finally:
+            os.unlink(path)
+
 
 def guard(path: Path) -> str:
     return str(path.name).replace('.', '_').upper()
@@ -70,10 +113,12 @@ def guard(path: Path) -> str:
 class TestIncludeGuard(unittest.TestCase):
     """Test pragma_once check."""
 
-    def _run(self, contents: str, **kwargs) -> None:
+    def setUp(self) -> None:
         self.ctx = MagicMock()
-        self.ctx.format_options.filter_paths = lambda x: x
         self.ctx.fail = MagicMock()
+        self.ctx.format_options.filter_paths = lambda x: x
+
+    def _run(self, contents: str, **kwargs) -> None:
         path = MagicMock(spec=Path('abc/def/foo.h'))
         path.name = 'foo.h'
 

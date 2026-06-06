@@ -22,6 +22,7 @@ code. These tools must be available on the path when this script is invoked!
 import argparse
 import collections
 import difflib
+import io
 import logging
 import os
 from pathlib import Path
@@ -29,7 +30,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from typing import (
     Callable,
     Collection,
@@ -39,7 +39,6 @@ from typing import (
 )
 
 from pw_cli.collect_files import (
-    add_file_collection_arguments,
     collect_files_in_current_repo,
     file_summary,
 )
@@ -52,6 +51,8 @@ from pw_presubmit.presubmit import filter_paths
 from pw_presubmit.presubmit_context import (
     FormatContext,
     FormatOptions,
+)
+from pw_presubmit import (
     PresubmitContext,
     PresubmitFailure,
 )
@@ -83,6 +84,7 @@ from pw_presubmit.format.owners import (
 )
 from pw_presubmit.format.prettier import PrettierFormatter
 from pw_presubmit.format.private.cli_support import (
+    add_arguments,
     summarize_findings,
     findings_to_formatted_diffs,
 )
@@ -98,6 +100,10 @@ from pw_presubmit.format.rst import (
 from pw_presubmit.format.starlark import DEFAULT_STARLARK_FILE_PATTERNS
 from pw_presubmit.format.typescript import DEFAULT_TYPESCRIPT_FILE_PATTERNS
 from pw_presubmit.format.whitespace import TrailingSpaceFormatter
+from pw_presubmit.format.rust import (
+    RustfmtFormatter,
+    DEFAULT_RUST_FILE_PATTERNS,
+)
 from pw_presubmit.tools import (
     log_run,
     PresubmitToolRunner,
@@ -440,6 +446,20 @@ def rst_format_fix(ctx: _Context) -> dict[Path, str]:
     return _make_format_fix_error_output_dict(formatter.format_files(ctx.paths))
 
 
+def rust_format_check(ctx: _Context) -> dict[Path, str]:
+    """Checks formatting; returns {path: diff} for files with bad formatting."""
+    formatter = RustfmtFormatter(tool_runner=PresubmitToolRunner())
+    return _make_formatting_diff_dict(
+        formatter.get_formatting_diffs(ctx.paths, ctx.dry_run)
+    )
+
+
+def rust_format_fix(ctx: _Context) -> dict[Path, str]:
+    """Fixes formatting for the provided files in place."""
+    formatter = RustfmtFormatter(tool_runner=PresubmitToolRunner())
+    return _make_format_fix_error_output_dict(formatter.format_files(ctx.paths))
+
+
 def print_format_fix(stdout: bytes):
     """Prints the output of a format --fix call."""
     for line in stdout.splitlines():
@@ -547,6 +567,13 @@ RST_FORMAT: CodeFormat = CodeFormat(
     rst_format_fix,
 )
 
+RUST_FORMAT: CodeFormat = CodeFormat(
+    'Rust',
+    DEFAULT_RUST_FILE_PATTERNS,
+    rust_format_check,
+    rust_format_fix,
+)
+
 MARKDOWN_FORMAT: CodeFormat = CodeFormat(
     'Markdown',
     DEFAULT_MARKDOWN_FILE_PATTERNS,
@@ -588,6 +615,7 @@ CODE_FORMATS: tuple[CodeFormat, ...] = tuple(
             PROTO_FORMAT,
             PYTHON_FORMAT,
             RST_FORMAT,
+            RUST_FORMAT if shutil.which('rustfmt') else None,
             TYPESCRIPT_FORMAT if shutil.which('npm') else None,
             # keep-sorted: end
         ),
@@ -612,8 +640,7 @@ def presubmit_check(
     """
 
     # Make a copy of the FileFilter and add in any additional excludes.
-    file_filter = FileFilter(**vars(code_format.filter))
-    file_filter.exclude += tuple(re.compile(e) for e in exclude)
+    file_filter = code_format.filter.concat(exclude=exclude)
 
     @filter_paths(file_filter=file_filter)
     def check_code_format(ctx: PresubmitContext):
@@ -627,13 +654,14 @@ def presubmit_check(
         if not errors:
             return
 
-        with ctx.failure_summary_log.open('w') as outs:
-            summarize_findings(
-                errors,
-                log_fix_command=False,
-                log_oneliner_summary=False,
-                file=outs,
-            )
+        sio = io.StringIO()
+        summarize_findings(
+            errors,
+            log_fix_command=False,
+            log_oneliner_summary=False,
+            file=sio,
+        )
+        ctx.fail(sio.getvalue())
 
         raise PresubmitFailure
 
@@ -666,14 +694,10 @@ class CodeFormatter:
         self,
         root: Path | None,
         files: Iterable[Path],
-        output_dir: Path,
         code_formats: Collection[CodeFormat] = CODE_FORMATS_WITH_YAPF,
-        package_root: Path | None = None,
     ):
         self.root = root
         self._formats: dict[CodeFormat, list] = collections.defaultdict(list)
-        self.root_output_dir = output_dir
-        self.package_root = package_root or output_dir / 'packages'
         self._format_options = FormatOptions.load()
         raw_paths = files
         self.paths: tuple[Path, ...] = self._format_options.filter_paths(files)
@@ -694,14 +718,10 @@ class CodeFormatter:
                 _LOG.debug('No formatter found for %s', path)
 
     def _context(self, code_format: CodeFormat):
-        outdir = self.root_output_dir / code_format.language.replace(' ', '_')
-        os.makedirs(outdir, exist_ok=True)
 
         return FormatContext(
             root=self.root,
-            output_dir=outdir,
             paths=tuple(self._formats[code_format]),
-            package_root=self.package_root,
             format_options=self._format_options,
         )
 
@@ -746,13 +766,15 @@ def _file_summary(files: Iterable[Path | str], base: Path) -> list[str]:
 def format_paths_in_repo(
     paths: Collection[Path | str],
     exclude: Collection[Pattern[str]],
-    fix: bool,
+    apply_fixes: bool,
     base: str,
     code_formats: Collection[CodeFormat] = CODE_FORMATS,
-    output_directory: Path | None = None,
-    package_root: Path | None = None,
+    jobs: int = 1,  # pylint: disable=unused-argument
+    directory: Path | None = None,
 ) -> int:
     """Checks or fixes formatting for files in a Git repo."""
+    if directory:
+        os.chdir(directory)
 
     repo = git_repo.root() if git_repo.is_repo() else None
 
@@ -769,21 +791,17 @@ def format_paths_in_repo(
 
     return format_files(
         files,
-        fix,
+        apply_fixes,
         repo=repo,
         code_formats=code_formats,
-        output_directory=output_directory,
-        package_root=package_root,
     )
 
 
 def format_files(
     paths: Collection[Path | str],
-    fix: bool,
+    apply_fixes: bool,
     repo: Path | None = None,
     code_formats: Collection[CodeFormat] = CODE_FORMATS,
-    output_directory: Path | None = None,
-    package_root: Path | None = None,
 ) -> int:
     """Checks or fixes formatting for the specified files."""
 
@@ -796,21 +814,10 @@ def format_files(
         if git_repo.is_repo(parent):
             root = git_repo.root(parent)
 
-    output_dir: Path
-    if output_directory:
-        output_dir = output_directory
-    elif root:
-        output_dir = root / _DEFAULT_PATH
-    else:
-        tempdir = tempfile.TemporaryDirectory()
-        output_dir = Path(tempdir.name)
-
     formatter = CodeFormatter(
         files=(Path(p) for p in paths),
         code_formats=code_formats,
         root=root,
-        output_dir=output_dir,
-        package_root=package_root,
     )
 
     _LOG.info('Checking formatting for %s', plural(formatter.paths, 'file'))
@@ -821,12 +828,12 @@ def format_files(
     check_errors = findings_to_formatted_diffs(formatter.check())
     summarize_findings(
         check_errors,
-        log_fix_command=(not fix),
+        log_fix_command=(not apply_fixes),
         log_oneliner_summary=True,
     )
 
     if check_errors:
-        if fix:
+        if apply_fixes:
             _LOG.info(
                 'Applying formatting fixes to %d files', len(check_errors)
             )
@@ -850,54 +857,21 @@ def format_files(
     return 0
 
 
-def arguments(git_paths: bool) -> argparse.ArgumentParser:
+def arguments(
+    git_paths: bool = True,  # pylint: disable=unused-argument
+) -> argparse.ArgumentParser:
     """Creates an argument parser for format_files or format_paths_in_repo."""
 
     parser = argparse.ArgumentParser(description=__doc__)
 
-    if git_paths:
-        add_file_collection_arguments(parser)
-    else:
-
-        def existing_path(arg: str) -> Path:
-            path = Path(arg)
-            if not path.is_file():
-                raise argparse.ArgumentTypeError(
-                    f'{arg} is not a path to a file'
-                )
-
-            return path
-
-        parser.add_argument(
-            'paths',
-            metavar='path',
-            nargs='+',
-            type=existing_path,
-            help='File paths to check',
-        )
-
-    parser.add_argument(
-        '--fix', action='store_true', help='Apply formatting fixes in place.'
-    )
-
-    parser.add_argument(
-        '--output-directory',
-        type=Path,
-        help=f"Output directory (default: {'<repo root>' / _DEFAULT_PATH})",
-    )
-    parser.add_argument(
-        '--package-root',
-        type=Path,
-        default=Path(os.environ['PW_PACKAGE_ROOT']),
-        help='Package root directory',
-    )
+    add_arguments(parser, default_to_fix=False)
 
     return parser
 
 
 def main() -> int:
     """Check and fix formatting for source files."""
-    return format_paths_in_repo(**vars(arguments(git_paths=True).parse_args()))
+    return format_paths_in_repo(**vars(arguments().parse_args()))
 
 
 if __name__ == '__main__':

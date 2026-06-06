@@ -17,7 +17,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
 load("//pw_bloat:pw_size_diff.bzl", "pw_size_diff")
 load("//pw_bloat:pw_size_table.bzl", "pw_size_table")
-load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
+load("//pw_build:compatibility.bzl", "boolean_constraint_value", "incompatible_with_mcu")
 load("//pw_unit_test:pw_cc_test.bzl", "pw_cc_test")
 
 package(
@@ -39,12 +39,23 @@ label_flag(
     build_setting_default = "//pw_build:default_module_config",
 )
 
+# Constraint to indicate if dynamic allocation is enabled for pw_function.
+# This is used to restrict targets that require dynamic allocation (like Sapphire)
+# on platforms that don't support it.
+boolean_constraint_value(
+    name = "dynamic_allocation_enabled",
+)
+
 cc_library(
     name = "pw_function",
-    hdrs = ["public/pw_function/function.h"],
+    hdrs = [
+        "public/pw_function/function.h",
+        "public/pw_function/function_ref.h",
+    ],
     strip_include_prefix = "public",
     deps = [
         ":config",
+        "//pw_assert:assert",
         "//pw_preprocessor",
         "//third_party/fuchsia:fit",
     ],
@@ -53,10 +64,19 @@ cc_library(
 pw_cc_test(
     name = "function_test",
     srcs = ["function_test.cc"],
+    has_nc_test = True,
     deps = [
         ":pw_function",
-        "//pw_compilation_testing:negative_compilation_testing",
         "//pw_polyfill",
+    ],
+)
+
+pw_cc_test(
+    name = "function_ref_test",
+    srcs = ["function_ref_test.cc"],
+    has_nc_test = True,
+    deps = [
+        ":pw_function",
     ],
 )
 
@@ -118,7 +138,10 @@ cc_library(
     defines = [
         "PW_FUNCTION_ENABLE_DYNAMIC_ALLOCATION=1",
     ],
-    visibility = ["//visibility:private"],
+    visibility = [
+        "//pw_function:__pkg__",
+        "//targets/rp2040:__pkg__",
+    ],
 )
 
 filegroup(
@@ -126,6 +149,7 @@ filegroup(
     srcs = [
         "public/pw_function/config.h",
         "public/pw_function/function.h",
+        "public/pw_function/function_ref.h",
         "public/pw_function/pointer.h",
         "public/pw_function/scope_guard.h",
     ],

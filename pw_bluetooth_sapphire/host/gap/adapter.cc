@@ -66,6 +66,7 @@ static constexpr const char* kInspectBrEdrConnectionManagerNodeName =
     "bredr_connection_manager";
 static constexpr const char* kInspectBrEdrDiscoveryManagerNodeName =
     "bredr_discovery_manager";
+static constexpr const char* kGattNodeName = "gatt";
 
 // All asynchronous callbacks are posted on the Loop on which this Adapter
 // instance is created.
@@ -196,6 +197,18 @@ class AdapterImpl final : public Adapter {
       adapter_->metrics_.le.start_discovery_events.Add();
     }
 
+    hci::Result<PeriodicAdvertisingSyncHandle> SyncToPeriodicAdvertisement(
+        PeerId peer,
+        uint8_t advertising_sid,
+        SyncOptions options,
+        PeriodicAdvertisingSyncDelegate& delegate) override {
+      if (!adapter_->periodic_advertising_sync_manager_) {
+        return fit::error(hci::Error(HostError::kNotSupported));
+      }
+      return adapter_->periodic_advertising_sync_manager_->CreateSync(
+          peer, advertising_sid, options, delegate);
+    }
+
     void EnablePrivacy(bool enabled) override {
       adapter_->le_address_manager_->EnablePrivacy(enabled);
     }
@@ -206,6 +219,23 @@ class AdapterImpl final : public Adapter {
 
     const DeviceAddress CurrentAddress() const override {
       return adapter_->le_address_manager_->current_address();
+    }
+
+    void DoCreateCig(iso::CigParams cig_params,
+                     std::vector<iso::CigCisParams> cis_params,
+                     iso::IsoGroupManager::CreateCigCompleteCallback callback,
+                     iso::IsoGroup::OnClosedCallback on_closed_callback,
+                     std::vector<PeerId> expected_peers) override {
+      adapter_->le_connection_manager_->CreateCig(std::move(cig_params),
+                                                  std::move(cis_params),
+                                                  std::move(callback),
+                                                  std::move(on_closed_callback),
+                                                  std::move(expected_peers));
+    }
+
+    std::unique_ptr<LowEnergyConnectionHandle> AddConnectionRef(
+        PeerId peer_id) override {
+      return adapter_->le_connection_manager_->AddConnectionRef(peer_id);
     }
 
     void register_address_changed_callback(fit::closure callback) override {
@@ -447,8 +477,11 @@ class AdapterImpl final : public Adapter {
       const hci::EventPacket& event);
 
   hci::AdvertisingPacketFilter::Config GetPacketFilterConfig() const {
+    using PeerDeliveryMode = hci::AdvertisingPacketFilter::Config::DeliveryMode;
+
     bool offloading_enabled = false;
     uint8_t max_filters = 0;
+    PeerDeliveryMode peer_delivery_mode = PeerDeliveryMode::kImmediate;
 
     constexpr pw::bluetooth::Controller::FeaturesBits feature =
         pw::bluetooth::Controller::FeaturesBits::kAndroidVendorExtensions;
@@ -466,23 +499,36 @@ class AdapterImpl final : public Adapter {
            offloading_enabled ? "yes" : "no",
            max_filters);
 
-    return hci::AdvertisingPacketFilter::Config(offloading_enabled,
-                                                max_filters);
+    return hci::AdvertisingPacketFilter::Config(
+        offloading_enabled, max_filters, peer_delivery_mode);
   }
 
   std::unique_ptr<hci::LowEnergyAdvertiser> CreateAdvertiser(bool extended) {
-    // TODO(b/405398246): When we enabled Android vendor extensions, we found
-    // that OOBE on smart displays and some other devices stopped working. As
-    // a stop gap measure, we disabled multiple advertising via vendor
-    // extensions. Once we work out the issues with multiple advertising via
-    // vendor extensions, we should re-enable them.
+    constexpr auto kAndroidVendorExtensions =
+        pw::bluetooth::Controller::FeaturesBits::kAndroidVendorExtensions;
     std::unique_ptr<hci::LowEnergyAdvertiser> advertiser;
     if (extended) {
       advertiser = std::make_unique<hci::ExtendedLowEnergyAdvertiser>(
-          hci_, state_.low_energy_state.max_advertising_data_length_);
+          hci_,
+          dispatcher_,
+          state_.low_energy_state.max_advertising_data_length_);
+    } else if (state().IsControllerFeatureSupported(kAndroidVendorExtensions) &&
+               state().android_vendor_capabilities.has_value()) {
+      uint8_t max_advt =
+          state()
+              .android_vendor_capabilities->max_simultaneous_advertisements();
+      bt_log(INFO,
+             "gap",
+             "controller support for extended advertising via android vendor "
+             "extensions: yes, max simultaneous advertisements: %d",
+             max_advt);
+      advertiser = std::make_unique<hci::AndroidExtendedLowEnergyAdvertiser>(
+          hci_, dispatcher_, max_advt);
     } else {
-      advertiser = std::make_unique<hci::LegacyLowEnergyAdvertiser>(hci_);
+      advertiser =
+          std::make_unique<hci::LegacyLowEnergyAdvertiser>(hci_, dispatcher_);
     }
+
     advertiser->AttachInspect(adapter_node_);
     return advertiser;
   }
@@ -541,11 +587,11 @@ class AdapterImpl final : public Adapter {
       UintMetricCounter start_discovery_events;
     } le;
     struct BrEdrMetrics {
+      UintMetricCounter open_l2cap_channel_requests;
       UintMetricCounter outgoing_connection_requests;
       UintMetricCounter pair_requests;
       UintMetricCounter set_connectable_true_events;
       UintMetricCounter set_connectable_false_events;
-      UintMetricCounter open_l2cap_channel_requests;
     } bredr;
   };
   AdapterMetrics metrics_;
@@ -606,6 +652,8 @@ class AdapterImpl final : public Adapter {
   // Objects that perform LE procedures.
   std::unique_ptr<LowEnergyAddressManager> le_address_manager_;
   std::unique_ptr<LowEnergyDiscoveryManager> le_discovery_manager_;
+  std::optional<PeriodicAdvertisingSyncManager>
+      periodic_advertising_sync_manager_;
   std::unique_ptr<LowEnergyConnectionManager> le_connection_manager_;
   std::unique_ptr<LowEnergyAdvertisingManager> le_advertising_manager_;
   std::unique_ptr<LowEnergyImpl> low_energy_;
@@ -804,12 +852,14 @@ void AdapterImpl::SetDeviceClass(DeviceClass dev_class,
       hci_spec::kWriteClassOfDevice);
   write_dev_class.view_t().class_of_device().BackingStorage().WriteUInt(
       dev_class.to_int());
-  hci_->command_channel()->SendCommand(
-      std::move(write_dev_class),
-      [cb = std::move(callback)](auto, const hci::EventPacket& event) {
-        HCI_IS_ERROR(event, WARN, "gap", "set device class failed");
-        cb(event.ToResult());
-      });
+  hci_->command_channel()
+      ->SendCommand(
+          std::move(write_dev_class),
+          [cb = std::move(callback)](auto, const hci::EventPacket& event) {
+            HCI_IS_ERROR(event, WARN, "gap", "set device class failed");
+            cb(event.ToResult());
+          })
+      .IgnoreError();
 }
 
 void AdapterImpl::GetSupportedDelayRange(
@@ -853,24 +903,27 @@ void AdapterImpl::GetSupportedDelayRange(
                 codec_configuration_size);
   }
 
-  hci_->command_channel()->SendCommand(
-      std::move(cmd_packet),
-      [callback = std::move(cb)](auto /*id*/, const hci::EventPacket& event) {
-        auto view = event.view<
-            pw::bluetooth::emboss::
-                ReadLocalSupportedControllerDelayCommandCompleteEventView>();
-        if (HCI_IS_ERROR(event,
-                         WARN,
-                         "gap",
-                         "read local supported controller delay failed")) {
-          callback(PW_STATUS_UNKNOWN, /*min=*/0, /*max=*/0);
-          return;
-        }
-        bt_log(INFO, "gap", "controller delay read successfully");
-        callback(PW_STATUS_OK,
-                 view.min_controller_delay().Read(),
-                 view.max_controller_delay().Read());
-      });
+  hci_->command_channel()
+      ->SendCommand(
+          std::move(cmd_packet),
+          [callback = std::move(cb)](auto /*id*/,
+                                     const hci::EventPacket& event) {
+            auto view = event.view<
+                pw::bluetooth::emboss::
+                    ReadLocalSupportedControllerDelayCommandCompleteEventView>();
+            if (HCI_IS_ERROR(event,
+                             WARN,
+                             "gap",
+                             "read local supported controller delay failed")) {
+              callback(PW_STATUS_UNKNOWN, /*min=*/0, /*max=*/0);
+              return;
+            }
+            bt_log(INFO, "gap", "controller delay read successfully");
+            callback(PW_STATUS_OK,
+                     view.min_controller_delay().Read(),
+                     view.max_controller_delay().Read());
+          })
+      .IgnoreError();
 }
 
 void AdapterImpl::AttachInspect(inspect::Node& parent, std::string name) {
@@ -928,12 +981,13 @@ void AdapterImpl::ParseLEGetVendorCapabilitiesCommandComplete(
   packet.mutable_data().Write(event.data().data(), copy_size);
 
   auto params = packet.view();
-  state_.android_vendor_capabilities = AndroidVendorCapabilities::New(params);
+  state_.android_vendor_capabilities = AndroidVendorCapabilities::New(
+      params, config_.override_vendor_capabilites_version);
 
-  size_t expected_size = 0;
   uint8_t major = params.version_supported().major_number().Read();
   uint8_t minor = params.version_supported().minor_number().Read();
 
+  std::optional<size_t> expected_size;
   if (major == 0 && minor == 0) {
     // The version_supported field was only introduced into the command in
     // Version 0.95. Controllers that use the base version, Version 0.55,
@@ -955,17 +1009,31 @@ void AdapterImpl::ParseLEGetVendorCapabilitiesCommandComplete(
   } else if (major == 1 && minor == 04) {
     expected_size = android_emb::LEGetVendorCapabilitiesCommandCompleteEvent::
         version_1_04_size();
+  } else if (major == 1 && minor == 05) {
+    expected_size = android_emb::LEGetVendorCapabilitiesCommandCompleteEvent::
+        version_1_05_size();
+  }
+
+  if (!expected_size.has_value()) {
+    bt_log(INFO,
+           "gap",
+           "received LE Get Vendor Capabilities version %d.%d (%zu bytes), we "
+           "don't support this version yet, reading the fields we do support",
+           major,
+           minor,
+           event.size());
+    return;
   }
 
   if (event.size() != expected_size) {
     bt_log(WARN,
            "gap",
-           "LE Get Vendor Capabilities Command Complete, received %zu bytes, "
-           "expected %zu bytes, version: %d.%d",
-           event.size(),
-           expected_size,
+           "received LE Get Vendor Capabilities version %d.%d (received %zu "
+           "bytes, expected %zu bytes)",
            major,
-           minor);
+           minor,
+           event.size(),
+           expected_size.value_or(-1));
   }
 }
 
@@ -1106,9 +1174,9 @@ void AdapterImpl::InitializeStep2() {
         pw::bluetooth::emboss::WriteDefaultLinkPolicySettingsCommandWriter>(
         hci_spec::kWriteDefaultLinkPolicySettings);
     auto view = write_default_link_policy_cmd.view_t();
-    view.default_link_policy_settings().enable_role_switch().Write(1);
-    view.default_link_policy_settings().enable_hold_mode().Write(0);
-    view.default_link_policy_settings().enable_sniff_mode().Write(1);
+    view.default_link_policy_settings().enable_role_switch().Write(true);
+    view.default_link_policy_settings().enable_hold_mode().Write(false);
+    view.default_link_policy_settings().enable_sniff_mode().Write(true);
     init_seq_runner_->QueueCommand(
         write_default_link_policy_cmd,
         [](const hci::EventPacket& cmd_complete) {
@@ -1579,13 +1647,31 @@ void AdapterImpl::InitializeStep4() {
   // Initialize the LE manager objects
   le_discovery_manager_ = std::make_unique<LowEnergyDiscoveryManager>(
       hci_le_scanner_.get(), &peer_cache_, packet_filter_config, dispatcher_);
+  le_discovery_manager_->set_active_scan_parameters(
+      config_.le_active_scan_interval, config_.le_active_scan_window);
   le_discovery_manager_->AttachInspect(
       adapter_node_, kInspectLowEnergyDiscoveryManagerNodeName);
   le_discovery_manager_->set_peer_connectable_callback(
       fit::bind_member<&AdapterImpl::OnLeAutoConnectRequest>(this));
 
+  PeriodicAdvertisingSyncManager::TransferSyncFn transfer_sync_fn =
+      [self = weak_self_.GetWeakPtr()](
+          hci::SyncId id,
+          hci_spec::ConnectionHandle connection,
+          uint16_t service_data,
+          pw::Callback<void(hci::Result<>)> callback) {
+        if (!self.is_alive()) {
+          return;
+        }
+        if (!self->periodic_advertising_sync_manager_.has_value()) {
+          callback(fit::error(Error(HostError::kNotSupported)));
+          return;
+        }
+        self->periodic_advertising_sync_manager_->TransferSync(
+            id, connection, service_data, std::move(callback));
+      };
   le_connection_manager_ = std::make_unique<LowEnergyConnectionManager>(
-      hci_->GetWeakPtr(),
+      hci_,
       le_address_manager_.get(),
       hci_le_connector_.get(),
       &peer_cache_,
@@ -1595,12 +1681,35 @@ void AdapterImpl::InitializeStep4() {
       sm::SecurityManager::CreateLE,
       state(),
       dispatcher_,
-      wake_lease_provider_);
+      wake_lease_provider_,
+      std::move(transfer_sync_fn));
   le_connection_manager_->AttachInspect(
       adapter_node_, kInspectLowEnergyConnectionManagerNodeName);
 
+  gatt_->AttachInspect(adapter_node_, kGattNodeName);
+
   le_advertising_manager_ = std::make_unique<LowEnergyAdvertisingManager>(
       hci_le_advertiser_.get(), le_address_manager_.get());
+  le_advertising_manager_->set_slow_advertising_interval(
+      config_.le_slow_adv_interval_min, config_.le_slow_adv_interval_max);
+  le_advertising_manager_->set_fast_advertising_interval(
+      config_.le_fast_adv_interval_min, config_.le_fast_adv_interval_max);
+  le_advertising_manager_->set_very_fast_advertising_interval(
+      config_.le_very_fast_adv_interval_min,
+      config_.le_very_fast_adv_interval_max);
+  le_advertising_manager_->set_slow_adv_max_tx_power(
+      config_.le_slow_adv_max_tx_power);
+  le_advertising_manager_->set_fast_adv_max_tx_power(
+      config_.le_fast_adv_max_tx_power);
+  le_advertising_manager_->set_very_fast_adv_max_tx_power(
+      config_.le_very_fast_adv_max_tx_power);
+
+  if (state().low_energy_state.IsFeatureSupported(
+          hci_spec::LESupportedFeature::kSynchronizedReceiver)) {
+    periodic_advertising_sync_manager_.emplace(
+        hci_, peer_cache_, le_discovery_manager_->GetWeakPtr(), dispatcher_);
+  }
+
   low_energy_ = std::make_unique<LowEnergyImpl>(this);
 
   // Initialize the BR/EDR manager objects if the controller supports BR/EDR.
@@ -1836,6 +1945,14 @@ void AdapterImpl::OnLeAutoConnectRequest(Peer* peer) {
   PW_DCHECK(peer->le());
 
   PeerId peer_id = peer->identifier();
+
+  if (peer->le()->connected()) {
+    bt_log(DEBUG,
+           "gap",
+           "ignoring auto-connection (peer is already connected) (peer: %s)",
+           bt_str(peer_id));
+    return;
+  }
 
   if (!peer->le()->should_auto_connect()) {
     bt_log(DEBUG,

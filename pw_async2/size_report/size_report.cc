@@ -24,6 +24,7 @@
 #include "pw_containers/intrusive_forward_list.h"
 #include "pw_preprocessor/compiler.h"
 #include "pw_sync/interrupt_spin_lock.h"
+#include "pw_sync/mutex.h"
 #include "pw_sync/thread_notification.h"
 
 namespace pw::async2::size_report {
@@ -33,7 +34,7 @@ sync::ThreadNotification notification;
 sync::Mutex mutex;
 sync::InterruptSpinLock isl;
 
-int value = 0;
+[[maybe_unused]] int value = 0;
 
 class Item : public IntrusiveForwardList<Item>::Item {
  public:
@@ -105,7 +106,7 @@ int SetBaseline(uint32_t mask) {
   return item_count - 1;
 }
 
-allocator::Allocator& GetAllocator() {
+Allocator& GetAllocator() {
   static std::array<std::byte, 1024> region;
   static allocator::FirstFitAllocator<> allocator(region);
   return allocator;

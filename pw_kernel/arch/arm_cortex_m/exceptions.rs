@@ -19,10 +19,11 @@ use core::ptr::with_exposed_provenance;
 pub(crate) use arm_cortex_m_macro::kernel_only_exception as exception;
 #[cfg(feature = "user_space")]
 pub(crate) use arm_cortex_m_macro::user_space_exception as exception;
-use pw_cast::{CastFrom as _, CastInto as _};
+use pw_cast::CastInto as _;
 use pw_log::info;
 use regs::*;
 
+#[cfg(feature = "user_space")]
 use crate::regs::msr::ControlVal;
 
 /// Combined Exception Return Program Status Register Value
@@ -79,6 +80,10 @@ impl ExcReturn {
     pub const fn bits(&self) -> usize {
         self.0
     }
+
+    pub const fn is_main_stack(&self) -> bool {
+        self.0 & Self::SP_SEL == 0
+    }
 }
 
 /// Which Stack to use on exception return
@@ -87,6 +92,7 @@ impl ExcReturn {
 /// Return Payload.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
+#[expect(clippy::enum_variant_names)]
 #[repr(usize)]
 pub enum ExcReturnStack {
     /// Main, Non-Secure stack
@@ -135,6 +141,7 @@ pub enum ExcReturnFrameType {
 /// Return Payload.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
+#[expect(clippy::enum_variant_names)]
 #[repr(usize)]
 pub enum ExcReturnMode {
     /// Handler, Non-Secure mode
@@ -227,11 +234,21 @@ impl KernelExceptionFrame {
             "r8  {:#010x} r9 {:#010x} r10 {:#010x} r11 {:#010x}",
             self.r8 as u32, self.r9 as u32, self.r10 as u32, self.r11 as u32
         );
+        info!("return_address {:#010x}", self.return_address as u32,);
+
+        #[cfg(feature = "user_space")]
         info!(
-            "psp {:#010x} control {:#010x} return_address {:#010x}",
-            self.psp as u32, self.control.0 as u32, self.return_address as u32,
+            "psp {:#010x} control {:#010x}",
+            self.psp as u32, self.control.0 as u32,
         );
 
+        #[cfg(feature = "user_space")]
+        self.dump_user_frame();
+    }
+
+    #[cfg(feature = "user_space")]
+    fn dump_user_frame(&self) {
+        use pw_cast::CastFrom;
         let user_frame = if self.return_address & u32::cast_from(ExcReturn::SP_SEL) == 0 {
             // If we came from the Main stack, the user frame is directly above
             // the kernel frame on the stack.
@@ -250,25 +267,40 @@ impl KernelExceptionFrame {
     }
 }
 
+fn is_execption_from_kernel(frame: *const KernelExceptionFrame) -> bool {
+    ExcReturn(unsafe { &*frame }.return_address.cast_into()).is_main_stack()
+}
+
 #[exception(exception = "HardFault")]
 #[unsafe(no_mangle)]
 extern "C" fn pw_kernel_hard_fault(frame: *mut KernelExceptionFrame) -> *mut KernelExceptionFrame {
-    let hfsr = with_exposed_provenance::<u32>(0xE000ED2C);
-    info!("HardFault (HFSR: {:08x})", unsafe { hfsr.read_volatile() }
-        as u32);
+    let hfsr = with_exposed_provenance::<u32>(0xe000ed2c);
+    info!(
+        "HardFault exception triggered: HFSR={:#010x}",
+        unsafe { hfsr.read_volatile() } as u32
+    );
 
     unsafe { &*frame }.dump();
-    #[allow(clippy::empty_loop)]
-    loop {}
+
+    let guard = kernel::interrupt_controller::InterruptGuard::new(
+        super::Arch,
+        !is_execption_from_kernel(frame),
+    );
+    let _ = kernel::scheduler::handle_terminal_exception(super::Arch, guard);
+    frame
 }
 
 #[exception(exception = "DefaultHandler")]
 #[unsafe(no_mangle)]
 extern "C" fn pw_kernel_default(frame: *mut KernelExceptionFrame) -> *mut KernelExceptionFrame {
-    info!("DefaultHandler");
+    info!("DefaultHandler exception triggered");
     unsafe { &*frame }.dump();
-    #[allow(clippy::empty_loop)]
-    loop {}
+    let guard = kernel::interrupt_controller::InterruptGuard::new(
+        super::Arch,
+        !is_execption_from_kernel(frame),
+    );
+    let _ = kernel::scheduler::handle_terminal_exception(super::Arch, guard);
+    frame
 }
 
 #[exception(exception = "NonMaskableInt")]
@@ -276,10 +308,14 @@ extern "C" fn pw_kernel_default(frame: *mut KernelExceptionFrame) -> *mut Kernel
 extern "C" fn pw_kernel_non_maskable_int(
     frame: *mut KernelExceptionFrame,
 ) -> *mut KernelExceptionFrame {
-    info!("NonMaskableInt");
+    info!("NonMaskableInt exception triggered");
     unsafe { &*frame }.dump();
-    #[allow(clippy::empty_loop)]
-    loop {}
+    let guard = kernel::interrupt_controller::InterruptGuard::new(
+        super::Arch,
+        !is_execption_from_kernel(frame),
+    );
+    let _ = kernel::scheduler::handle_terminal_exception(super::Arch, guard);
+    frame
 }
 
 #[exception(exception = "MemoryManagement")]
@@ -287,35 +323,49 @@ extern "C" fn pw_kernel_non_maskable_int(
 extern "C" fn pw_kernel_memory_management(
     frame: *mut KernelExceptionFrame,
 ) -> *mut KernelExceptionFrame {
-    let mmfar = with_exposed_provenance::<u32>(0xE000ED34);
+    let mmfar = with_exposed_provenance::<u32>(0xe000ed34);
     info!(
-        "MemoryManagement exception at {:08x}",
+        "MemoryManagement exception triggered: address={:#010x}",
         unsafe { mmfar.read_volatile() } as u32
     );
     unsafe { &*frame }.dump();
 
-    #[allow(clippy::empty_loop)]
-    loop {}
+    let guard = kernel::interrupt_controller::InterruptGuard::new(
+        super::Arch,
+        !is_execption_from_kernel(frame),
+    );
+    let _ = kernel::scheduler::handle_terminal_exception(super::Arch, guard);
+    frame
 }
 
 #[exception(exception = "BusFault")]
 #[unsafe(no_mangle)]
 extern "C" fn pw_kernel_bus_fault(frame: *mut KernelExceptionFrame) -> *mut KernelExceptionFrame {
-    let bfar = with_exposed_provenance::<u32>(0xE000ED38);
+    let bfar = with_exposed_provenance::<u32>(0xe000ed38);
     info!(
-        "BusFault exception at {:08x}",
+        "BusFault exception triggered: address={:#010x}",
         unsafe { bfar.read_volatile() } as u32
     );
     unsafe { &*frame }.dump();
-    loop {}
+    let guard = kernel::interrupt_controller::InterruptGuard::new(
+        super::Arch,
+        !is_execption_from_kernel(frame),
+    );
+    let _ = kernel::scheduler::handle_terminal_exception(super::Arch, guard);
+    frame
 }
 
 #[exception(exception = "UsageFault")]
 #[unsafe(no_mangle)]
 extern "C" fn pw_kernel_usage_fault(frame: *mut KernelExceptionFrame) -> *mut KernelExceptionFrame {
-    info!("UsageFault");
+    info!("UsageFault exception triggered");
     unsafe { &*frame }.dump();
-    loop {}
+    let guard = kernel::interrupt_controller::InterruptGuard::new(
+        super::Arch,
+        !is_execption_from_kernel(frame),
+    );
+    let _ = kernel::scheduler::handle_terminal_exception(super::Arch, guard);
+    frame
 }
 
 // PendSV is defined in thread.rs
@@ -326,8 +376,12 @@ extern "C" fn pw_kernel_usage_fault(frame: *mut KernelExceptionFrame) -> *mut Ke
 extern "C" fn pw_kernel_debug_monitor(
     frame: *mut KernelExceptionFrame,
 ) -> *mut KernelExceptionFrame {
-    info!("DebugMonitor");
+    info!("DebugMonitor exception triggered");
     unsafe { &*frame }.dump();
-    #[allow(clippy::empty_loop)]
-    loop {}
+    let guard = kernel::interrupt_controller::InterruptGuard::new(
+        super::Arch,
+        !is_execption_from_kernel(frame),
+    );
+    let _ = kernel::scheduler::handle_terminal_exception(super::Arch, guard);
+    frame
 }

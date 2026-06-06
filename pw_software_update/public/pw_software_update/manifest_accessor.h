@@ -34,9 +34,7 @@ class ManifestAccessor {
   bool ok() { return status().ok(); }
 
   // Retrieves the "user manifest" blob, which is product specific and optional.
-  pw::stream::IntervalReader GetUserManifest() {
-    return user_manifest_.GetBytesReader();
-  }
+  pw::stream::IntervalReader GetUserManifest();
 
   // Enumerates all target files as a list of `message TargetFile{...}`.
   protobuf::RepeatedMessages GetTargetFiles();
@@ -62,7 +60,8 @@ class ManifestAccessor {
   ManifestAccessor(Status status) : targets_metadata_(status) {}
   ManifestAccessor(protobuf::Message targets_metadata,
                    protobuf::Bytes user_manifest)
-      : targets_metadata_(targets_metadata), user_manifest_(user_manifest) {}
+      : targets_metadata_(std::move(targets_metadata)),
+        user_manifest_(std::move(user_manifest)) {}
 
   // Constructs a `ManifestAccessor` from an update bundle.
   static ManifestAccessor FromBundle(protobuf::Message bundle);

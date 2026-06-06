@@ -20,6 +20,11 @@
 
 namespace pw {
 
+/// @module{pw_containers}
+
+/// @addtogroup pw_containers_sets
+/// @{
+
 /// A `std::set<Key, Compare>`-like class that uses intrusive items as keys.
 ///
 /// Since the set structure is stored in the items themselves, each item must
@@ -113,7 +118,7 @@ class IntrusiveSet {
   /// SFINAE is used to disambiguate between this constructor and the one that
   /// takes an initializer list.
   ///
-  /// @param    Compare   Function with the signature `bool(T, T)` that is
+  /// @param    compare   Function with the signature `bool(T, T)` that is
   ///                     used to order items.
   template <typename Comparator>
   constexpr explicit IntrusiveSet(Comparator compare)
@@ -217,7 +222,7 @@ class IntrusiveSet {
   iterator erase(iterator pos) { return iterator(tree_.erase_one(*pos)); }
 
   iterator erase(iterator first, iterator last) {
-    return iterator(tree_.erase_range(*first, *last));
+    return iterator(tree_.erase_range(first, last));
   }
 
   size_t erase(const T& item) { return tree_.erase_all(item); }

@@ -15,59 +15,76 @@
 module(
     name = "pigweed",
     version = "0.0.1",
+    bazel_compatibility = [">=8.0.0"],
 )
 
-bazel_dep(name = "aspect_bazel_lib", version = "2.8.1")
-bazel_dep(name = "aspect_rules_js", version = "2.1.0")
-bazel_dep(name = "bazel_skylib", version = "1.7.1")
-bazel_dep(name = "boringssl", version = "0.20240913.0")
-bazel_dep(name = "freertos", version = "10.5.1.bcr.2")
-bazel_dep(name = "fuzztest", version = "20250214.0")
-bazel_dep(name = "gazelle", version = "0.40.0", repo_name = "bazel_gazelle")
-bazel_dep(name = "googletest", version = "1.16.0", repo_name = "com_google_googletest")
-bazel_dep(name = "nanopb", version = "0.4.9.1.bcr.1")
-bazel_dep(name = "pico-sdk", version = "2.1.1")
-bazel_dep(name = "picotool", version = "2.1.1")
-bazel_dep(name = "platforms", version = "0.0.11")
+bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
+bazel_dep(name = "aspect_rules_js", version = "2.1.3")
+bazel_dep(name = "bazel_skylib", version = "1.8.2")
+bazel_dep(name = "boringssl", version = "0.20241024.0")
+
+# TODO: https://github.com/google/emboss/issues/164 - Wire up the emboss repo to
+# LINT.IfChange(emboss)
+bazel_dep(name = "emboss", version = "2025.1003.000719", repo_name = "com_google_emboss")
+
+# LINT.ThenChange(/pw_package/py/pw_package/packages/emboss.py:emboss)
+bazel_dep(name = "freertos", version = "10.5.1.bcr.4")
+bazel_dep(name = "fuzztest", version = "20250805.0")
+bazel_dep(name = "gazelle", version = "0.48.0", repo_name = "bazel_gazelle")
+
+# When this version is bumped, remove the patch referenced below if included
+bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google_googletest")
+bazel_dep(name = "grpc-java", version = "1.69.0")
+bazel_dep(name = "nanopb", version = "0.4.9.1.bcr.3")
+bazel_dep(name = "mbedtls", version = "3.6.5")
+bazel_dep(name = "pico-sdk", version = "2.2.2-develop.bcr.20260420-79b38e95")
+bazel_dep(name = "picotool", version = "2.2.1-develop.bcr.20260407-d1a8d35")
+bazel_dep(name = "platforms", version = "1.0.0")
 
 # LINT.IfChange(protobuf)
-bazel_dep(name = "protobuf", version = "28.2", repo_name = "com_google_protobuf")
+bazel_dep(name = "protobuf", version = "33.4", repo_name = "com_google_protobuf")
 # LINT.ThenChange(pw_env_setup/py/pw_env_setup/cipd_setup/pigweed.json,pw_env_setup/py/pw_env_setup/virtualenv_setup/constraint.list:protobuf)
 
-bazel_dep(name = "re2", version = "2024-07-02.bcr.1")
-bazel_dep(name = "rules_android", version = "0.6.0")
-bazel_dep(name = "rules_cc", version = "0.1.2")
-bazel_dep(name = "rules_fuzzing", version = "0.5.2")
-bazel_dep(name = "rules_go", version = "0.52.0", repo_name = "io_bazel_rules_go")
-bazel_dep(name = "rules_java", version = "8.6.1")
-bazel_dep(name = "rules_jvm_external", version = "6.6")
-bazel_dep(name = "rules_libusb", version = "0.1.0-rc1")
+bazel_dep(name = "re2", version = "2025-11-05.bcr.1")
+bazel_dep(name = "rules_android", version = "0.7.2")
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "rules_fuzzing", version = "0.6.0")
+bazel_dep(name = "rules_go", version = "0.60.0", repo_name = "io_bazel_rules_go")
+bazel_dep(name = "rules_java", version = "9.3.0")
+bazel_dep(name = "rules_jni", version = "0.11.1")
+bazel_dep(name = "rules_jvm_external", version = "6.9")
+bazel_dep(name = "rules_libusb", version = "0.1.0-rc2.bcr.1")
 bazel_dep(name = "rules_license", version = "1.0.0")
-bazel_dep(name = "rules_nodejs", version = "6.3.0")
+bazel_dep(name = "rules_nodejs", version = "6.7.4")
 bazel_dep(name = "rules_platform", version = "0.1.0")
 bazel_dep(name = "rules_probe_rs", version = "0.0.6")
-bazel_dep(name = "rules_python", version = "0.40.0")
-bazel_dep(name = "rules_rust", version = "0.62.0")
-bazel_dep(name = "rules_shell", version = "0.4.0")
+bazel_dep(name = "rules_python", version = "1.8.5")
+bazel_dep(name = "rules_rust", version = "0.70.0")
+bazel_dep(name = "rules_rust_prost", version = "0.68.1")
+bazel_dep(name = "rules_shell", version = "0.6.1")
 
-# LINT.IfChange(emboss)
-bazel_dep(name = "emboss", version = "2024.1017.203246", repo_name = "com_google_emboss")
-# LINT.ThenChange(/pw_package/py/pw_package/packages/emboss.py:emboss)
-
-bazel_dep(name = "hedron_compile_commands", dev_dependency = True)
 bazel_dep(name = "rules_doxygen", version = "2.4.2", dev_dependency = True)
-bazel_dep(name = "rules_mypy", version = "0.38.0", dev_dependency = True)
+bazel_dep(name = "rules_mypy", version = "0.41.0", dev_dependency = True)
+
+# Bazel 9 compatibility
+# =====================
+
+# These bazel_deps are here only to force a minimum version of certain packages
+# so that downstream projects that use Bazel 9 can use Pigweed without having
+# similar overrides. If Pigweed does them, then everyone benefits.
+
+# Require rules_foreign_cc to be at least 0.13.0, to resolve a `rule() got
+# unexpected keyword argument 'incompatible_use_toolchain_transition'` error.
+# rules_foreign_cc@0.13.0 removes that keyword argument.
+bazel_dep(name = "rules_foreign_cc", version = "0.13.0")
+
+# Require aspect_rules_esbuild to be at least 0.25.1, to resolve a `rule() got
+# unexpected keyword argument 'incompatible_use_toolchain_transition'` error.
+# aspect_rules_esbuild@0.25.1 removes that keyword argument.
+bazel_dep(name = "aspect_rules_esbuild", version = "0.25.1")
 
 # Repository overrides
 # ====================
-
-# TODO: https://pwbug.dev/349880767 - Point this back to the upstream repo once
-# this PR is merged.
-archive_override(
-    module_name = "hedron_compile_commands",
-    strip_prefix = "bazel-compile-commands-extractor-163521345aa6366fd1ed801b989b668b5c806f69",
-    urls = ["https://github.com/chadnorvell/bazel-compile-commands-extractor/archive/163521345aa6366fd1ed801b989b668b5c806f69.tar.gz"],
-)
 
 single_version_override(
     module_name = "rules_rust",
@@ -76,6 +93,15 @@ single_version_override(
         # Adds more thumbv6m, thumbv8m, and thumbv8m triples
         # TODO: https://pwbug.dev/392707726 - Upstream below patch
         "//pw_rust/bazel_patches:0003-Add-thumbv6m-and-more-thumbv7m-and-thumbv8m-triples.patch",
+    ],
+)
+
+single_version_override(
+    module_name = "googletest",
+    patch_strip = 1,
+    patches = [
+        # This patches googletest to remove the Fuchsia syslog dependency (which is unused and deprecated)
+        "//pw_build/bazel_patches:0001-Remove-unused-syslog-dependency-for-Fuchsia.patch",
     ],
 )
 
@@ -106,10 +132,12 @@ git_repository(
     remote = "https://github.com/erenon/bazel_clang_tidy.git",
 )
 
-# TODO: b/383856665 - rules_fuchsia requires host_platform. Once this is fixed
-# we can remove this entry.
-host_platform = use_extension("@platforms//host:extension.bzl", "host_platform")
-use_repo(host_platform, "host_platform")
+git_repository(
+    name = "pigweed_doxylink",
+    build_file = "//third_party/doxylink:doxylink.BUILD.bazel",
+    commit = "e3303148c641e3a192026090fd7f445c433f08fc",
+    remote = "https://pigweed.googlesource.com/third_party/github/sphinx-contrib/doxylink",
+)
 
 # Configure libusb
 # ================
@@ -126,57 +154,36 @@ xcode_sdk_repository(
     build_file = "//pw_toolchain/host_clang:macos_sysroot.BUILD",
 )
 
-cipd_client_repository = use_repo_rule("//pw_env_setup/bazel/cipd_setup:cipd_rules.bzl", "_cipd_client_repository")
+cipd_ext = use_extension("//pw_env_setup/bazel/cipd:defs.bzl", "cipd")
+use_repo(cipd_ext, "cipd_client")
 
-cipd_client_repository(name = "cipd_client")
-
-cipd_repository = use_repo_rule("//pw_env_setup/bazel/cipd_setup:cipd_rules.bzl", "cipd_repository")
-
-cipd_composite_repository = use_repo_rule("//pw_env_setup/bazel/cipd_setup:cipd_rules.bzl", "cipd_composite_repository")
+pw_cxx_toolchain = use_extension("//pw_toolchain/cc:pw_cxx_toolchain.bzl", "pw_cxx_toolchain")
 
 # Fetch llvm toolchain.
-LLVM_VERSION = "git_revision:03b0f55d9c6319a851a60bb084faca0e32a38f2b"
+LLVM_VERSION = "git_revision:a3f244e2d5550e110daee562b88bee247b75d66c"
 
-cipd_composite_repository(
-    name = "llvm_toolchain",
-    build_file = "//pw_toolchain/build_external:llvm_clang.BUILD",
-    packages = [
-        "fuchsia/third_party/clang/${os}-${arch}",
-        "fuchsia/third_party/clang/target/riscv32-unknown-elf",
-    ],
-    tag = LLVM_VERSION,
-)
+pw_cxx_toolchain.llvm(cipd_tag = LLVM_VERSION)
+pw_cxx_toolchain.arm_gcc(cipd_tag = "version:2@12.2.MPACBTI-Rel1.1")
+pw_cxx_toolchain.zephyr_gcc(cipd_tag = "version:3@1.0.0")
+pw_cxx_toolchain.zephyr_llvm(cipd_tag = "version:3@1.0.0")
+use_repo(pw_cxx_toolchain, "gcc_arm_none_eabi_toolchain", "llvm_toolchain", "zephyr_llvm_toolchain", "zephyr_toolchain")
 
 # Fetch linux sysroot for host builds.
-cipd_repository(
-    name = "linux_sysroot",
+cipd_ext.require(
+    name = "pigweed.linux_sysroot",
     build_file = "//pw_toolchain/host_clang:linux_sysroot.BUILD",
-    path = "fuchsia/third_party/sysroot/bionic",
-    tag = "git_revision:702eb9654703a7cec1cadf93a7e3aa269d053943",
+    packages = {
+        "fuchsia/third_party/sysroot/bionic": "git_revision:702eb9654703a7cec1cadf93a7e3aa269d053943",
+    },
 )
-
-# Fetch gcc-arm-none-eabi toolchain.
-cipd_repository(
-    name = "gcc_arm_none_eabi_toolchain",
-    build_file = "//pw_toolchain/build_external:arm_none_eabi_gcc.BUILD",
-    path = "fuchsia/third_party/armgcc/${os}-${arch}",
-    tag = "version:2@12.2.MPACBTI-Rel1.1",
-)
-
-# Fetch the Zephyr toolchain
-cipd_repository(
-    name = "zephyr_toolchain",
-    build_file = "//pw_toolchain/build_external:zephyr.BUILD",
-    path = "infra/3pp/tools/zephyr_sdk/${os}-${arch}",
-    tag = "version:3@0.17.0",
-)
+use_repo(cipd_ext, linux_sysroot = "pigweed.linux_sysroot")
 
 register_toolchains(
     "//pw_toolchain:cc_toolchain_cortex-m0",
     "//pw_toolchain:cc_toolchain_cortex-m0plus",
+    "//pw_toolchain:cc_toolchain_cortex-m3",
+    "//pw_toolchain:cc_toolchain_cortex-m4",
     "//pw_toolchain:cc_toolchain_cortex-m33",
-    "//pw_toolchain/arm_gcc:arm_gcc_cc_toolchain_cortex-m3",
-    "//pw_toolchain/arm_gcc:arm_gcc_cc_toolchain_cortex-m4",
     "//pw_toolchain/host_clang:host_cc_toolchain_linux",
     "//pw_toolchain/host_clang:host_cc_toolchain_macos",
     "//pw_toolchain/riscv_clang:riscv_clang_cc_toolchain_rv32imc",
@@ -189,12 +196,30 @@ register_toolchains(
     dev_dependency = True,
 )
 
+# Configure cc_compatibility_proxy
+cc_compatibility_proxy = use_extension("@rules_cc//cc:extensions.bzl", "compatibility_proxy")
+use_repo(cc_compatibility_proxy, "cc_compatibility_proxy")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+
+# Inhibit rules_rust from registering any default toolchains.
+rust.toolchain(versions = [])
+
 # Rust toolchains
 pw_rust = use_extension("//pw_toolchain/rust:extensions.bzl", "pw_rust")
 
-RUST_VERSION = "git_revisions:fe5c95d4ae33ec9d7831921e448e2daf8264ea42,7b074fc9362a4a6a5f172dd8936a22fb25eff96b"
+RUST_VERSION = "git_revisions:d32e620a107b5b3dccd9ddb53fa124956a92b589,a3f244e2d5550e110daee562b88bee247b75d66c"
 
-pw_rust.toolchain(cipd_tag = RUST_VERSION)
+# TODO(b/488384121): Setup a roller
+# ROLL: Warning: this variable is automatically updated.
+# ROLL: Last updated 2026-05-30.
+# ROLL: By https://cr-buildbucket.appspot.com/build/8680346583617326017.
+RUST_ANALYZER_VERSION = "git_revision:96556515cd87746f53d67aec3015775d6c97ef00"
+
+pw_rust.toolchain(
+    cipd_tag = RUST_VERSION,
+    rust_analyzer_cipd_tag = RUST_ANALYZER_VERSION,
+)
 use_repo(pw_rust, "pw_rust_toolchains")
 
 register_toolchains(
@@ -220,17 +245,13 @@ crate.from_cargo(
         "thumbv6m-none-eabi",
         "thumbv7m-none-eabi",
         "thumbv8m.main-none-eabihf",
+        "aarch64-unknown-none",
         "riscv32imc-unknown-none-elf",
         "riscv32imac-unknown-none-elf",
     ],
 )
 use_repo(crate, "crates_no_std")
 
-# Enable necessary features for `compiler_builtins` to build.
-crate.annotation(
-    crate = "compiler_builtins",
-    rustc_flags = ["-Zallow-features=abi_unadjusted,asm_experimental_arch,naked_functions,repr_simd,cfg_target_has_atomic,compiler_builtins,core_intrinsics,linkage"],
-)
 crate.from_cargo(
     name = "crates_std",
     cargo_lockfile = "//third_party/crates_io/crates_std:Cargo.lock",
@@ -244,6 +265,12 @@ crate.from_cargo(
     ],
 )
 use_repo(crate, "crates_std")
+
+crate.annotation(
+    crate = "protoc-gen-prost",
+    gen_binaries = ["protoc-gen-prost"],
+    repositories = ["crates_std"],
+)
 
 pw_rust_crates = use_extension("@pigweed//pw_build:pw_rust_crates_extension.bzl", "pw_rust_crates_extension")
 use_repo(pw_rust_crates, "rust_crates")
@@ -270,26 +297,90 @@ python.toolchain(
 use_repo(python, "pythons_hub")
 
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
+pip.default(
+    # This special "none_any_mcu" pip platform allows rules_python to find PIP
+    # packages when the target platform is an MCU. However the MCU is not
+    # actually expected to run any Python code.
+    #
+    # We must associate this platform with requirements files. We do so with
+    # the pip configurations below, using upstream_requirements_linux_lock.txt.
+    # The
+    #
+    # Behind the scenes rules_python is creating Bazel alias rules that
+    # map each Python package to a repo using a select expression that uses
+    # the targets (filtered to those that match the "target_platform" setting).
+    #
+    # The default for those select expressions is a special internal
+    # "_no_matching_repository" match that generates an error. This is meant
+    # to catch the pip repo not having a build for a given host target, but
+    # isn't great for an MCU target that will never have a match.
+    #
+    # The only way to stop Bazel from triggering the error otherwise requires
+    # ensuring no rules build anything that require the deps, using perhaps
+    # a "target_compatible_with = incompatible_with_mcu()" attribute, but that
+    # requires rules that support that attribute. With rules_python 1.8.3, its
+    # own "py_console_script_binary" does not, which is why workaround is being
+    # used.
+
+    # A valid arch_name is required, but the value does not matter since this
+    # configuration is for any target with @platforms//os:none
+    arch_name = "aarch32",
+    config_settings = [
+        "@platforms//os:none",
+    ],
+    os_name = "none",
+    platform = "none_any_mcu",
+)
 pip.parse(
+    envsubst = ["PIGWEED_PIP_INDEX_URL"],
+    experimental_index_url = "${PIGWEED_PIP_INDEX_URL:-https://pypi.org/simple}",
     hub_name = "pigweed_python_packages",
     python_version = "3.10",
-    requirements_darwin = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_darwin_lock.txt",
-    requirements_linux = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_linux_lock.txt",
-    requirements_windows = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_windows_lock.txt",
+    requirements_by_platform = {
+        # All supported target_platforms, including none_any_mcu must have an
+        # associated requirements file.
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_darwin_lock.txt": "osx_aarch64",
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_linux_lock.txt": "linux_x86_64,linux_aarch64,none_any_mcu",
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_windows_lock.txt": "windows_x86_64,windows_aarch64",
+    },
+    target_platforms = [
+        "{os}_{arch}",
+        "none_any_mcu",
+    ],
 )
 pip.parse(
+    envsubst = ["PIGWEED_PIP_INDEX_URL"],
+    experimental_index_url = "${PIGWEED_PIP_INDEX_URL:-https://pypi.org/simple}",
     hub_name = "pigweed_python_packages",
     python_version = "3.11",
-    requirements_darwin = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_darwin_lock.txt",
-    requirements_linux = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_linux_lock.txt",
-    requirements_windows = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_windows_lock.txt",
+    requirements_by_platform = {
+        # All supported target_platforms, including none_any_mcu must have an
+        # associated requirements file.
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_darwin_lock.txt": "osx_aarch64",
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_linux_lock.txt": "linux_x86_64,linux_aarch64,none_any_mcu",
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_windows_lock.txt": "windows_x86_64,windows_aarch64",
+    },
+    target_platforms = [
+        "{os}_{arch}",
+        "none_any_mcu",
+    ],
 )
 pip.parse(
+    envsubst = ["PIGWEED_PIP_INDEX_URL"],
+    experimental_index_url = "${PIGWEED_PIP_INDEX_URL:-https://pypi.org/simple}",
     hub_name = "pigweed_python_packages",
     python_version = "3.12",
-    requirements_darwin = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_darwin_lock.txt",
-    requirements_linux = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_linux_lock.txt",
-    requirements_windows = "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_windows_lock.txt",
+    requirements_by_platform = {
+        # All supported target_platforms, including none_any_mcu must have an
+        # associated requirements file.
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_darwin_lock.txt": "osx_aarch64",
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_linux_lock.txt": "linux_x86_64,linux_aarch64,none_any_mcu",
+        "//pw_env_setup/py:pw_env_setup/virtualenv_setup/upstream_requirements_windows_lock.txt": "windows_x86_64,windows_aarch64",
+    },
+    target_platforms = [
+        "{os}_{arch}",
+        "none_any_mcu",
+    ],
 )
 use_repo(pip, "pigweed_python_packages")
 
@@ -319,6 +410,9 @@ go_deps = use_extension("@bazel_gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = "//:go.mod")
 use_repo(go_deps, "org_golang_google_grpc", "org_golang_google_grpc_examples", "org_golang_google_protobuf")
 
+go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.download(version = "1.24.12")
+
 # Configure Java dependencies
 # ===========================
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
@@ -345,12 +439,14 @@ use_repo(maven, "pigweed_maven_deps")
 
 # QEMU prebuilts
 # ==============
-cipd_repository(
-    name = "qemu",
+cipd_ext.require(
+    name = "pigweed.qemu",
     build_file = "//third_party/qemu:qemu.BUILD",
-    path = "fuchsia/third_party/qemu/${platform}",
-    tag = "git_revision:aa90f1161bb17a4863e16ec2f75104cff0752d4e",
+    packages = {
+        "fuchsia/third_party/qemu/${platform}": "git_revision:1da8f3a3c53b604edfe0d55e475102640490549e",
+    },
 )
+use_repo(cipd_ext, qemu = "pigweed.qemu")
 
 # Vendored libraries
 # ==================
@@ -358,15 +454,6 @@ cipd_repository(
 # TODO: https://pwbug.dev/378531541 - These are one-off external libraries that
 # are NOT in the BCR that downstream users may need to override/unify to their
 # expected version.
-
-# TODO: https://pwbug.dev/354749299 - Use the BCR version of mbedtls.
-http_archive(
-    name = "mbedtls",
-    build_file = "//:third_party/mbedtls/mbedtls.BUILD.bazel",
-    sha256 = "241c68402cef653e586be3ce28d57da24598eb0df13fcdea9d99bfce58717132",
-    strip_prefix = "mbedtls-2.28.8",
-    url = "https://github.com/Mbed-TLS/mbedtls/releases/download/v2.28.8/mbedtls-2.28.8.tar.bz2",
-)
 
 # TODO: https://github.com/bazelbuild/bazel/issues/23077 - Make these
 # bazel_deps dev_dependencies once archive_override has a build_file argument.
@@ -402,44 +489,61 @@ git_repository(
     remote = "https://github.com/antmicro/mcuxpresso-sdk.git",
 )
 
+git_repository(
+    name = "smartfusion_mss",
+    build_file = "//third_party/smartfusion_mss:smartfusion_mss.BUILD.bazel",
+    commit = "052a2ed78fa2c7a1a7cdac5e4a988b03269d2b42",
+    remote = "https://github.com/seank/smartfusion_mss",
+)
+
 # Other Pigweed-specific dependencies
 # ===================================
-cipd_repository(
-    name = "bloaty",
-    path = "fuchsia/third_party/bloaty/${os=linux,mac}-amd64",
-    tag = "git_revision:c057ba4f43db0506d4ba8c096925b054b02a8bd3",
+cipd_ext.require(
+    name = "pigweed.bloaty",
+    packages = {
+        "fuchsia/third_party/bloaty/${os=linux,mac}-amd64": "git_revision:c057ba4f43db0506d4ba8c096925b054b02a8bd3",
+    },
 )
+use_repo(cipd_ext, bloaty = "pigweed.bloaty")
 
-cipd_repository(
-    name = "buildifier",
-    path = "infra/3pp/tools/buildifier/${platform}",
-    tag = "version:3@v8.0.3",
+cipd_ext.require(
+    name = "pigweed.buildifier",
+    packages = {
+        "infra/3pp/tools/buildifier/${platform}": "version:3@v8.2.1",
+    },
 )
+use_repo(cipd_ext, buildifier = "pigweed.buildifier")
 
 # GN is only used to format GN build files.
-cipd_repository(
-    name = "gn",
-    path = "gn/gn/${platform}",
-    tag = "git_revision:97b68a0bb62b7528bc3491c7949d6804223c2b82",
+cipd_ext.require(
+    name = "pigweed.gn",
+    packages = {
+        "gn/gn/${platform}": "git_revision:97b68a0bb62b7528bc3491c7949d6804223c2b82",
+    },
 )
+use_repo(cipd_ext, gn = "pigweed.gn")
 
 # This is only used to get access to gofmt for code formatting.
-cipd_repository(
-    name = "go",
-    path = "infra/3pp/tools/go/${platform}",
-    tag = "version:3@1.24.5",
+cipd_ext.require(
+    name = "pigweed.go",
+    packages = {
+        "infra/3pp/tools/go/${platform}": "version:3@1.24.12",
+    },
 )
+use_repo(cipd_ext, go = "pigweed.go")
 
 # Set up legacy pw_transfer test binaries.
 # Required by: pigweed.
 # Used in modules: //pw_transfer.
-cipd_repository(
-    name = "pw_transfer_test_binaries",
+cipd_ext.require(
+    name = "pigweed.pw_transfer_test_binaries",
     # Only ever needed if you run the pw_transfer unit tests.
     dev_dependency = True,
-    path = "pigweed/pw_transfer_test_binaries/${os=linux}-${arch=amd64}",
-    tag = "version:pw_transfer_test_binaries_528098d588f307881af83f769207b8e6e1b57520-linux-amd64-cipd.cipd",
+    packages = {
+        "pigweed/pw_transfer_test_binaries/${os=linux}-${arch=amd64}": "version:pw_transfer_test_binaries_528098d588f307881af83f769207b8e6e1b57520-linux-amd64-cipd.cipd",
+    },
 )
+use_repo(cipd_ext, pw_transfer_test_binaries = "pigweed.pw_transfer_test_binaries")
 
 workspace_and_buildfile = use_repo_rule("//pw_build/bazel_internal:workspace_and_buildfile.bzl", "workspace_and_buildfile")
 
@@ -449,33 +553,55 @@ workspace_and_buildfile(
     dev_dependency = True,
 )
 
+local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "local_repository")
+
+local_repository(
+    name = "pw_cc_compile_commands_test_external",
+    dev_dependency = True,
+    path = "pw_ide/bazel/compile_commands/test/external_repo",
+)
+
+local_repository(
+    name = "pw_bazel_test_external",
+    dev_dependency = True,
+    path = "pw_bazel/test/external_repo",
+)
+
 # Doxygen setup
 # =============
 
 # Get executables.
-cipd_repository(
-    name = "doxygen_linux_amd64",
-    path = "pigweed/third_party/doxygen/linux-amd64",
-    tag = "version:1.9.6-1",
+cipd_ext.require(
+    name = "pigweed.doxygen_linux_amd64",
+    packages = {
+        "pigweed/third_party/doxygen/linux-amd64": "version:1.9.6-1",
+    },
 )
+use_repo(cipd_ext, doxygen_linux_amd64 = "pigweed.doxygen_linux_amd64")
 
-cipd_repository(
-    name = "doxygen_mac_amd64",
-    path = "pigweed/third_party/doxygen/mac-amd64",
-    tag = "version:1.9.6-1",
+cipd_ext.require(
+    name = "pigweed.doxygen_mac_amd64",
+    packages = {
+        "pigweed/third_party/doxygen/mac-amd64": "version:1.9.6-1",
+    },
 )
+use_repo(cipd_ext, doxygen_mac_amd64 = "pigweed.doxygen_mac_amd64")
 
-cipd_repository(
-    name = "doxygen_mac_arm64",
-    path = "pigweed/third_party/doxygen/mac-arm64",
-    tag = "version:1.9.6",
+cipd_ext.require(
+    name = "pigweed.doxygen_mac_arm64",
+    packages = {
+        "pigweed/third_party/doxygen/mac-arm64": "version:1.9.6",
+    },
 )
+use_repo(cipd_ext, doxygen_mac_arm64 = "pigweed.doxygen_mac_arm64")
 
-cipd_repository(
-    name = "doxygen_windows_amd64",
-    path = "pigweed/third_party/doxygen/windows-amd64",
-    tag = "version:1.9.6-1",
+cipd_ext.require(
+    name = "pigweed.doxygen_windows_amd64",
+    packages = {
+        "pigweed/third_party/doxygen/windows-amd64": "version:1.9.6-1",
+    },
 )
+use_repo(cipd_ext, doxygen_windows_amd64 = "pigweed.doxygen_windows_amd64")
 
 # Configure rules_doxygen to use our executables.
 doxygen_extension = use_extension("@rules_doxygen//:extensions.bzl", "doxygen_extension", dev_dependency = True)
@@ -506,47 +632,86 @@ node.toolchain(node_version = "20.12.1")
 npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm", dev_dependency = True)
 npm.npm_translate_lock(
     name = "npm",
+    data = [
+        "//:package.json",
+        "//pw_async2/codelab/webui:package.json",
+        "//pw_web:package.json",
+        "//pw_web:pnpm-workspace.yaml",
+    ],
     # Uncomment the following when pnpm lock file needs to be updated.
     # update_pnpm_lock = True,
-    pnpm_lock = "//:pnpm-lock.yaml",
+    pnpm_lock = "//pw_web:pnpm-lock.yaml",
 )
 use_repo(npm, "npm")
 
+pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm")
+use_repo(pnpm, "pnpm")
+
 # Setup Fuchsia SDK.
 # ==================
-FUCHSIA_SDK_VERSION = "version:29.20250807.5.1"
-
-cipd_repository(
-    name = "fuchsia_sdk",
-    path = "fuchsia/sdk/core/fuchsia-bazel-rules/linux-amd64",
-    tag = FUCHSIA_SDK_VERSION,
+# Since `@fuchsia_infra` isn't a real BCR module and relies on `git_override` to bring in its
+# transitive dependencies, mark it as a `dev_dependency` for now.
+bazel_dep(name = "fuchsia_infra", dev_dependency = True)
+git_override(
+    module_name = "fuchsia_infra",
+    # ROLL: Warning: this entry is automatically updated by
+    # ROLL: https://cr-buildbucket.appspot.com/builder/pigweed/tools.roll/fuchsia-infra-bazel-rules-roller
+    commit = "9040744bb13600fe324f7950b53baafc9d5a2e70",
+    remote = "https://fuchsia.googlesource.com/fuchsia-infra-bazel-rules",
 )
 
-cipd_repository(
+FUCHSIA_SDK_VERSION = "version:32.20260525.7.1"
+
+# Use `cipd_ext` and `fuchsia_clang_ext` from `@fuchsia_infra` to override `@fuchsia_infra`'s
+# instantiations of `@rules_fuchsia`, `@fuchsia_sdk` and `@fuchsia_clang`.
+#
+# This simultaneously allows:
+#  - `@rules_fuchsia`/`@fuchsia_sdk` builddefs to have providers compatible with
+#    `@fuchsia_infra` builddefs,
+#  - the version of `@fuchsia_products` to be aligned with `@rules_fuchsia` and `@fuchsia_sdk`,
+#  - not double-fetching large dependencies like `@fuchsia_sdk` and `@fuchsia_clang`, and
+#  - decoupling `@fuchsia_infra` vs `@rules_fuchsia`/`@fuchsia_sdk` vs `@fuchsia_clang` versions.
+fuchsia_cipd_ext = use_extension("@fuchsia_infra//cipd:defs.bzl", "cipd_ext", dev_dependency = True)
+
+fuchsia_clang_ext = use_extension("@fuchsia_infra//:extensions.bzl", "fuchsia_clang_ext", dev_dependency = True)
+
+fuchsia_cipd_ext.repository(
     name = "rules_fuchsia",
-    path = "fuchsia/development/rules_fuchsia",
+    cipd_bin = "@cipd_client//:cipd",
+    package = "fuchsia/development/rules_fuchsia",
     tag = FUCHSIA_SDK_VERSION,
 )
+use_repo(fuchsia_cipd_ext, "rules_fuchsia")
 
-fuchsia_clang_repository = use_repo_rule("@rules_fuchsia//fuchsia/workspace:fuchsia_clang_repository.bzl", "fuchsia_clang_repository")
-
-fuchsia_clang_repository(
-    name = "fuchsia_clang",
-    cipd_tag = "git_revision:aea60ab94db4729bad17daa86ccfc411d48a1699",
+fuchsia_cipd_ext.repository(
+    name = "fuchsia_sdk",
+    cipd_bin = "@cipd_client//:cipd",
+    package = "fuchsia/sdk/core/fuchsia-bazel-rules/linux-amd64",
+    tag = FUCHSIA_SDK_VERSION,
 )
+use_repo(fuchsia_cipd_ext, "fuchsia_sdk")
 
-cipd_repository(
+cipd_ext.require(
     name = "fuchsia_products_metadata",
-    path = "fuchsia/development/product_bundles/v2",
-    tag = FUCHSIA_SDK_VERSION,
+    dev_dependency = True,
+    packages = {
+        "fuchsia/development/product_bundles/v2": FUCHSIA_SDK_VERSION,
+    },
 )
+use_repo(cipd_ext, "fuchsia_products_metadata")
 
-fuchsia_products_repository = use_repo_rule("//pw_build/bazel_internal/fuchsia_sdk_workspace:products.bzl", "fuchsia_products_repository")
+fuchsia_products_repository = use_repo_rule("@rules_fuchsia//fuchsia:products.bzl", "fuchsia_products_repository")
 
 fuchsia_products_repository(
     name = "fuchsia_products",
+    dev_dependency = True,
     metadata_file = "@fuchsia_products_metadata//:product_bundles.json",
 )
+
+fuchsia_clang_ext.cipd_tag(
+    cipd_tag = LLVM_VERSION,
+)
+use_repo(fuchsia_clang_ext, "fuchsia_clang")
 
 register_toolchains(
     "//pw_toolchain/fuchsia:fuchsia_sdk_toolchain",
@@ -556,3 +721,7 @@ register_toolchains(
 fake_fuchsia_sdk_extension = use_extension("@com_google_googletest//:fake_fuchsia_sdk.bzl", "fuchsia_sdk", dev_dependency = True)
 
 override_repo(fake_fuchsia_sdk_extension, "fuchsia_sdk")
+
+# Set up Zephyr RTOS support, by default to a stub.
+pw_zephyr_config = use_extension("@pigweed//zephyr/config:pw_zephyr_config.bzl", "pw_zephyr_config")
+use_repo(pw_zephyr_config, "kconfig", "zephyr", "zephyr_version")

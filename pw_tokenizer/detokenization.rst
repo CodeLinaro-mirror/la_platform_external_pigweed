@@ -75,6 +75,46 @@ The Python, C++, TypeScript, and Java detokenization tools support detokenizing
 
      "$pEVTYQkkUmhZam1RPT0=" → "Nested message: $RhYjmQ==" → "Nested message: Wow!"
 
+
+--------------------
+Collision resolution
+--------------------
+Since ``pw_tokenizer`` uses 32-bit token hashes, hash collisions can occur. To
+handle collisions, detokenizers rank candidates using a scoring algorithm.
+
+When a message is detokenized, candidates are sorted according to the following
+scoring rules, from highest priority to lowest:
+
+1. **Decoding success**: Candidates that decoded all arguments successfully are
+   preferred over those that failed to decode.
+2. **All bytes consumed**: Candidates that consumed all provided argument bytes
+   are preferred over those that left remaining bytes.
+3. **Fewest decoding errors**: Candidates with fewer argument decoding errors
+   are preferred.
+4. **Most decoded arguments**: Candidates that successfully decoded more of
+   their arguments are preferred.
+5. **Newest database entry**: Candidates with a more recent removal date (or
+   those never removed from the database) are preferred.
+
+The best candidate is used if the detokenizer can determine an unambiguous
+winner.
+
+Collision rules for nested tokens
+=================================
+When detokenizing nested tokens in text logs:
+
+* **Base64 nested tokens**: A Base64 nested token is decoded whenever the
+  scoring rules yield a single best result. If there is a tie, the token remains
+  undecoded in the text.
+
+  To handle cases when argument data is intentionally dropped, messages that
+  fail to decode because they have no argument data are decoded if there is only
+  one matching token.
+
+* **Plain nested tokens (base 10/16)**: Plain 32-bit tokens are detokenized if
+  there is exactly one match in the database, or if there are multiple matches
+  but only one active (never-removed) match.
+
 ------------------------
 Detokenization in Python
 ------------------------
@@ -255,6 +295,9 @@ Native Interface (JNI) implementation is provided.
 
 The C++ detokenization library uses a CSV, binary-format (created with
 ``database.py create --type binary``), or ELF section format token database.
+
+Binary database
+===============
 Read the database from a file or include it in the source code. Pass the
 database array to ``TokenDatabase::Create``, and construct a detokenizer.
 
@@ -274,7 +317,7 @@ this check can be done at compile time.
 .. code-block:: cpp
 
    // This line fails to compile with a static_assert if the database is invalid.
-   constexpr TokenDatabase kDefaultDatabase =  TokenDatabase::Create<kData>();
+   constexpr TokenDatabase kDefaultDatabase = TokenDatabase::Create<kData>();
 
    Detokenizer OpenDatabase(std::string_view path) {
      std::vector<uint8_t> data = ReadWholeFile(path);
@@ -289,6 +332,30 @@ this check can be done at compile time.
      }
      return Detokenizer(kDefaultDatabase);
    }
+
+Detokenization from CSV
+=======================
+Create a detokenizer from CSV token database text using
+:cc:`pw::tokenizer::Detokenizer::FromCsv`.
+
+Detokenization from an ELF file
+===============================
+Utilize an ELF file (with the appropriate ``.pw_tokenizer.entries`` section
+included) as a token database using
+:cc:`pw::tokenizer::Detokenizer::FromElfFile`.
+
+Detokenization from this program
+================================
+An ELF executable program can use itself as a token database, for detokenizing
+its own tokens. This is primarily intended for testing.
+
+* Link with ``add_detokenize_from_this_program_sections.ld``.
+
+  * For Bazel builds this is handled automatically.
+  * For GN builds use the
+    ``"$dir_pw_tokenizer:detokenize_from_this_program_linker_script"`` config.
+
+* Use :cc:`pw::tokenizer::GetDetokenizerFromThisProgram`.
 
 ----------------------------
 Detokenization in TypeScript
@@ -313,8 +380,6 @@ For messages that are encoded in Base64, use ``Detokenizer::detokenizeBase64``.
 `detokenizeBase64` will also attempt to detokenize nested Base64 tokens. There
 is also `detokenizeUint8Array` that works just like `detokenize` but expects
 `Uint8Array` instead of a `Frame` argument.
-
-
 
 .. _module-pw_tokenizer-cli-detokenizing:
 
@@ -491,8 +556,8 @@ This implementation supports:
 
      - If the precision is specified as ``0``, it is interpreted to mean ``1``.
 
-     - ``e`` formatting is used if the the exponent would be less than ``-4`` or
-       is greater than or equal to the precision.
+     - ``e`` formatting is used if the exponent would be less than ``-4`` or is
+       greater than or equal to the precision.
 
      - Trailing zeros are removed unless the ``#`` flag is set.
 
@@ -508,8 +573,8 @@ This implementation supports:
 
      - If the precision is specified as ``0``, it is interpreted to mean ``1``.
 
-     - ``E`` formatting is used if the the exponent would be less than ``-4`` or
-       is greater than or equal to the precision.
+     - ``E`` formatting is used if the exponent would be less than ``-4`` or is
+       greater than or equal to the precision.
 
      - Trailing zeros are removed unless the ``#`` flag is set.
 

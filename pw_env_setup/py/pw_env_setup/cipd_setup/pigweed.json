@@ -39,7 +39,7 @@
         "windows-amd64"
       ],
       "tags": [
-        "git_revision:d099b636b45da6e171d2bcd166cc8142c0fe098b"
+        "git_revision:1ab0e2f29818ecfc2b2ded65c463e236bf214972"
       ]
     },
     {
@@ -73,7 +73,7 @@
         "windows-amd64"
       ],
       "tags": [
-        "version:3@28.2"
+        "version:3@33.4"
       ]
     },
     {
@@ -86,7 +86,7 @@
         "windows-amd64"
       ],
       "tags": [
-        "git_revision:03b0f55d9c6319a851a60bb084faca0e32a38f2b"
+        "git_revision:a3f244e2d5550e110daee562b88bee247b75d66c"
       ],
       "version_file": ".versions/clang.cipd_version"
     },
@@ -108,7 +108,7 @@
         "windows-amd64"
       ],
       "tags": [
-        "version:10.2.0-11"
+        "version:15.2.0-9"
       ]
     },
     {

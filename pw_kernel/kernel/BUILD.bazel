@@ -12,7 +12,10 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_rust//rust:defs.bzl", "rust_doc", "rust_library")
+load("//pw_kernel/arch/arm_cortex_m:defs.bzl", "SUPPORTED_CORTEX_M_CPUS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -28,33 +31,56 @@ RISCV_DEPS = [
 rust_library(
     name = "kernel",
     srcs = [
+        "interrupt_controller.rs",
         "lib.rs",
-        "memory.rs",
-        "object.rs",
         "panic.rs",
         "scheduler.rs",
+        "scheduler/algorithm.rs",
         "scheduler/locks.rs",
+        "scheduler/priority.rs",
+        "scheduler/priority_bitmask.rs",
         "scheduler/thread.rs",
         "scheduler/timer.rs",
         "sync.rs",
         "sync/event.rs",
         "sync/mutex.rs",
         "sync/spinlock.rs",
-        "syscall.rs",
         "target.rs",
-    ],
-    crate_features = ["user_space"] + select({
-        "@platforms//cpu:armv8-m": ["arch_arm_cortex_m"],
+        "trace.rs",
+    ] + select({
+        "//pw_kernel/userspace:userspace_build_enabled": [
+            "object.rs",
+            "object/buffer.rs",
+            "object/channel.rs",
+            "object/interrupt.rs",
+            "object/process.rs",
+            "object/thread.rs",
+            "object/wait_group.rs",
+            "syscall.rs",
+        ],
+        "//conditions:default": [],
+    }),
+    crate_features = select({
+        "//pw_kernel/userspace:userspace_build_enabled": ["user_space"],
+        "//conditions:default": [],
+    }) + select({
+        ":tracing_enabled": ["tracing"],
+        "//conditions:default": [],
+    }) + select({
+        ":system_dump_enabled": ["system_dump_on_failure"],
+        "//conditions:default": [],
+    }) + selects.with_or({
+        SUPPORTED_CORTEX_M_CPUS: ["arch_arm_cortex_m"],
         "@platforms//cpu:riscv32": ["arch_riscv"],
         "//conditions:default": [
-            "arch_host",
             "std_panic_handler",
         ],
     }),
+    edition = "2024",
     proc_macro_deps = [
         "@rust_crates//:paste",
-    ] + select({
-        "@platforms//cpu:armv8-m": ["//pw_kernel/macros:arm_cortex_m_macro"],
+    ] + selects.with_or({
+        SUPPORTED_CORTEX_M_CPUS: ["//pw_kernel/macros:arm_cortex_m_macro"],
         "@platforms//cpu:riscv32": ["//pw_kernel/macros:riscv_macro"],
         "//conditions:default": [],
     }),
@@ -64,17 +90,22 @@ rust_library(
         "//pw_kernel/lib/foreign_box",
         "//pw_kernel/lib/list",
         "//pw_kernel/lib/log_if",
+        "//pw_kernel/lib/magic_values",
+        "//pw_kernel/lib/memory_config",
         "//pw_kernel/lib/pw_assert",
         "//pw_kernel/lib/pw_atomic",
         "//pw_kernel/lib/pw_cast",
-        "//pw_kernel/lib/pw_status",
+        "//pw_kernel/lib/pw_kernel_tracing",
         "//pw_kernel/lib/regs",
         "//pw_kernel/lib/time",
+        "//pw_kernel/lib/vectored_buffer",
+        "//pw_kernel/subsys/console",
         "//pw_kernel/syscall:syscall_defs",
         "//pw_log/rust:pw_log",
+        "//pw_status/rust:pw_status",
         "@rust_crates//:bitflags",
-    ] + select({
-        "@platforms//cpu:armv8-m": CORTEX_M_DEPS,
+    ] + selects.with_or({
+        SUPPORTED_CORTEX_M_CPUS: CORTEX_M_DEPS,
         "@platforms//cpu:riscv32": RISCV_DEPS,
         "//conditions:default": [],
     }),
@@ -85,16 +116,41 @@ rust_doc(
     crate = ":kernel",
     rustdoc_flags = [
         "--document-private-items",
-        "--cfg=feature=\"user_space\"",
     ] + select({
+        "//pw_kernel/userspace:userspace_build_enabled": ["--cfg=feature=\"user_space\""],
+        "//conditions:default": [],
+    }) + select({
         # Arch feature selection will be removed when arch support moves out of
         # the kernel crate.
         "@platforms//cpu:armv8-m": ["--cfg=feature=\"arch_arm_cortex_m\""],
         "@platforms//cpu:riscv32": ["--cfg=feature=\"arch_riscv\""],
         "//conditions:default": [
-            "--cfg=feature=\"arch_host\"",
             "--cfg=feature=\"std_panic_handler\"",
         ],
     }),
     tags = ["kernel"],
+)
+
+bool_flag(
+    name = "tracing",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "tracing_enabled",
+    flag_values = {
+        ":tracing": "true",
+    },
+)
+
+bool_flag(
+    name = "system_dump",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "system_dump_enabled",
+    flag_values = {
+        ":system_dump": "true",
+    },
 )

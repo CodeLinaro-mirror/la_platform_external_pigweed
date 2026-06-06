@@ -54,6 +54,9 @@ boolean_constraint_value(
 cc_library(
     name = "pw_rpc_config",
     defines = PW_GRPC_PW_RPC_CONFIG_OVERRIDES,
+    deps = [
+        "//pw_rpc:lockless_channel_send_config",
+    ],
 )
 
 cc_library(
@@ -69,17 +72,18 @@ cc_library(
     strip_include_prefix = "public",
     target_compatible_with = [":enabled"],
     deps = [
+        ":default_send_queue",
         ":hpack",
         ":send_queue",
-        "//pw_allocator:allocator",
+        "//pw_allocator",
+        "//pw_allocator:synchronized_allocator",
         "//pw_async:dispatcher",
         "//pw_async_basic:dispatcher",
         "//pw_bytes",
         "//pw_chrono:system_clock",
+        "//pw_containers:dynamic_queue",
         "//pw_function",
         "//pw_log",
-        "//pw_multibuf",
-        "//pw_multibuf:allocator",
         "//pw_numeric:checked_arithmetic",
         "//pw_result",
         "//pw_span",
@@ -88,25 +92,41 @@ cc_library(
         "//pw_string",
         "//pw_string:string",
         "//pw_sync:inline_borrowable",
-        "//pw_thread:thread",
-        "//pw_thread:thread_core",
+        "//pw_sync:thread_notification",
     ],
 )
 
 cc_library(
     name = "send_queue",
-    srcs = ["send_queue.cc"],
-    hdrs = ["public/pw_grpc/send_queue.h"],
+    hdrs = [
+        "public/pw_grpc/send_queue.h",
+    ],
     local_defines = log_defines,
     strip_include_prefix = "public",
     deps = [
+        "//pw_allocator",
+        "//pw_function",
+        "//pw_status",
+    ],
+)
+
+cc_library(
+    name = "default_send_queue",
+    srcs = ["default_send_queue.cc"],
+    hdrs = [
+        "public/pw_grpc/default_send_queue.h",
+    ],
+    local_defines = log_defines,
+    strip_include_prefix = "public",
+    deps = [
+        ":send_queue",
+        "//pw_allocator",
         "//pw_async:dispatcher",
         "//pw_async_basic:dispatcher",
         "//pw_bytes",
+        "//pw_containers:dynamic_deque",
         "//pw_function",
         "//pw_log",
-        "//pw_multibuf",
-        "//pw_multibuf:allocator",
         "//pw_result",
         "//pw_span",
         "//pw_status",
@@ -190,9 +210,11 @@ cc_binary(
     srcs = ["test_pw_rpc_server.cc"],
     deps = [
         ":connection",
+        ":default_send_queue",
         ":echo_pwpb_rpc",
         ":grpc_channel_output",
         ":pw_rpc_handler",
+        "//pw_allocator:best_fit",
         "//pw_allocator:libc_allocator",
         "//pw_assert_basic:pw_assert_basic_handler",
         "//pw_assert_log:assert_backend",
@@ -200,7 +222,6 @@ cc_binary(
         "//pw_bytes",
         "//pw_checksum",
         "//pw_log",
-        "//pw_multibuf:simple_allocator",
         "//pw_result",
         "//pw_rpc",
         "//pw_rpc_transport:service_registry",
@@ -211,6 +232,7 @@ cc_binary(
         "//pw_string",
         "//pw_thread:test_thread_context",
         "//pw_thread:thread",
+        "//pw_thread:thread_core",
     ],
 )
 
@@ -263,6 +285,7 @@ go_test(
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_grpc//status",
         "@org_golang_google_grpc_examples//features/proto/echo",
+        "@org_golang_google_grpc_examples//helloworld/helloworld",
     ],
 )
 

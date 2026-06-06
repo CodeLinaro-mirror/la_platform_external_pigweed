@@ -20,14 +20,29 @@
 #include <pw_bluetooth/hci_android.emb.h>
 #include <pw_bluetooth/hci_common.emb.h>
 #include <pw_bytes/endian.h>
+#include <pw_result/result.h>
+#include <pw_status/status.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <memory>
 #include <optional>
+#include <utility>
 
 #include "pw_bluetooth_sapphire/internal/host/common/log.h"
 #include "pw_bluetooth_sapphire/internal/host/common/trace.h"
 #include "pw_bluetooth_sapphire/internal/host/transport/slab_allocators.h"
+#include "pw_multibuf/v2/multibuf.h"
+#include "pw_string/string_builder.h"
 
 namespace bt::hci {
+
+namespace {
+constexpr uint64_t kCommandDurationOutlierThresholdMs = 5000;
+constexpr size_t kMaxOutliers = 10;
+}  // namespace
 
 static bool IsAsync(hci_spec::EventCode code) {
   return code != hci_spec::kCommandCompleteEventCode &&
@@ -92,6 +107,7 @@ CommandChannel::TransactionData::~TransactionData() {
 
 void CommandChannel::TransactionData::StartTimer() {
   state_.Set(State::kPending);
+  start_time_ = timeout_task_.dispatcher().now();
   // Transactions should only ever be started once.
   PW_DCHECK(!timeout_task_.is_pending());
   timeout_task_.set_function(
@@ -100,13 +116,16 @@ void CommandChannel::TransactionData::StartTimer() {
           chan->OnCommandTimeout(tid);
         }
       });
-  timeout_task_.PostAfter(hci_spec::kCommandTimeout);
+  timeout_task_.PostAfter(channel_->command_timeout());
 }
 
 void CommandChannel::TransactionData::Complete(
     std::unique_ptr<EventPacket> event) {
   state_.Set(State::kComplete);
   timeout_task_.Cancel();
+
+  auto end_time = timeout_task_.dispatcher().now();
+  channel_->RecordCommandResponseTime(end_time - start_time_);
 
   if (!callback_) {
     wake_lease_.reset();
@@ -128,8 +147,14 @@ void CommandChannel::TransactionData::Complete(
 }
 
 void CommandChannel::TransactionData::Cancel() {
+  auto end_time = timeout_task_.dispatcher().now();
   timeout_task_.Cancel();
   callback_ = nullptr;
+
+  uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    end_time - start_time_)
+                    .count();
+  bt_log(INFO, "hci", "Canceling Transaction after %" PRIu64 " ms", ms);
 }
 
 CommandChannel::EventCallback CommandChannel::TransactionData::MakeCallback() {
@@ -163,15 +188,18 @@ const char* CommandChannel::TransactionData::StateToString(State state) {
 CommandChannel::CommandChannel(
     pw::bluetooth::Controller* hci,
     pw::async::Dispatcher& dispatcher,
-    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider)
+    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider,
+    pw::chrono::SystemClock::duration command_timeout)
     : next_transaction_id_(1u),
       next_event_handler_id_(1u),
       hci_(hci),
       allowed_command_packets_(1u),
       dispatcher_(dispatcher),
       wake_lease_provider_(wake_lease_provider),
+      command_timeout_(command_timeout),
       weak_ptr_factory_(this) {
-  hci_->SetEventFunction(fit::bind_member<&CommandChannel::OnEvent>(this));
+  hci_->SetEventFunction(
+      [this](pw::span<const std::byte> buffer) { OnEvent(buffer); });
 
   bt_log(DEBUG, "hci", "CommandChannel initialized");
 }
@@ -181,7 +209,7 @@ CommandChannel::~CommandChannel() {
   hci_->SetEventFunction(nullptr);
 }
 
-CommandChannel::TransactionId CommandChannel::SendCommand(
+pw::Result<CommandChannel::TransactionId> CommandChannel::SendCommand(
     CommandPacket command_packet,
     CommandCallback callback,
     const hci_spec::EventCode complete_event_code) {
@@ -189,7 +217,7 @@ CommandChannel::TransactionId CommandChannel::SendCommand(
       std::move(command_packet), std::move(callback), complete_event_code);
 }
 
-CommandChannel::TransactionId CommandChannel::SendLeAsyncCommand(
+pw::Result<CommandChannel::TransactionId> CommandChannel::SendLeAsyncCommand(
     CommandPacket command_packet,
     CommandCallback callback,
     hci_spec::EventCode le_meta_subevent_code) {
@@ -197,7 +225,7 @@ CommandChannel::TransactionId CommandChannel::SendLeAsyncCommand(
       std::move(command_packet), std::move(callback), le_meta_subevent_code);
 }
 
-CommandChannel::TransactionId CommandChannel::SendExclusiveCommand(
+pw::Result<CommandChannel::TransactionId> CommandChannel::SendExclusiveCommand(
     CommandPacket command_packet,
     CommandCallback callback,
     const hci_spec::EventCode complete_event_code,
@@ -209,7 +237,8 @@ CommandChannel::TransactionId CommandChannel::SendExclusiveCommand(
                                       std::move(exclusions));
 }
 
-CommandChannel::TransactionId CommandChannel::SendLeAsyncExclusiveCommand(
+pw::Result<CommandChannel::TransactionId>
+CommandChannel::SendLeAsyncExclusiveCommand(
     CommandPacket command_packet,
     CommandCallback callback,
     std::optional<hci_spec::EventCode> le_meta_subevent_code,
@@ -221,7 +250,8 @@ CommandChannel::TransactionId CommandChannel::SendLeAsyncExclusiveCommand(
                                       std::move(exclusions));
 }
 
-CommandChannel::TransactionId CommandChannel::SendExclusiveCommandInternal(
+pw::Result<CommandChannel::TransactionId>
+CommandChannel::SendExclusiveCommandInternal(
     CommandPacket command_packet,
     CommandCallback callback,
     hci_spec::EventCode complete_event_code,
@@ -229,7 +259,7 @@ CommandChannel::TransactionId CommandChannel::SendExclusiveCommandInternal(
     std::unordered_set<hci_spec::OpCode> exclusions) {
   if (!active_) {
     bt_log(INFO, "hci", "ignoring command (CommandChannel is inactive)");
-    return 0;
+    return PW_STATUS_FAILED_PRECONDITION;
   }
 
   PW_CHECK((complete_event_code == hci_spec::kLEMetaEventCode) ==
@@ -248,7 +278,7 @@ CommandChannel::TransactionId CommandChannel::SendExclusiveCommandInternal(
 
     if (handler && !handler->is_async()) {
       bt_log(DEBUG, "hci", "event handler already handling this event");
-      return 0u;
+      return PW_STATUS_FAILED_PRECONDITION;
     }
   }
 
@@ -774,7 +804,23 @@ void CommandChannel::NotifyEventHandler(std::unique_ptr<EventPacket> event) {
   }
 }
 
+void CommandChannel::OnEvent(pw::multibuf::v2::MultiBuf::Instance&& buffer) {
+  std::unique_ptr<EventPacket> event =
+      std::make_unique<EventPacket>(EventPacket::New(std::move(buffer)));
+
+  OnEvent(std::move(event));
+}
+
 void CommandChannel::OnEvent(pw::span<const std::byte> buffer) {
+  std::unique_ptr<EventPacket> event =
+      std::make_unique<EventPacket>(EventPacket::New(buffer.size()));
+  event->mutable_data().Write(reinterpret_cast<const uint8_t*>(buffer.data()),
+                              buffer.size());
+
+  OnEvent(std::move(event));
+}
+
+void CommandChannel::OnEvent(std::unique_ptr<EventPacket> event) {
   if (!active_) {
     bt_log(INFO, "hci", "ignoring event (CommandChannel is inactive)");
     return;
@@ -782,27 +828,22 @@ void CommandChannel::OnEvent(pw::span<const std::byte> buffer) {
 
   constexpr size_t kEventHeaderSize =
       pw::bluetooth::emboss::EventHeader::IntrinsicSizeInBytes();
-  if (buffer.size() < kEventHeaderSize) {
+  if (event->size() < kEventHeaderSize) {
     // TODO(fxbug.dev/42179582): Handle these types of errors by signaling
     // Transport.
     bt_log(ERROR,
            "hci",
            "malformed packet - expected at least %zu bytes, got %zu",
            kEventHeaderSize,
-           buffer.size());
+           event->size());
     return;
   }
-
-  std::unique_ptr<EventPacket> event =
-      std::make_unique<EventPacket>(EventPacket::New(buffer.size()));
-  event->mutable_data().Write(reinterpret_cast<const uint8_t*>(buffer.data()),
-                              buffer.size());
 
   uint16_t header_payload_size =
       event->view<pw::bluetooth::emboss::EventHeaderView>()
           .parameter_total_size()
           .Read();
-  const size_t received_payload_size = buffer.size() - kEventHeaderSize;
+  const size_t received_payload_size = event->size() - kEventHeaderSize;
   if (header_payload_size != received_payload_size) {
     // TODO(fxbug.dev/42179582): Handle these types of errors by signaling
     // Transport.
@@ -839,6 +880,68 @@ void CommandChannel::OnCommandTimeout(TransactionId transaction_id) {
   }
 }
 
+void CommandChannel::RecordCommandResponseTime(
+    pw::chrono::SystemClock::duration duration) {
+  uint64_t ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+
+  // Check for overflow in sum of squares
+  if (total_command_response_time_squared_ms_ >
+      std::numeric_limits<uint64_t>::max() - (ms * ms)) {
+    bt_log(
+        WARN,
+        "hci",
+        "command response time sum of squares overflowed; resetting metrics");
+    command_count_ = 0;
+    total_command_response_time_ms_ = 0;
+    total_command_response_time_squared_ms_ = 0;
+  }
+
+  command_count_++;
+  total_command_response_time_ms_ += ms;
+  total_command_response_time_squared_ms_ += ms * ms;
+
+  if (ms > kCommandDurationOutlierThresholdMs) {
+    bt_log(
+        WARN, "hci", "command reply longer than threshold: %" PRIu64 " ms", ms);
+    outlier_response_times_ms_.push_back(ms);
+    if (outlier_response_times_ms_.size() > kMaxOutliers) {
+      outlier_response_times_ms_.pop_front();
+    }
+
+    pw::StringBuffer<256> outliers_str;
+    outliers_str << "[";
+    for (auto it = outlier_response_times_ms_.begin();
+         it != outlier_response_times_ms_.end();
+         ++it) {
+      outliers_str << *it;
+      if (std::next(it) != outlier_response_times_ms_.end()) {
+        outliers_str << ", ";
+      }
+    }
+    outliers_str << "]";
+    command_response_outliers_.Set(outliers_str.c_str());
+  }
+
+  uint64_t avg = total_command_response_time_ms_ / command_count_;
+  avg_command_response_time_ms_.Set(avg);
+
+  // Compute variance: E[X^2] - (E[X])^2
+  uint64_t mean_squares =
+      total_command_response_time_squared_ms_ / command_count_;
+  uint64_t variance = 0;
+  if (mean_squares >= avg * avg) {
+    variance = mean_squares - (avg * avg);
+  }
+  variance_command_response_time_ms_.Set(variance);
+
+  double std_dev = std::sqrt(static_cast<double>(variance));
+  uint64_t p95 = avg + static_cast<uint64_t>(1.645 * std_dev);
+  uint64_t p99 = avg + static_cast<uint64_t>(2.326 * std_dev);
+  p95_command_response_time_ms_.Set(p95);
+  p99_command_response_time_ms_.Set(p99);
+}
+
 void CommandChannel::AttachInspect(inspect::Node& parent,
                                    const std::string& name) {
   command_channel_node_ = parent.CreateChild(name);
@@ -847,6 +950,16 @@ void CommandChannel::AttachInspect(inspect::Node& parent,
                                        "next_event_handler_id");
   allowed_command_packets_.AttachInspect(command_channel_node_,
                                          "allowed_command_packets");
+
+  response_stats_node_ =
+      command_channel_node_.CreateChild(kResponseStatsInspectNodeName);
+
+  avg_command_response_time_ms_.AttachInspect(response_stats_node_, "avg_ms");
+  p95_command_response_time_ms_.AttachInspect(response_stats_node_, "p95_ms");
+  p99_command_response_time_ms_.AttachInspect(response_stats_node_, "p99_ms");
+  variance_command_response_time_ms_.AttachInspect(response_stats_node_,
+                                                   "variance_ms_sq");
+  command_response_outliers_.AttachInspect(response_stats_node_, "outliers");
 }
 
 }  // namespace bt::hci

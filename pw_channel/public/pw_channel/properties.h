@@ -18,8 +18,7 @@
 
 namespace pw::channel {
 
-/// @addtogroup pw_channel
-/// @{
+/// @module{pw_channel}
 
 /// Basic properties of a `Channel`. A `Channel` type can convert to any other
 /// `Channel` for which it supports the required properties. For example, a
@@ -97,7 +96,7 @@ struct IsChannel<Channel<kDataType, kProperties...>> : public std::true_type {};
 template <typename Self, typename Sibling>
 using EnableIfConversionIsValid =
     std::enable_if_t<  // Sibling type must be a Channel
-        IsChannel<Sibling>::value&&
+        IsChannel<Sibling>::value &&
         // Datagram and byte channels are not interchangeable
         (Sibling::data_type() == Self::data_type()) &&
         // Cannot use a unreliable channel as a reliable channel

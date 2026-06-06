@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import dataclasses
-import enum
+
 import inspect
 import logging
 import json
@@ -31,25 +31,36 @@ import tempfile
 from typing import (
     Any,
     Iterable,
-    NamedTuple,
     Sequence,
-    TYPE_CHECKING,
 )
-import urllib
+import urllib.parse
 
 import pw_cli.color
 import pw_cli.env
 import pw_env_setup.config_file
 
-if TYPE_CHECKING:
-    from pw_presubmit.presubmit import Check
+from pw_presubmit.private.check import PresubmitCheckTrace
+from pw_presubmit.private.result import Failure
 
 _COLOR = pw_cli.color.colors()
 _LOG: logging.Logger = logging.getLogger(__name__)
 
-PRESUBMIT_CHECK_TRACE: ContextVar[
-    dict[str, list[PresubmitCheckTrace]]
-] = ContextVar('pw_presubmit_check_trace', default={})
+PRESUBMIT_CHECK_TRACE: ContextVar[dict[str, list[PresubmitCheckTrace]]] = (
+    ContextVar('pw_presubmit_check_trace', default={})
+)
+
+
+# TODO: b/433258471 - Pass in project root rather than getting it from the env.
+def _project_root() -> Path:
+    # Check if running from Bazel
+    if 'BUILD_WORKSPACE_DIRECTORY' in os.environ:
+        return Path(os.environ['BUILD_WORKSPACE_DIRECTORY']).resolve()
+
+    if 'TEST_SRCDIR' in os.environ:
+        return Path(os.environ['TEST_SRCDIR']).resolve()
+
+    # Fall back to bootstrapped environment
+    return Path(pw_cli.env.pigweed_environment().PW_PROJECT_ROOT)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -60,7 +71,10 @@ class FormatOptions:
 
     @staticmethod
     def load(env: dict[str, str] | None = None) -> FormatOptions:
-        if 'BUILD_WORKING_DIRECTORY' in os.environ:
+        if (
+            'BUILD_WORKING_DIRECTORY' in os.environ
+            or 'TEST_SRCDIR' in os.environ
+        ):
             _LOG.debug('Running from Bazel; using default FormatOptions')
             return FormatOptions()
 
@@ -73,7 +87,7 @@ class FormatOptions:
         )
 
     def filter_paths(self, paths: Iterable[Path]) -> tuple[Path, ...]:
-        root = Path(pw_cli.env.pigweed_environment().PW_PROJECT_ROOT)
+        root = _project_root()
         relpaths = [x.relative_to(root) for x in paths]
 
         for filt in self.exclude:
@@ -405,40 +419,19 @@ class FormatContext:
 
     Attributes:
         root: Source checkout root directory
-        output_dir: Output directory for this specific language.
         paths: Modified files for the presubmit step to check (often used in
             formatting steps but ignored in compile steps).
-        package_root: Root directory for pw package installations.
         format_options: Formatting options, derived from pigweed.json.
         dry_run: Whether to just report issues or also fix them.
     """
 
     root: Path | None
-    output_dir: Path
     paths: tuple[Path, ...]
-    package_root: Path
     format_options: FormatOptions
     dry_run: bool = False
 
     def append_check_command(self, *command_args, **command_kwargs) -> None:
         """Empty append_check_command."""
-
-
-class PresubmitFailure(Exception):
-    """Optional exception to use for presubmit failures."""
-
-    def __init__(
-        self,
-        description: str = '',
-        path: Path | None = None,
-        line: int | None = None,
-    ):
-        line_part: str = ''
-        if line is not None:
-            line_part = f'{line}:'
-        super().__init__(
-            f'{path}:{line_part} {description}' if path else description
-        )
 
 
 @dataclasses.dataclass
@@ -452,8 +445,7 @@ class PresubmitContext:  # pylint: disable=too-many-instance-attributes
         repos: Repositories (top-level and submodules) processed by
             `pw presubmit`.
         output_dir: Output directory for this specific presubmit step.
-        failure_summary_log: Path where steps should write a brief summary of
-            any failures encountered for use by other tooling.
+
         paths: Modified files for the presubmit step to check (often used in
             formatting steps but ignored in compile steps).
         all_paths: All files in the tree.
@@ -467,8 +459,7 @@ class PresubmitContext:  # pylint: disable=too-many-instance-attributes
         rng_seed: Seed for a random number generator, for the few steps that
             need one.
         full: Whether this is a full or incremental presubmit run.
-        _failed: Whether the presubmit step in question has failed. Set to True
-            by calling ctx.fail().
+        _failures: List presubmit failures; recorded by calling ctx.fail().
         dry_run: Whether to actually execute commands or just log them.
         use_remote_cache: Whether to tell the build system to use RBE.
     """
@@ -476,7 +467,6 @@ class PresubmitContext:  # pylint: disable=too-many-instance-attributes
     root: Path
     repos: tuple[Path, ...]
     output_dir: Path
-    failure_summary_log: Path
     paths: tuple[Path, ...]
     all_paths: tuple[Path, ...]
     package_root: Path
@@ -487,18 +477,13 @@ class PresubmitContext:  # pylint: disable=too-many-instance-attributes
     continue_after_build_error: bool = False
     rng_seed: int = 1
     full: bool = False
-    _failed: bool = False
+    _failures: list[Failure] = dataclasses.field(default_factory=list)
     dry_run: bool = False
     use_remote_cache: bool = False
 
     @property
-    def pw_root(self) -> Path:
-        # TODO: b/433258471 - Remove bootstrap assumptions from pw_presubmit.
-        return pw_cli.env.pigweed_environment().PW_ROOT
-
-    @property
     def failed(self) -> bool:
-        return self._failed
+        return bool(self._failures)
 
     @property
     def incremental(self) -> bool:
@@ -515,8 +500,9 @@ class PresubmitContext:  # pylint: disable=too-many-instance-attributes
         If this is called at least once the step fails, but not immediately—the
         check is free to continue and possibly call this method again.
         """
-        _LOG.warning('%s', PresubmitFailure(description, path, line))
-        self._failed = True
+        failure = Failure(description, path, line)
+        _LOG.warning('%s', failure)
+        self._failures.append(failure)
 
     @staticmethod
     def create_for_testing(**kwargs):
@@ -526,7 +512,6 @@ class PresubmitContext:  # pylint: disable=too-many-instance-attributes
             'root': root,
             'repos': (root,),
             'output_dir': presubmit_root / 'test',
-            'failure_summary_log': presubmit_root / 'failure-summary.log',
             'paths': (root / 'foo.cc', root / 'foo.py'),
             'all_paths': (root / 'BUILD.gn', root / 'foo.cc', root / 'foo.py'),
             'package_root': root / 'environment' / 'packages',
@@ -607,9 +592,11 @@ class PresubmitContext:  # pylint: disable=too-many-instance-attributes
     def __hash__(self):
         return hash(
             tuple(
-                tuple(attribute.items())
-                if isinstance(attribute, dict)
-                else attribute
+                (
+                    tuple(attribute.items())
+                    if isinstance(attribute, dict)
+                    else attribute
+                )
                 for attribute in dataclasses.astuple(self)
             )
         )
@@ -622,32 +609,6 @@ PRESUBMIT_CONTEXT: ContextVar[PresubmitContext | None] = ContextVar(
 
 def get_presubmit_context():
     return PRESUBMIT_CONTEXT.get()
-
-
-class PresubmitCheckTraceType(enum.Enum):
-    BAZEL = 'BAZEL'
-    CMAKE = 'CMAKE'
-    GN_NINJA = 'GN_NINJA'
-    PW_PACKAGE = 'PW_PACKAGE'
-
-
-class PresubmitCheckTrace(NamedTuple):
-    ctx: PresubmitContext
-    check: Check | None
-    func: str | None
-    args: Iterable[Any]
-    kwargs: dict[Any, Any]
-    call_annotation: dict[Any, Any]
-
-    def __repr__(self) -> str:
-        return f'''CheckTrace(
-  ctx={self.ctx.output_dir}
-  id(ctx)={id(self.ctx)}
-  check={self.check}
-  args={self.args}
-  kwargs={self.kwargs.keys()}
-  call_annotation={self.call_annotation}
-)'''
 
 
 def save_check_trace(output_dir: Path, trace: PresubmitCheckTrace) -> None:

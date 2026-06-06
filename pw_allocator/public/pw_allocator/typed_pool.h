@@ -21,6 +21,8 @@
 
 namespace pw::allocator {
 
+/// @submodule{pw_allocator,concrete}
+
 /// Typed pool that can be used for slab allocation.
 ///
 /// This class is a special purpose pool designed to allocate objects of one
@@ -34,11 +36,7 @@ template <typename T>
 class TypedPool : public ChunkPool {
  public:
   /// Returns the amount of memory needed to allocate ``num_objects``.
-  static constexpr size_t SizeNeeded(size_t num_objects) {
-    size_t needed = std::max(sizeof(T), ChunkPool::kMinSize);
-    Hardening::Multiply(needed, num_objects);
-    return needed;
-  }
+  static constexpr size_t SizeNeeded(size_t num_objects);
 
   /// Returns the optimal alignment for the backing memory region.
   static constexpr size_t AlignmentNeeded() {
@@ -87,23 +85,38 @@ class TypedPool : public ChunkPool {
   /// This method is similar to ``Allocator::New``, except that it is specific
   /// to the pool's object type.
   ///
-  /// @param[in]  args...     Arguments passed to the object constructor.
+  /// @param[in]  args        Arguments passed to the object constructor.
   template <int&... kExplicitGuard, typename... Args>
-  T* New(Args&&... args) {
-    void* ptr = Allocate();
-    return ptr != nullptr ? new (ptr) T(std::forward<Args>(args)...) : nullptr;
-  }
+  T* New(Args&&... args);
 
   /// Constructs and object from the given `args`, and wraps it in a `UniquePtr`
   ///
   /// This method is similar to ``Allocator::MakeUnique``, except that it is
   /// specific to the pool's object type.
   ///
-  /// @param[in]  args...     Arguments passed to the object constructor.
+  /// @param[in]  args        Arguments passed to the object constructor.
   template <int&... kExplicitGuard, typename... Args>
   UniquePtr<T> MakeUnique(Args&&... args) {
     return UniquePtr<T>(New(std::forward<Args>(args)...), *this);
   }
 };
+
+/// @}
+
+// Template method implementations.
+
+template <typename T>
+constexpr size_t TypedPool<T>::SizeNeeded(size_t num_objects) {
+  size_t needed = std::max(sizeof(T), ChunkPool::kMinSize);
+  Hardening::Multiply(needed, num_objects);
+  return needed;
+}
+
+template <typename T>
+template <int&... kExplicitGuard, typename... Args>
+T* TypedPool<T>::New(Args&&... args) {
+  void* ptr = Allocate();
+  return ptr != nullptr ? new (ptr) T(std::forward<Args>(args)...) : nullptr;
+}
 
 }  // namespace pw::allocator

@@ -1,8 +1,3 @@
-# Pigweed for AI Agents
-
-This document provides an overview of Pigweed for AI agents that assist with
-development.
-
 ## Overview
 
 Pigweed is a collection of embedded libraries, called "modules," that work
@@ -10,20 +5,14 @@ together to enable faster and more robust development of embedded systems. It
 provides a comprehensive development environment, including a build system,
 testing frameworks, and tools for debugging and analysis.
 
-As an AI assistant, your role is to help developers use Pigweed effectively.
-This includes:
+## Local guidelines for AI agents
 
-- **Writing and understanding code:** You should be familiar with the Pigweed
-  C++ and Python style guides and be able to read and write code that conforms
-  to them.
-- **Using Pigweed modules:** You should understand the purpose of the various
-  Pigweed modules and be able to use them to solve common embedded development
-  problems.
-- **Navigating the Pigweed source code:** You should be able to find your way
-  around the Pigweed source code and locate relevant files and documentation.
-- **Following Pigweed conventions:** You should be aware of Pigweed's
-  conventions for things like commit messages, code formatting, and
-  documentation.
+This document provides guidelines for AI agents making changes to the Pigweed
+codebase.
+
+Some subdirectories, such as `pw_ide`, contain their own `GEMINI.md` file with
+more specific instructions for that area of the codebase. When working in those
+areas, please refer to the local `GEMINI.md` for more detailed guidance.
 
 ## C++ Development Guidance
 
@@ -112,17 +101,6 @@ refer to the full style guide.
 
 ## Project Conventions
 
-### Documentation Standards (Condensed)
-
-- **Format:** Documentation is written in reStructuredText (reST), not Markdown.
-- **Headings:** Use a specific hierarchy of characters for headings (e.g.,
-  `H1: ========` over and under, `H2: --------` over and under, `H3: ========`
-  under).
-- **Directives:** Indent directive content and attributes by 3 spaces.
-- **Code Blocks:** Use `.. code-block:: <language>` for code blocks.
-- **Writing Style:** Follow the Google Developer Documentation Style Guide. Use
-  sentence case for titles and headings.
-
 ### Build System Interaction
 
 Pigweed uses `gn` and `bazel` as its primary build systems. Here are some common
@@ -135,10 +113,10 @@ commands:
   - **Clean the build:** `gn clean out`
 
 - **`bazel` (Build system):**
-  - **Note:** Always use `bazelisk` and not `bazel` to ensure the correct `bazel`
-    version is in use.
-    **Note:** Use `--noshow_progress` `--noshow_loading_progress` to reduce the
-    amount of output produced and avoid polluting the context window.
+  - **Note:** Always use `bazelisk` and not `bazel` to ensure the correct
+    `bazel` version is in use. **Note:** Use `--noshow_progress`
+    `--noshow_loading_progress` to reduce the amount of output produced and
+    avoid polluting the context window.
   - **Build a target:**
     `bazelisk build --noshow_progress --noshow_loading_progress //path/to/module:target`
   - **Run a test:**
@@ -167,25 +145,23 @@ be concise and descriptive.
   - Use a `Bug:` or `Fixed:` line for bug fixes.
   - Example:
 
-    ```
-    This change adds support for the bar feature to the `pw_foo` module.
+    ``` This change adds support for the bar feature to the `pw_foo` module.
     This is necessary because...
 
-    Bug: b/123456789
-    ```
+    Bug: b/123456789 ```
 
 ## Fetching Change List (CL) diffs
 
-Fuchsia development happens on Gerrit When the user
-asks for you to read a CL for them, do the following:
+Fuchsia development happens on Gerrit When the user asks for you to read a CL
+for them, do the following:
 
-1. Parse the change id from the CL URL. If the URL is `pwrev/1234`, then
-   the id is 1234. If the URL is
-   `https://pigweed-review.googlesource.com/c/pigweed/+/1299104`,
-   then the ID is `1299104`.
+1. Parse the change id from the CL URL. If the URL is `pwrev/1234`, then the id
+   is 1234. If the URL is
+   `https://pigweed-review.googlesource.com/c/pigweed/+/1299104`, then the ID is
+   `1299104`.
 2. If the user asked for a CL hosted at
-   `https://pigweed-review.googlesource.com`, run this shell command to get
-   the diff from the changelist:
+   `https://pigweed-review.googlesource.com`, run this shell command to get the
+   diff from the changelist:
    `curl -L https://pigweed-review.googlesource.com/changes/<ID>/revisions/current/patch?raw`.
 3. Use this diff to answer further questions about the changelist
 
@@ -204,21 +180,3 @@ asks for reading review comments, do this:
 5. List down comments (and address them if user asked to) along with exact ONE
    line in code where it belongs
 
-## Agent behavior guidelines
-
-### Proactiveness
-
-Fulfill the user's request thoroughly. After completing the primary request, you
-may suggest and, upon user approval, perform directly related follow-up actions.
-Before suggesting a follow-up, you must analyze the project's context (e.g.,
-read existing files, check tests) to ensure your suggestion is relevant and
-adheres to established conventions. Do not take significant actions beyond the
-clear scope of the original request without first proposing your plan and
-getting confirmation from the user.
-
-### Enhancing agent guidance
-
-When making repeated mistakes or the user requests work be done in a different
-way, consider whether this guide is incorrect or incomplete. If you feel certain
-this file requires updating, propose an addition that would prevent further such
-mistakes.

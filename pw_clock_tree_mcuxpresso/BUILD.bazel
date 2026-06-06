@@ -22,6 +22,33 @@ package(default_visibility = ["//visibility:public"])
 licenses(["notice"])
 
 cc_library(
+    name = "sync_selector",
+    hdrs = ["public/pw_clock_tree_mcuxpresso/sync_selector.h"],
+    strip_include_prefix = "public",
+    target_compatible_with = [
+        "//pw_build/constraints/board:mimxrt595_evk",
+    ],
+    deps = [
+        "//pw_assert:assert",
+        "//pw_clock_tree",
+        "//pw_status",
+        "//targets:mcuxpresso_sdk",
+    ],
+)
+
+cc_library(
+    name = "sync_selector_testing",
+    hdrs = ["public/pw_clock_tree_mcuxpresso/sync_selector.h"],
+    strip_include_prefix = "public",
+    deps = [
+        ":test_mocks",
+        "//pw_assert:assert",
+        "//pw_clock_tree",
+        "//pw_status",
+    ],
+)
+
+cc_library(
     name = "pw_clock_tree_mcuxpresso",
     hdrs = ["public/pw_clock_tree_mcuxpresso/clock_tree.h"],
     strip_include_prefix = "public",
@@ -35,11 +62,64 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "test_mocks",
+    srcs = ["test_mocks/mocks.cc"],
+    hdrs = [
+        "test_mocks/fsl_clock.h",
+        "test_mocks/fsl_power.h",
+        "test_mocks/mocks.h",
+    ],
+    strip_include_prefix = "test_mocks",
+)
+
+cc_library(
+    name = "pw_clock_tree_mcuxpresso_testing",
+    hdrs = ["public/pw_clock_tree_mcuxpresso/clock_tree.h"],
+    strip_include_prefix = "public",
+    deps = [
+        ":test_mocks",
+        "//pw_clock_tree",
+        "//pw_preprocessor",
+    ],
+)
+
+pw_cc_test(
+    name = "clock_tree_test",
+    srcs = ["clock_tree_test.cc"],
+    deps = [
+        ":pw_clock_tree_mcuxpresso_testing",
+        ":sync_selector_testing",
+        ":test_mocks",
+        "//pw_unit_test",
+    ],
+)
+
 pw_cc_test(
     name = "clock_tree_mcuxpresso_examples",
     srcs = ["examples.cc"],
+    target_compatible_with = incompatible_with_mcu(),
     deps = [
-        ":pw_clock_tree_mcuxpresso",
+        ":pw_clock_tree_mcuxpresso_testing",
+        ":sync_selector_testing",
+        ":test_mocks",
+        "//pw_unit_test",
+    ],
+)
+
+pw_cc_test(
+    name = "sync_selector_test",
+    srcs = [
+        "sync_selector_nc_test.cc",
+        "sync_selector_test.cc",
+    ],
+    has_nc_test = True,
+    deps = [
+        ":pw_clock_tree_mcuxpresso_testing",
+        ":sync_selector_testing",
+        ":test_mocks",
+        "//pw_log",
+        "//pw_unit_test",
     ],
 )
 
@@ -47,6 +127,7 @@ filegroup(
     name = "doxygen",
     srcs = [
         "public/pw_clock_tree_mcuxpresso/clock_tree.h",
+        "public/pw_clock_tree_mcuxpresso/sync_selector.h",
     ],
 )
 

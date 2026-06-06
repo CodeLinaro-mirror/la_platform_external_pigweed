@@ -22,8 +22,10 @@ namespace bt::hci {
 namespace pwemb = pw::bluetooth::emboss;
 
 LowEnergyAdvertiser::LowEnergyAdvertiser(hci::Transport::WeakPtr hci,
+                                         pw::async::Dispatcher& dispatcher,
                                          uint16_t max_advertising_data_length)
     : hci_(std::move(hci)),
+      dispatcher_(dispatcher),
       hci_cmd_runner_(std::make_unique<SequentialCommandRunner>(
           hci_->command_channel()->AsWeakPtr())),
       max_advertising_data_length_(max_advertising_data_length) {}
@@ -66,6 +68,27 @@ fit::result<HostError> LowEnergyAdvertiser::CanStartAdvertising(
   if (options.anonymous) {
     bt_log(WARN, "hci-le", "anonymous advertising not supported");
     return fit::error(HostError::kNotSupported);
+  }
+
+  uint32_t limit_min = hci_spec::kLEAdvertisingIntervalMin;
+  uint32_t limit_max = hci_spec::kLEAdvertisingIntervalMax;
+  if (IsExtendedAdvertiser()) {
+    limit_min = hci_spec::kLEExtendedAdvertisingIntervalMin;
+    limit_max = hci_spec::kLEExtendedAdvertisingIntervalMax;
+  }
+
+  if (options.interval.min() < limit_min ||
+      options.interval.max() > limit_max ||
+      options.interval.min() > options.interval.max()) {
+    bt_log(WARN,
+           "gap-le",
+           "advertising interval out of range: [%#.4x, %#.4x] (range: [%#.4x, "
+           "%#.4x])",
+           options.interval.min(),
+           options.interval.max(),
+           limit_min,
+           limit_max);
+    return fit::error(HostError::kInvalidParameters);
   }
 
   AdvertisingEventProperties properties =
@@ -232,7 +255,7 @@ void LowEnergyAdvertiser::StartAdvertisingInternal(
       GetAdvertisingEventProperties(data, scan_rsp, options, connect_callback);
   std::optional<SetAdvertisingParams> set_adv_params =
       BuildSetAdvertisingParams(
-          address, properties, own_addr_type, options.interval);
+          address, properties, options, own_addr_type, options.interval);
   if (!set_adv_params.has_value()) {
     bt_log(
         WARN, "hci-le", "failed to start advertising for %s", bt_str(address));
@@ -452,7 +475,8 @@ void LowEnergyAdvertiser::CompleteIncomingConnection(
                                             peer_address,
                                             conn_params,
                                             role,
-                                            hci());
+                                            hci(),
+                                            dispatcher_);
 
   if (!advertisement_id) {
     bt_log(ERROR,

@@ -57,16 +57,30 @@ cc_library(
     srcs = ["sha256_mbedtls.cc"],
     hdrs = [
         "public/pw_crypto/sha256_mbedtls.h",
-        "public_overrides/mbedtls/pw_crypto/sha256_backend.h",
     ],
-    includes = [
-        "public",
-        "public_overrides/mbedtls",
-    ],
+    strip_include_prefix = "public",
     deps = [
+        ":mbedtls_sha256_engine",
+        ":mbedtls_sha256_public_overrides",
         ":sha256.facade",
         "@mbedtls",
     ],
+)
+
+label_flag(
+    name = "mbedtls_sha256_engine",
+    build_setting_default = "@rules_cc//:empty_lib",
+)
+
+# TODO: https://pwbug.dev/452106129 - This target will be renamed/moved
+# after backend headers are reorganized. This header is always overlaid onto
+# the build. We only put it in its own cc_library for strip_include_prefix.
+cc_library(
+    name = "mbedtls_sha256_public_overrides",
+    hdrs = ["public_overrides/mbedtls/pw_crypto/sha256_backend.h"],
+    strip_include_prefix = "public_overrides/mbedtls",
+    tags = ["noclangtidy"],
+    visibility = ["//visibility:private"],
 )
 
 pw_cc_test(
@@ -143,9 +157,9 @@ pw_facade(
         "public/pw_crypto/aes_backend_defs.h",
     ],
     backend = ":aes_backend",
-    features = ["-conversion_warnings"],
     includes = ["public"],
     deps = [
+        "//pw_assert:assert",
         "//pw_bytes",
         "//pw_log",
         "//pw_status",
@@ -155,7 +169,7 @@ pw_facade(
 cc_library(
     name = "aes_cmac",
     hdrs = ["public/pw_crypto/aes_cmac.h"],
-    features = ["-conversion_warnings"],
+    strip_include_prefix = "public",
     deps = [":aes"],
 )
 
@@ -176,7 +190,6 @@ cc_library(
         "public/pw_crypto/aes_boringssl.h",
         "public_overrides/boringssl/pw_crypto/aes_backend.h",
     ],
-    features = ["-conversion_warnings"],
     implementation_deps = ["//pw_assert:check"],
     includes = ["public_overrides/boringssl"],
     target_compatible_with = incompatible_with_mcu() + select({
@@ -195,15 +208,32 @@ cc_library(
     srcs = ["aes_mbedtls.cc"],
     hdrs = [
         "public/pw_crypto/aes_mbedtls.h",
-        "public_overrides/mbedtls/pw_crypto/aes_backend.h",
     ],
-    features = ["-conversion_warnings"],
     implementation_deps = ["//pw_assert:check"],
-    includes = ["public_overrides/mbedtls"],
+    strip_include_prefix = "public",
     deps = [
         ":aes.facade",
+        ":mbedtls_aes_engine",
+        ":mbedtls_aes_public_overrides",
         "@mbedtls",
     ],
+)
+
+# Label flag to provide an alt AES implementation to mbedTLS.
+label_flag(
+    name = "mbedtls_aes_engine",
+    build_setting_default = "@rules_cc//:empty_lib",
+)
+
+# TODO: https://pwbug.dev/452106129 - This target will be renamed/moved
+# after backend headers are reorganized. This header is always overlaid onto
+# the build. We only put it in its own cc_library for strip_include_prefix.
+cc_library(
+    name = "mbedtls_aes_public_overrides",
+    hdrs = ["public_overrides/mbedtls/pw_crypto/aes_backend.h"],
+    strip_include_prefix = "public_overrides/mbedtls",
+    tags = ["noclangtidy"],
+    visibility = ["//visibility:private"],
 )
 
 pw_cc_test(
@@ -211,7 +241,6 @@ pw_cc_test(
     srcs = [
         "aes_test.cc",
     ],
-    features = ["-conversion_warnings"],
     deps = [
         ":aes",
         ":aes_cmac",
@@ -224,7 +253,6 @@ pw_facade(
     name = "ecdh",
     hdrs = ["public/pw_crypto/ecdh.h"],
     backend = ":ecdh_backend",
-    features = ["-conversion_warnings"],
     strip_include_prefix = "public",
     deps = [
         "//pw_bytes",
@@ -281,9 +309,69 @@ cc_library(
     ],
 )
 
+pw_facade(
+    name = "chacha20",
+    hdrs = [
+        "public/pw_crypto/chacha20.h",
+    ],
+    backend = ":chacha20_backend",
+    strip_include_prefix = "public",
+    deps = [
+        "//pw_bytes",
+        "//pw_status",
+    ],
+)
+
+label_flag(
+    name = "chacha20_backend",
+    build_setting_default = ":unspecified_chacha20_backend",
+)
+
+host_backend_alias(
+    name = "unspecified_chacha20_backend",
+    backend = ":chacha20_mbedtls",
+)
+
+cc_library(
+    name = "chacha20_boringssl",
+    srcs = ["chacha20_boringssl.cc"],
+    hdrs = [
+        "public/pw_crypto/chacha20_backend.h",
+    ],
+    strip_include_prefix = "public",
+    target_compatible_with = incompatible_with_mcu() + select({
+        "@platforms//os:windows": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":chacha20.facade",
+        "@boringssl//:crypto",
+    ],
+)
+
+cc_library(
+    name = "chacha20_mbedtls",
+    srcs = ["chacha20_mbedtls.cc"],
+    hdrs = [
+        "public/pw_crypto/chacha20_backend.h",
+    ],
+    strip_include_prefix = "public",
+    deps = [
+        ":chacha20.facade",
+        "@mbedtls",
+    ],
+)
+
+pw_cc_test(
+    name = "chacha20_test",
+    srcs = ["chacha20_test.cc"],
+    deps = [":chacha20"],
+)
+
 filegroup(
     name = "doxygen",
     srcs = [
+        "public/pw_crypto/chacha20.h",
         "public/pw_crypto/ecdsa.h",
         "public/pw_crypto/sha256.h",
     ],

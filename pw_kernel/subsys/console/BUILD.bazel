@@ -12,15 +12,18 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@pigweed//pw_build:compatibility.bzl", "incompatible_with_mcu")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_proc_macro")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//pw_kernel/arch/arm_cortex_m:defs.bzl", "SUPPORTED_CORTEX_M_CPUS")
 
 rust_library(
     name = "console",
     srcs = ["console.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
     deps = [
-        "//pw_kernel/lib/pw_status",
-        "@rust_crates//:embedded-io",
+        "//pw_status/rust:pw_status",
     ],
 )
 
@@ -28,32 +31,36 @@ rust_library(
     name = "console_backend_stdio",
     srcs = ["console_backend_stdio.rs"],
     crate_name = "console_backend",
+    edition = "2024",
     target_compatible_with = incompatible_with_mcu(),
     deps = [
-        "//pw_kernel/lib/pw_status",
+        "//pw_status/rust:pw_status",
     ],
 )
 
 rust_library(
     name = "console_backend_semihosting",
     srcs = ["console_backend_semihosting.rs"],
-    crate_features = select({
-        "@platforms//cpu:armv8-m": ["arch_arm_cortex_m"],
+    crate_features = selects.with_or({
+        SUPPORTED_CORTEX_M_CPUS: ["arch_arm_cortex_m"],
         "@platforms//cpu:riscv32": ["arch_riscv"],
         "//conditions:default": [],
     }),
     crate_name = "console_backend",
-    target_compatible_with = select({
-        "@platforms//cpu:armv8-m": [],
+    edition = "2024",
+    target_compatible_with = selects.with_or({
+        SUPPORTED_CORTEX_M_CPUS: [],
         "@platforms//cpu:riscv32": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     visibility = ["//visibility:public"],
     deps = [
-        "//pw_kernel/lib/pw_status",
-        "@rust_crates//:embedded-io",
-    ] + select({
-        "@platforms//cpu:armv8-m": ["@rust_crates//:cortex-m-semihosting"],
+        "//pw_status/rust:pw_status",
+    ] + selects.with_or({
+        SUPPORTED_CORTEX_M_CPUS: [
+            "@rust_crates//:cortex-m",
+            "@rust_crates//:cortex-m-semihosting",
+        ],
         "@platforms//cpu:riscv32": ["@rust_crates//:riscv-semihosting"],
         "//conditions:default": [],
     }),
@@ -63,6 +70,8 @@ rust_library(
     name = "colors",
     srcs = ["colors.rs"],
     crate_features = ["color"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
     deps = [
         "//pw_bytes/rust:pw_bytes",
         "//pw_log/rust:pw_log_backend_api",
@@ -76,35 +85,19 @@ label_flag(
     visibility = ["//visibility:public"],
 )
 
-rust_proc_macro(
-    name = "pw_log_backend_basic_macro",
-    srcs = [
-        "pw_log_backend_basic_macro.rs",
-    ],
-    visibility = ["//visibility:public"],
-    deps = [
-        "//pw_format/rust:pw_format",
-        "//pw_log/rust:pw_log_backend_api",
-        "//pw_status/rust:pw_status",
-        "@rust_crates//:proc-macro2",
-        "@rust_crates//:quote",
-        "@rust_crates//:syn",
-    ],
-)
-
 rust_library(
     name = "pw_log_backend_basic",
     srcs = [
         "pw_log_backend_basic.rs",
     ],
     crate_name = "pw_log_backend",
-    proc_macro_deps = [":pw_log_backend_basic_macro"],
+    edition = "2024",
+    proc_macro_deps = ["//pw_kernel/lib/pw_log_helper:pw_log_backend_basic_macro"],
     visibility = ["//visibility:public"],
     deps = [
         ":colors",
         ":console",
         "//pw_log/rust:pw_log_backend_api",
-        "@rust_crates//:embedded-io",
     ],
 )
 
@@ -114,15 +107,17 @@ rust_library(
         "pw_log_backend_tokenized.rs",
     ],
     crate_name = "pw_log_backend",
+    edition = "2024",
+    tags = ["kernel"],
     visibility = ["//visibility:public"],
     deps = [
         ":colors",
         ":console",
         "//pw_base64/rust:pw_base64",
+        "//pw_kernel/lib/pw_log_helper:tokenized_writer",
         "//pw_log/rust:pw_log_backend_api",
         "//pw_status/rust:pw_status",
         "//pw_stream/rust:pw_stream",
         "//pw_tokenizer/rust:pw_tokenizer",
-        "@rust_crates//:embedded-io",
     ],
 )

@@ -177,7 +177,7 @@ pw_add_library(pw_system.file_service STATIC
     public/pw_system/file_service.h
   PUBLIC_INCLUDES
     public
-  PRIVATE_DEPS
+  PUBLIC_DEPS
     pw_system.file_manager
   SOURCES
     file_service.cc
@@ -386,13 +386,15 @@ pw_add_library(pw_system.async STATIC
     public/pw_system/system.h
   PUBLIC_INCLUDES
     public
+  PRIVATE_INCLUDES
+    .
   SOURCES
     pw_system_private/threads.h
     system.cc
     threads.cc
   PUBLIC_DEPS
-    pw_allocator.allocator
-    pw_async2.dispatcher
+    pw_allocator
+    pw_async2
     pw_channel
     pw_rpc.server
   PRIVATE_DEPS
@@ -404,12 +406,11 @@ pw_add_library(pw_system.async STATIC
     pw_system.thread_snapshot_service
     pw_system.transfer_service
     pw_system.work_queue
-    pw_allocator.best_fit_block_allocator
+    pw_allocator.best_fit
     pw_allocator.synchronized_allocator
-    pw_async2.allocate_task
-    pw_async2.pend_func_task
+    pw_async2
+    pw_async2.basic_dispatcher
     pw_hdlc.router
-    pw_multibuf.simple_allocator
     pw_rpc.pwpb.echo_service
     pw_sync.interrupt_spin_lock
     pw_thread.thread
@@ -423,7 +424,7 @@ pw_add_library(pw_system.async_packet_io STATIC
   SOURCES
     async_packet_io.cc
   PUBLIC_DEPS
-    pw_async2.dispatcher
+    pw_async2
     pw_channel.forwarding_channel
     pw_containers.inline_var_len_entry_queue
     pw_hdlc.router
@@ -434,17 +435,16 @@ pw_add_library(pw_system.async_packet_io STATIC
     pw_sync.thread_notification
     pw_thread.thread
     pw_thread.thread_core
-    pw_allocator.allocator
+    pw_allocator
     pw_channel
     pw_multibuf
-  PRIVATE_DEPS
     pw_system.config
+  PRIVATE_DEPS
     pw_assert
     pw_log
 )
 
-if((NOT "${pw_async2.dispatcher_BACKEND}" STREQUAL "") AND
-  (NOT "${CMAKE_SYSTEM_NAME}" STREQUAL "Windows"))
+if(NOT "${CMAKE_SYSTEM_NAME}" STREQUAL "Windows")
   # TODO: b/317922402 - Run on Windows when thread detaching is supported.
   pw_add_test(pw_system.async_packet_io_test
     SOURCES
@@ -466,20 +466,9 @@ if((NOT "${pw_async2.dispatcher_BACKEND}" STREQUAL "") AND
       pw_system.async
       pw_allocator.testing
       pw_channel.loopback_channel
-      pw_multibuf.testing
+      pw_multibuf.simple_allocator
     GROUPS
       modules
       pw_system
   )
 endif()
-
-add_executable(pw_system.system_async_host_example EXCLUDE_FROM_ALL
-  system_async_host_example.cc
-)
-target_link_libraries(pw_system.system_async_host_example
-  PRIVATE
-    pw_system.async
-    pw_channel.epoll_channel
-    pw_multibuf.testing
-    pw_rpc.pwpb.echo_service
-)

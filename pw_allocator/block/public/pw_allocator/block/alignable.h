@@ -32,6 +32,8 @@ struct AlignableBase {};
 
 }  // namespace internal
 
+/// @submodule{pw_allocator,block_mixins}
+
 /// Mix-in for blocks that can be split on alignment boundaries.
 ///
 /// Block mix-ins are stateless and trivially constructible. See `BasicBlock`
@@ -42,8 +44,6 @@ template <typename Derived>
 class AlignableBlock : public internal::AlignableBase {
  protected:
   constexpr explicit AlignableBlock() {
-    // Assert within a function, since `Derived` is not complete when this type
-    // is defined.
     static_assert(is_allocatable_v<Derived>,
                   "Types derived from AlignableBlock must also derive from "
                   "AllocatableBlock");
@@ -82,6 +82,8 @@ struct is_alignable : std::is_base_of<internal::AlignableBase, BlockType> {};
 /// Helper variable template for `is_alignable<BlockType>::value`.
 template <typename BlockType>
 constexpr bool is_alignable_v = is_alignable<BlockType>::value;
+
+/// @}
 
 // Template method implementations.
 
@@ -187,7 +189,8 @@ constexpr BlockResult<Derived> AlignableBlock<Derived>::DoAllocAligned(
   block = alloc_result.block();
 
   // Resize the allocation to the requested size.
-  auto resize_result = block->DoResize(new_inner_size);
+  auto resize_result =
+      block->AllocatableBlock<Derived>::DoResize(new_inner_size);
   if (!resize_result.ok()) {
     return resize_result;
   }

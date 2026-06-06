@@ -156,6 +156,10 @@ class LowEnergyConnection final : public sm::Delegate {
   hci::LowEnergyConnection* link() const { return link_.get(); }
   sm::BondableMode bondable_mode() const;
 
+  pw::chrono::SystemClock::time_point create_time() const {
+    return create_time_;
+  }
+
   sm::SecurityProperties security() const;
 
   pw::bluetooth::emboss::ConnectionRole role() const { return link()->role(); }
@@ -335,11 +339,12 @@ class LowEnergyConnection final : public sm::Delegate {
   // operating as a Central, |iso_mgr_| is used to establish an outgoing
   // connection to a peer. When operating as a Peripheral, |iso_mgr_| is used to
   // allow incoming requests for specified CIG/CIS combinations.
-  std::optional<iso::IsoStreamManager> iso_mgr_;
+  std::unique_ptr<iso::IsoStreamManager> iso_mgr_;
 
   struct InspectProperties {
     inspect::StringProperty peer_id;
     inspect::StringProperty peer_address;
+    inspect::IntProperty connected_time;
   };
   InspectProperties inspect_properties_;
   inspect::Node inspect_node_;
@@ -380,6 +385,9 @@ class LowEnergyConnection final : public sm::Delegate {
   // other reasons.
   fit::callback<void(pw::bluetooth::emboss::StatusCode)>
       le_conn_update_complete_command_callback_;
+
+  // Time this object was constructed.
+  pw::chrono::SystemClock::time_point create_time_;
 
   // Called after kLEConnectionPausePeripheral.
   std::optional<SmartTask> conn_pause_peripheral_timeout_;

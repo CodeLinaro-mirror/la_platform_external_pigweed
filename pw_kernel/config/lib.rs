@@ -12,13 +12,18 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 #![no_std]
+use memory_config::MemoryRegion;
 
 /// Kernel configuration common to all architectures.
 pub trait KernelConfigInterface {
     /// Rate of the scheduler monotonic tick.
     const SCHEDULER_TICK_HZ: u32 = 100;
+
     /// The number of bytes allocated for each kernel stack.
     const KERNEL_STACK_SIZE_BYTES: usize = 2048;
+
+    /// The native rate at which the system clock advances.
+    const SYSTEM_CLOCK_HZ: u64;
 }
 
 /// Cortex-M specific configuration.
@@ -29,6 +34,12 @@ pub trait CortexMKernelConfigInterface {
 
     /// Number of supported MPU regions
     const NUM_MPU_REGIONS: usize;
+}
+
+/// NVIC configuration.
+pub trait NvicConfigInterface {
+    /// The maximum number of interrupts the NVIC supports.
+    const MAX_IRQS: u32 = 480;
 }
 
 /// RISC-V specific configuration.
@@ -44,9 +55,16 @@ pub trait RiscVKernelConfigInterface {
     /// or 64.
     const PMP_ENTRIES: usize;
 
-    /// Number of pmpcfgN registers.  For rv32 this is `PMP_ENTRIES / 4`, for
-    /// rv64 it is `PMP_ENTRIES / 8`.
-    const PMP_CFG_REGISTERS: usize;
+    /// A range of PMP entries the kernel will use to configure memory access
+    /// for userspace.
+    const PMP_USERSPACE_ENTRIES: core::ops::Range<usize>;
+
+    /// RISC-V PMP Granularity.  This defines the minimum size of PMP protection
+    /// regions, which is 2**(G+2) bytes (That is, when G=0, the minimum size is 4 bytes).
+    const PMP_GRANULARITY: usize;
+
+    /// Non-locked memory regions to configure during kernel execution.
+    const KERNEL_MEMORY_REGIONS: &'static [MemoryRegion];
 
     /// mtvec exception mode. When in direct mode, base address will be set
     /// to the `_start_trap` address.
@@ -64,7 +82,27 @@ pub enum ExceptionMode {
     Vectored(usize),
 }
 
-/// CLINT timer config
+/// PLIC configuration.
+pub trait PlicConfigInterface {
+    /// The PLIC base address.
+    const PLIC_BASE_ADDRESS: usize;
+
+    /// The maximum number of interrupts the
+    /// PLIC supports per context.
+    const MAX_IRQS: u32 = 1023;
+}
+
+/// VeeR PIC configuration.
+pub trait VeerPicConfigInterface {
+    /// The PIC base address.
+    const PIC_BASE_ADDRESS: usize;
+
+    /// The maximum number of interrupts the
+    /// PIC supports per context.
+    const MAX_IRQS: u32 = 256;
+}
+
+/// CLINT timer config.
 pub trait ClintTimerConfigInterface {
     /// Address of mtime register.
     const MTIME_REGISTER: usize;
@@ -73,7 +111,7 @@ pub trait ClintTimerConfigInterface {
     const MTIMECMP_REGISTER: usize;
 }
 
-/// mtime timer config
+/// mtime timer config.
 pub trait MTimeTimerConfigInterface {
     /// Address of mtime register.
     const MTIME_REGISTER: usize;

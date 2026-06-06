@@ -16,15 +16,23 @@
 
 #include "lib/stdcompat/bit.h"
 #include "pw_allocator/allocator.h"
+#include "pw_allocator/capability.h"
+#include "pw_allocator/deallocator.h"
 #include "pw_allocator/hardening.h"
 #include "pw_assert/check.h"
 #include "pw_bytes/alignment.h"
 
 namespace pw::allocator::internal {
 
-ControlBlock* ControlBlock::Create(Allocator* allocator,
-                                   Layout layout,
-                                   size_t size) {
+const ControlBlockHandle& ControlBlockHandle::GetInstance_DO_NOT_USE() {
+  static const ControlBlockHandle kControlBlockHandle;
+  return kControlBlockHandle;
+}
+
+ControlBlock* ControlBlock::Create(const ControlBlockHandle&,
+                                   pw::Allocator* allocator,
+                                   Layout layout) {
+  size_t size = layout.size();
   layout = layout.Extend(AlignUp(sizeof(ControlBlock), layout.alignment()));
   void* ptr = allocator->Allocate(layout);
   if (ptr == nullptr) {
@@ -33,7 +41,40 @@ ControlBlock* ControlBlock::Create(Allocator* allocator,
   auto addr = cpp20::bit_cast<uintptr_t>(ptr);
   addr = AlignUp(addr + sizeof(ControlBlock), layout.alignment());
   auto* data = cpp20::bit_cast<std::byte*>(addr);
-  return new (ptr) ControlBlock(allocator, data, size);
+  return new (ptr) ControlBlock(allocator, data, size, true);
+}
+
+ControlBlock* ControlBlock::Create(const ControlBlockHandle&,
+                                   Deallocator* deallocator,
+                                   void* data,
+                                   size_t size) {
+  if (!deallocator->HasCapability(
+          allocator::Capability::kCanAllocateArbitraryLayout)) {
+    return nullptr;
+  }
+  auto* allocator = static_cast<pw::Allocator*>(deallocator);
+  void* ptr = allocator->Allocate(Layout::Of<ControlBlock>());
+  if (ptr == nullptr) {
+    return nullptr;
+  }
+  return new (ptr) ControlBlock(allocator, data, size, false);
+}
+
+ControlBlock::ControlBlock(pw::Allocator* allocator,
+                           void* data,
+                           size_t size,
+                           bool coallocated)
+    : allocator_(allocator),
+      data_(data),
+      coallocated_and_size_((size << 1) | (coallocated ? 1 : 0)),
+      num_weak_and_shared_(Pack(1, 1)) {
+  PW_CHECK_UINT_EQ(size, GetSize());
+}
+
+ControlBlock::~ControlBlock() {
+  if (!IsCoallocated()) {
+    allocator_->Deallocate(data_);
+  }
 }
 
 int32_t ControlBlock::num_shared() const noexcept {

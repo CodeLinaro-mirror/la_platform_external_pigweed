@@ -32,8 +32,11 @@
 #include "pw_bluetooth_sapphire/internal/host/gap/low_energy_connection_manager.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/low_energy_discovery_manager.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/peer_cache.h"
+#include "pw_bluetooth_sapphire/internal/host/gap/periodic_advertising_sync_manager.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/types.h"
 #include "pw_bluetooth_sapphire/internal/host/gatt/gatt.h"
+#include "pw_bluetooth_sapphire/internal/host/iso/iso_common.h"
+#include "pw_bluetooth_sapphire/internal/host/iso/iso_group.h"
 #include "pw_bluetooth_sapphire/internal/host/l2cap/channel_manager.h"
 #include "pw_bluetooth_sapphire/internal/host/sdp/server.h"
 #include "pw_bluetooth_sapphire/internal/host/sdp/service_discoverer.h"
@@ -77,6 +80,29 @@ class Adapter {
     // When True, BR/EDR pairing may attempt to use legacy pairing if the peer
     // does not support SSP.
     bool legacy_pairing_enabled = false;
+    // When non-zero force the AndroidVendorCapabilites to be parsed as if the
+    // version bytes were set to these.
+    // TODO(b/450278813): remove this once we have a long term solution
+    uint16_t override_vendor_capabilites_version = 0;
+
+    // LE Advertising intervals
+    uint16_t le_slow_adv_interval_min = kLEAdvertisingSlowIntervalMin;
+    uint16_t le_slow_adv_interval_max = kLEAdvertisingSlowIntervalMax;
+    uint16_t le_fast_adv_interval_min = kLEAdvertisingFastIntervalMin2;
+    uint16_t le_fast_adv_interval_max = kLEAdvertisingFastIntervalMax2;
+    uint16_t le_very_fast_adv_interval_min = kLEAdvertisingFastIntervalMin1;
+    uint16_t le_very_fast_adv_interval_max = kLEAdvertisingFastIntervalMax1;
+
+    int8_t le_slow_adv_max_tx_power =
+        hci_spec::kLEExtendedAdvertisingTxPowerNoPreference;
+    int8_t le_fast_adv_max_tx_power =
+        hci_spec::kLEExtendedAdvertisingTxPowerNoPreference;
+    int8_t le_very_fast_adv_max_tx_power =
+        hci_spec::kLEExtendedAdvertisingTxPowerNoPreference;
+
+    // LE Scanning parameters
+    uint16_t le_active_scan_interval = kLEScanFastInterval;
+    uint16_t le_active_scan_window = kLEScanFastWindow;
   };
 
   static constexpr const char* kMetricsInspectNodeName = "metrics";
@@ -132,6 +158,10 @@ class Adapter {
   // Interface to the LE features of the adapter.
   class LowEnergy {
    public:
+    using SyncOptions = PeriodicAdvertisingSyncManager::SyncOptions;
+    using PeriodicAdvertisingSyncDelegate =
+        PeriodicAdvertisingSyncManager::Delegate;
+
     virtual ~LowEnergy() = default;
 
     // Allows a caller to claim shared ownership over a connection to the
@@ -255,6 +285,17 @@ class Adapter {
                                 std::vector<hci::DiscoveryFilter> filters,
                                 SessionCallback callback) = 0;
 
+    // Synchronizes to the periodic advertising train identified by |peer| and
+    // |advertising_sid| with the configuration specified by |options|.
+    // Advertising events are reported via |delegate|.
+    // Synchronous errors are returned immediately.
+    // On success, returns a handle that stops synchronization when destroyed.
+    virtual hci::Result<PeriodicAdvertisingSyncHandle>
+    SyncToPeriodicAdvertisement(PeerId peer,
+                                uint8_t advertising_sid,
+                                SyncOptions options,
+                                PeriodicAdvertisingSyncDelegate& delegate) = 0;
+
     // Enable or disable the privacy feature. When enabled, the controller
     // will be configured to use a new random address if it is currently
     // allowed to do so.
@@ -263,6 +304,32 @@ class Adapter {
     virtual bool PrivacyEnabled() const = 0;
     // Returns the current LE address.
     virtual const DeviceAddress CurrentAddress() const = 0;
+
+    // Create a Connected Isochronous Group (CIG) with the supplied parameters.
+    // Once the CIG is created and configured with the controller, |callback|
+    // will be invoked with the result.
+    //
+    // |on_closed_callback| is invoked when the CIG is shut down or closed.
+    //
+    // |expected_peers| is the list of peer IDs that are expected to connect to
+    // this CIG. If provided, the local host will use the sleep clock accuracy
+    // (SCA) values of these cached peers to compute the worst-case SCA for the
+    // CIG parameters.
+    void CreateCig(iso::CigParams cig_params,
+                   std::vector<iso::CigCisParams> cis_params,
+                   iso::IsoGroupManager::CreateCigCompleteCallback callback,
+                   iso::IsoGroup::OnClosedCallback on_closed_callback,
+                   std::vector<PeerId> expected_peers = {}) {
+      DoCreateCig(std::move(cig_params),
+                  std::move(cis_params),
+                  std::move(callback),
+                  std::move(on_closed_callback),
+                  std::move(expected_peers));
+    }
+
+    virtual std::unique_ptr<LowEnergyConnectionHandle> AddConnectionRef(
+        PeerId peer_id) = 0;
+
     // Register a callback to be notified any time the LE address changes.
     virtual void register_address_changed_callback(fit::closure callback) = 0;
 
@@ -281,6 +348,14 @@ class Adapter {
     // Sets a new scan period to any future and ongoing discovery procedures.
     virtual void set_scan_period_for_testing(
         pw::chrono::SystemClock::duration period) = 0;
+
+   private:
+    virtual void DoCreateCig(
+        iso::CigParams cig_params,
+        std::vector<iso::CigCisParams> cis_params,
+        iso::IsoGroupManager::CreateCigCompleteCallback callback,
+        iso::IsoGroup::OnClosedCallback on_closed_callback,
+        std::vector<PeerId> expected_peers) = 0;
   };
 
   virtual LowEnergy* le() const = 0;

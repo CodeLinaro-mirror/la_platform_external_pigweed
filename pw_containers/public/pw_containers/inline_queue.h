@@ -27,6 +27,11 @@ class BasicInlineQueueImpl;
 
 }  // namespace containers::internal
 
+/// @module{pw_containers}
+
+/// @addtogroup pw_containers_queues
+/// @{
+
 template <typename T, typename SizeType, size_t kCapacity>
 class BasicInlineQueue;
 
@@ -45,9 +50,13 @@ template <typename ValueType,
           typename SizeType,
           size_t kCapacity = containers::internal::kGenericSized>
 class BasicInlineQueue
+    // TODO: b/513051956 - Fix `recursive class relation` error
+    /// @cond
     : public BasicInlineQueue<ValueType,
                               SizeType,
-                              containers::internal::kGenericSized> {
+                              containers::internal::kGenericSized>
+/// @endcond
+{
  private:
   using Base = BasicInlineQueue<ValueType,
                                 SizeType,
@@ -66,7 +75,7 @@ class BasicInlineQueue
 
   // Constructors
 
-  BasicInlineQueue() noexcept {}
+  BasicInlineQueue() noexcept = default;
 
   // Explicit zero element constexpr constructor. Using this constructor will
   // place the entire object in .data, which will increase ROM size. Use with
@@ -238,6 +247,8 @@ class BasicInlineQueue<ValueType, SizeType, containers::internal::kGenericSized>
   }
 };
 
+/// @}
+
 namespace containers::internal {
 
 template <typename Derived, typename Deque>
@@ -281,28 +292,6 @@ class BasicInlineQueueImpl : public GenericQueue<Derived, Deque> {
   iterator end() noexcept { return deque().end(); }
   const_iterator end() const noexcept { return cend(); }
   const_iterator cend() const noexcept { return deque().cend(); }
-
-  // Size
-
-  [[nodiscard]] bool full() const noexcept { return deque().full(); }
-
-  // Modify
-
-  void clear() noexcept { deque().clear(); }
-
-  void push_overwrite(const value_type& value) { emplace_overwrite(value); }
-
-  void push_overwrite(value_type&& value) {
-    emplace_overwrite(std::move(value));
-  }
-
-  template <typename... Args>
-  void emplace_overwrite(Args&&... args) {
-    if (full()) {
-      Base::pop();
-    }
-    Base::emplace(std::forward<Args>(args)...);
-  }
 
  private:
   using Base::deque;

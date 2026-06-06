@@ -12,7 +12,9 @@ How it Works
 
 #. **Configuration initialization**: The Workflows launcher reads a
    ``workflows.json`` configuration file to identify existing build
-   configurations.
+   configurations. (``workflows.textproto``, ``workflows.toml``, and
+   ``workflows.yaml`` are also supported, as long as only one ``workflows.*``
+   file exists).
 #. **Subtool identification**: The subtool requested by the user (e.g.
    ``format``) is located in the configuration, and the associated
    ``build_type`` is mapped to a registered driver.
@@ -65,7 +67,7 @@ When generating actions for a ``Tool``, it includes:
 
 Bazel-specific options
 ======================
-See `//pw_build/proto/pigweed_build_driver.proto <https://cs.opensource.google/pigweed/pigweed/+/main:pw_build/proto/pigweed_build_driver.proto>`__
+See :cs:`pw_build/proto/pigweed_build_driver.proto`
 
 .. literalinclude:: proto/pigweed_build_driver.proto
    :language: protobuf

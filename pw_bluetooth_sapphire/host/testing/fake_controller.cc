@@ -32,6 +32,7 @@
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/util.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/vendor_protocol.h"
+#include "pw_bluetooth_sapphire/internal/host/hci/advertising_packet_filter.h"
 
 namespace bt::testing {
 namespace {
@@ -191,6 +192,8 @@ void FakeController::Settings::ApplyAndroidVendorExtensionDefaults() {
   view.max_advt_instances().Write(3);
   view.version_supported().major_number().Write(0);
   view.version_supported().minor_number().Write(55);
+  view.total_scan_results_storage().Write(1);
+  view.max_filter().Write(max_apcf_filters);
 }
 
 bool FakeController::Settings::is_event_unmasked(
@@ -668,6 +671,100 @@ void FakeController::SendAdvertisingReports() {
   }
 }
 
+void FakeController::SendPeriodicAdvertisingReports() {
+  // Send Periodic Advertising report for each sync
+  for (auto& [sync_handle, sync] : periodic_advertising_syncs_) {
+    auto peer_iter = peers_.find(sync.peer_address);
+    if (peer_iter == peers_.end()) {
+      continue;
+    }
+    FakePeer* peer = peer_iter->second.get();
+
+    if (!peer->HasPeriodicAdvertisement(sync.advertising_sid)) {
+      continue;
+    }
+
+    SendPeriodicAdvertisingReport(*peer, sync_handle, sync.advertising_sid);
+  }
+}
+
+void FakeController::SendPeriodicAdvertisingReport(
+    FakePeer& peer, hci_spec::SyncHandle sync_handle, uint8_t advertising_sid) {
+  PW_CHECK(peer.HasPeriodicAdvertisement(advertising_sid));
+  DynamicByteBuffer report_event =
+      peer.BuildPeriodicAdvertisingReportEvent(sync_handle, advertising_sid);
+  SendCommandChannelPacket(report_event);
+  std::optional<DynamicByteBuffer> big_info_event =
+      peer.BuildBigInfoAdvertisingReportEvent(sync_handle, advertising_sid);
+  if (big_info_event) {
+    SendCommandChannelPacket(*big_info_event);
+  }
+}
+
+void FakeController::MaybeSendPeriodicAdvertisingSyncEstablishedEvent() {
+  if (!le_scan_state_.enabled || !pending_periodic_advertising_create_sync_) {
+    return;
+  }
+  for (auto& entry : periodic_advertiser_list_) {
+    auto peer_iter = peers_.find(entry.address);
+    if (peer_iter == peers_.end()) {
+      continue;
+    }
+
+    if (!peer_iter->second->HasPeriodicAdvertisement(entry.advertising_sid)) {
+      continue;
+    }
+
+    bool already_synced = false;
+    for (auto& [_, sync] : periodic_advertising_syncs_) {
+      if (sync.peer_address == entry.address &&
+          sync.advertising_sid == entry.advertising_sid) {
+        already_synced = true;
+        break;
+      }
+    }
+    if (already_synced) {
+      continue;
+    }
+
+    uint16_t sync_handle = next_periodic_advertising_sync_handle_++;
+
+    periodic_advertising_syncs_.try_emplace(
+        sync_handle,
+        PeriodicAdvertisingSync{
+            .peer_address = entry.address,
+            .advertising_sid = entry.advertising_sid,
+            .duplicate_filtering = pending_periodic_advertising_create_sync_
+                                       ->duplicate_filtering});
+    auto packet = hci::EventPacket::New<
+        pwemb::LEPeriodicAdvertisingSyncEstablishedSubeventV2Writer>(
+        hci_spec::kLEMetaEventCode);
+    auto params = packet.view_t();
+    params.le_meta_event().subevent_code_enum().Write(
+        pw::bluetooth::emboss::LeSubEventCode::
+            PERIODIC_ADVERTISING_SYNC_ESTABLISHED_V2);
+    params.status().Write(pwemb::StatusCode::SUCCESS);
+    params.sync_handle().Write(sync_handle);
+    params.advertising_sid().Write(entry.advertising_sid);
+    params.advertiser_address_type().Write(
+        DeviceAddress::DeviceAddrToLeAddr(entry.address.type()));
+    params.advertiser_address().CopyFrom(entry.address.value().view());
+    params.advertiser_phy().Write(pw::bluetooth::emboss::LEPhy::LE_1M);
+    params.periodic_advertising_interval().Write(0x0006);  // 7.5ms, the minimum
+    params.advertiser_clock_accuracy().Write(pwemb::LEClockAccuracy::PPM_500);
+    params.num_subevents().Write(0);
+    params.subevent_interval().Write(0);      // No subevents
+    params.response_slot_delay().Write(0);    // No response slots
+    params.response_slot_spacing().Write(0);  // No response slots
+    SendCommandChannelPacket(packet.data());
+    pending_periodic_advertising_create_sync_.reset();
+
+    SendPeriodicAdvertisingReport(
+        *peer_iter->second, sync_handle, entry.advertising_sid);
+    break;
+  }
+}
+
 bool FakeController::DataMatchesWithMask(const std::vector<uint8_t>& a,
                                          const std::vector<uint8_t>& b,
                                          const std::vector<uint8_t>& mask) {
@@ -824,7 +921,7 @@ void FakeController::SendAdvertisingReport(const FakePeer& peer) {
   }
 
   DynamicByteBuffer buffer;
-  if (advertising_procedure() == AdvertisingProcedure::kExtended) {
+  if (scan_procedure() == ExtendedOperationType::kExtended) {
     buffer = peer.BuildExtendedAdvertisingReportEvent();
   } else {
     buffer = peer.BuildLegacyAdvertisingReportEvent();
@@ -871,7 +968,7 @@ void FakeController::SendScanResponseReport(const FakePeer& peer) {
   }
 
   DynamicByteBuffer buffer;
-  if (advertising_procedure() == AdvertisingProcedure::kExtended) {
+  if (scan_procedure() == ExtendedOperationType::kExtended) {
     buffer = peer.BuildExtendedScanResponseEvent();
   } else {
     buffer = peer.BuildLegacyScanResponseReportEvent();
@@ -893,6 +990,29 @@ void FakeController::SendScanResponseReport(const FakePeer& peer) {
       return;
     }
   }
+}
+
+void FakeController::LosePeriodicSync(DeviceAddress address,
+                                      uint8_t advertising_sid) {
+  auto iter =
+      std::find_if(periodic_advertising_syncs_.begin(),
+                   periodic_advertising_syncs_.end(),
+                   [&](auto& sync) {
+                     return sync.second.peer_address == address &&
+                            sync.second.advertising_sid == advertising_sid;
+                   });
+  PW_CHECK(iter != periodic_advertising_syncs_.end());
+
+  auto sync_lost =
+      hci::EventPacket::New<pwemb::LEPeriodicAdvertisingSyncLostSubeventWriter>(
+          hci_spec::kLEMetaEventCode);
+  auto view = sync_lost.view_t();
+  view.le_meta_event().subevent_code_enum().Write(
+      pwemb::LeSubEventCode::PERIODIC_ADVERTISING_SYNC_LOST);
+  view.sync_handle().Write(iter->first);
+  SendCommandChannelPacket(sync_lost.data());
+
+  periodic_advertising_syncs_.erase(iter);
 }
 
 void FakeController::NotifyControllerParametersChanged() {
@@ -1124,7 +1244,7 @@ void FakeController::OnLECreateConnectionCommandReceived(
     const pwemb::LECreateConnectionCommandView& params) {
   le_create_connection_command_count_++;
 
-  if (advertising_procedure() == AdvertisingProcedure::kExtended) {
+  if (advertising_procedure() == ExtendedOperationType::kExtended) {
     RespondWithCommandStatus(pwemb::OpCode::LE_CREATE_CONNECTION,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -1232,7 +1352,7 @@ void FakeController::OnLEExtendedCreateConnectionCommandReceived(
   if (!EnableExtendedAdvertising()) {
     bt_log(INFO,
            "fake-hci",
-           "extended create connection command rejected, legacy advertising is "
+           "extended create connection command rejected, another type already "
            "in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_EXTENDED_CREATE_CONNECTION_V1,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
@@ -1443,6 +1563,138 @@ void FakeController::SendConnectionCompleteEvent(
   le_connect_rsp_task_.PostAfter(settings_.le_connection_delay);
 }
 
+void FakeController::OnLEPeriodicAdvertisingCreateSyncCommandReceived(
+    const pw::bluetooth::emboss::LEPeriodicAdvertisingCreateSyncCommandView&
+        params) {
+  if (pending_periodic_advertising_create_sync_) {
+    RespondWithCommandStatus(pwemb::OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC,
+                             pwemb::StatusCode::COMMAND_DISALLOWED);
+    return;
+  }
+  RespondWithCommandStatus(pwemb::OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC,
+                           pwemb::StatusCode::SUCCESS);
+
+  PeriodicAdvertisingCreateSync create_sync{
+      .duplicate_filtering =
+          params.options().enable_duplicate_filtering().Read()};
+  pending_periodic_advertising_create_sync_.emplace(create_sync);
+
+  MaybeSendPeriodicAdvertisingSyncEstablishedEvent();
+}
+
+void FakeController::OnLEPeriodicAdvertisingSyncTransferCommandReceived(
+    const pw::bluetooth::emboss::LEPeriodicAdvertisingSyncTransferCommandView&
+        params) {
+  auto sync_iter =
+      periodic_advertising_syncs_.find(params.sync_handle().Read());
+  if (sync_iter == periodic_advertising_syncs_.end()) {
+    RespondWithCommandComplete(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_SYNC_TRANSFER,
+        pwemb::StatusCode::UNKNOWN_ADVERTISING_IDENTIFIER);
+    return;
+  }
+
+  FakePeer* fake_peer = nullptr;
+  for (auto& [_, peer] : peers_) {
+    if (peer->HasLink(params.connection_handle().Read())) {
+      fake_peer = peer.get();
+      break;
+    }
+  }
+  if (!fake_peer) {
+    RespondWithCommandComplete(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_SYNC_TRANSFER,
+        pwemb::StatusCode::UNKNOWN_CONNECTION_ID);
+    return;
+  }
+
+  fake_peer->AddPeriodicAdvertisingSyncTransfer(
+      FakePeer::PeriodicAdvertisingSyncTransfer{
+          sync_iter->second.peer_address,
+          sync_iter->second.advertising_sid,
+          params.service_data().Read()});
+
+  RespondWithCommandComplete(
+      pwemb::OpCode::LE_PERIODIC_ADVERTISING_SYNC_TRANSFER,
+      pwemb::StatusCode::SUCCESS);
+}
+
+void FakeController::OnLEPeriodicAdvertisingTerminateSyncCommandReceived(
+    const pw::bluetooth::emboss::LEPeriodicAdvertisingTerminateSyncCommandView&
+        params) {
+  hci_spec::SyncHandle sync_handle = params.sync_handle().Read();
+  size_t count = periodic_advertising_syncs_.erase(sync_handle);
+  if (count == 0) {
+    RespondWithCommandComplete(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC,
+        pwemb::StatusCode::UNKNOWN_ADVERTISING_IDENTIFIER);
+    return;
+  }
+  RespondWithCommandComplete(
+      pwemb::OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC,
+      pwemb::StatusCode::SUCCESS);
+}
+
+void FakeController::OnLEAddDeviceToPeriodicAdvertiserListCommandReceived(
+    const pw::bluetooth::emboss::LEAddDeviceToPeriodicAdvertiserListCommandView&
+        params) {
+  if (pending_periodic_advertising_create_sync_) {
+    RespondWithCommandComplete(
+        pwemb::OpCode::LE_ADD_DEVICE_TO_PERIODIC_ADVERTISER_LIST,
+        pwemb::StatusCode::COMMAND_DISALLOWED);
+    return;
+  }
+
+  DeviceAddress::Type addr_type = DeviceAddress::LeAddrToDeviceAddr(
+      params.advertiser_address_type().Read());
+  const DeviceAddress address(addr_type,
+                              DeviceAddressBytes(params.advertiser_address()));
+  PeriodicAdvertiserListEntry entry;
+  entry.address = address;
+  entry.advertising_sid = params.advertising_sid().Read();
+  if (periodic_advertiser_list_.count(entry)) {
+    RespondWithCommandComplete(
+        pwemb::OpCode::LE_ADD_DEVICE_TO_PERIODIC_ADVERTISER_LIST,
+        pwemb::StatusCode::INVALID_HCI_COMMAND_PARAMETERS);
+    return;
+  }
+
+  periodic_advertiser_list_.emplace(entry);
+  RespondWithCommandComplete(
+      pwemb::OpCode::LE_ADD_DEVICE_TO_PERIODIC_ADVERTISER_LIST,
+      pwemb::StatusCode::SUCCESS);
+}
+
+void FakeController::OnLERemoveDeviceFromPeriodicAdvertiserListCommandReceived(
+    const pw::bluetooth::emboss::
+        LERemoveDeviceFromPeriodicAdvertiserListCommandView& params) {
+  if (pending_periodic_advertising_create_sync_) {
+    RespondWithCommandComplete(
+        pwemb::OpCode::LE_REMOVE_DEVICE_FROM_PERIODIC_ADVERTISER_LIST,
+        pwemb::StatusCode::COMMAND_DISALLOWED);
+    return;
+  }
+
+  DeviceAddress::Type addr_type = DeviceAddress::LeAddrToDeviceAddr(
+      params.advertiser_address_type().Read());
+  const DeviceAddress address(addr_type,
+                              DeviceAddressBytes(params.advertiser_address()));
+  PeriodicAdvertiserListEntry entry;
+  entry.address = address;
+  entry.advertising_sid = params.advertising_sid().Read();
+  auto node = periodic_advertiser_list_.extract(entry);
+  if (node.empty()) {
+    RespondWithCommandComplete(
+        pwemb::OpCode::LE_REMOVE_DEVICE_FROM_PERIODIC_ADVERTISER_LIST,
+        pwemb::StatusCode::UNKNOWN_ADVERTISING_IDENTIFIER);
+    return;
+  }
+
+  RespondWithCommandComplete(
+      pwemb::OpCode::LE_REMOVE_DEVICE_FROM_PERIODIC_ADVERTISER_LIST,
+      pwemb::StatusCode::SUCCESS);
+}
+
 void FakeController::OnLEConnectionUpdateCommandReceived(
     const pwemb::LEConnectionUpdateCommandView& params) {
   hci_spec::ConnectionHandle handle = params.connection_handle().Read();
@@ -1618,11 +1870,10 @@ void FakeController::OnInquiry(const pwemb::InquiryCommandView& params) {
 
 void FakeController::OnLESetScanEnable(
     const pwemb::LESetScanEnableCommandView& params) {
-  if (!EnableLegacyAdvertising()) {
-    bt_log(
-        INFO,
-        "fake-hci",
-        "legacy advertising command rejected, extended advertising is in use");
+  if (!EnableLegacyScanning()) {
+    bt_log(INFO,
+           "fake-hci",
+           "legacy advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_SCAN_ENABLE,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -1655,11 +1906,11 @@ void FakeController::OnLESetScanEnable(
 
 void FakeController::OnLESetExtendedScanEnable(
     const pwemb::LESetExtendedScanEnableCommandView& params) {
-  if (!EnableExtendedAdvertising()) {
+  if (!EnableExtendedScanning()) {
     bt_log(
         INFO,
         "fake-hci",
-        "extended advertising command rejected, legacy advertising is in use");
+        "extended advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_EXTENDED_SCAN_ENABLE,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -1691,16 +1942,16 @@ void FakeController::OnLESetExtendedScanEnable(
 
   if (le_scan_state_.enabled) {
     SendAdvertisingReports();
+    MaybeSendPeriodicAdvertisingSyncEstablishedEvent();
   }
 }
 
 void FakeController::OnLESetScanParameters(
     const pwemb::LESetScanParametersCommandView& params) {
-  if (!EnableLegacyAdvertising()) {
-    bt_log(
-        INFO,
-        "fake-hci",
-        "legacy advertising command rejected, extended advertising is in use");
+  if (!EnableLegacyScanning()) {
+    bt_log(INFO,
+           "fake-hci",
+           "legacy advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_SCAN_PARAMETERS,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -1724,11 +1975,11 @@ void FakeController::OnLESetScanParameters(
 
 void FakeController::OnLESetExtendedScanParameters(
     const pwemb::LESetExtendedScanParametersCommandView& params) {
-  if (!EnableExtendedAdvertising()) {
+  if (!EnableExtendedScanning()) {
     bt_log(
         INFO,
         "fake-hci",
-        "extended advertising command rejected, legacy advertising is in use");
+        "extended advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_SCAN_PARAMETERS,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -2158,10 +2409,9 @@ void FakeController::OnLESetAdvertisingEnable(
   legacy_advertising_state_.enable_history.push_back(enable);
 
   if (!EnableLegacyAdvertising()) {
-    bt_log(
-        INFO,
-        "fake-hci",
-        "legacy advertising command rejected, extended advertising is in use");
+    bt_log(INFO,
+           "fake-hci",
+           "legacy advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_ADVERTISING_ENABLE,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -2197,11 +2447,10 @@ void FakeController::OnLESetAdvertisingEnable(
 
 void FakeController::OnLESetScanResponseData(
     const pwemb::LESetScanResponseDataCommandView& params) {
-  if (!EnableLegacyAdvertising()) {
-    bt_log(
-        INFO,
-        "fake-hci",
-        "legacy advertising command rejected, extended advertising is in use");
+  if (!EnableLegacyScanning()) {
+    bt_log(INFO,
+           "fake-hci",
+           "legacy advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_SCAN_RESPONSE_DATA,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -2228,10 +2477,9 @@ void FakeController::OnLESetScanResponseData(
 void FakeController::OnLESetAdvertisingData(
     const pwemb::LESetAdvertisingDataCommandView& params) {
   if (!EnableLegacyAdvertising()) {
-    bt_log(
-        INFO,
-        "fake-hci",
-        "legacy advertising command rejected, extended advertising is in use");
+    bt_log(INFO,
+           "fake-hci",
+           "legacy advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_ADVERTISING_DATA,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -2258,10 +2506,9 @@ void FakeController::OnLESetAdvertisingData(
 void FakeController::OnLESetAdvertisingParameters(
     const pwemb::LESetAdvertisingParametersCommandView& params) {
   if (!EnableLegacyAdvertising()) {
-    bt_log(
-        INFO,
-        "fake-hci",
-        "legacy advertising command rejected, extended advertising is in use");
+    bt_log(INFO,
+           "fake-hci",
+           "legacy advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_ADVERTISING_PARAMETERS,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -2361,10 +2608,9 @@ void FakeController::OnLESetAdvertisingParameters(
 void FakeController::OnLESetRandomAddress(
     const pwemb::LESetRandomAddressCommandView& params) {
   if (!EnableLegacyAdvertising()) {
-    bt_log(
-        INFO,
-        "fake-hci",
-        "legacy advertising command rejected, extended advertising is in use");
+    bt_log(INFO,
+           "fake-hci",
+           "legacy advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_RANDOM_ADDRESS,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -2892,7 +3138,7 @@ void FakeController::OnLESetExtendedAdvertisingParameters(
     bt_log(
         INFO,
         "fake-hci",
-        "extended advertising command rejected, legacy advertising is in use");
+        "extended advertising command rejected, another type already in use");
     RespondWithCommandStatus(
         pwemb::OpCode::LE_SET_EXTENDED_ADVERTISING_PARAMETERS_V1,
         pwemb::StatusCode::COMMAND_DISALLOWED);
@@ -3073,9 +3319,9 @@ void FakeController::OnLESetExtendedAdvertisingParameters(
   if (state.interval_min < hci_spec::kLEExtendedAdvertisingIntervalMin) {
     bt_log(INFO,
            "fake-hci",
-           "advertising interval min (%d) less than spec min (%dstate.)",
+           "advertising interval min (%d) less than spec min (%d)",
            state.interval_min,
-           hci_spec::kLEAdvertisingIntervalMin);
+           hci_spec::kLEExtendedAdvertisingIntervalMin);
     RespondWithCommandComplete(
         pwemb::OpCode::LE_SET_EXTENDED_ADVERTISING_PARAMETERS_V1,
         pwemb::StatusCode::UNSUPPORTED_FEATURE_OR_PARAMETER);
@@ -3087,7 +3333,7 @@ void FakeController::OnLESetExtendedAdvertisingParameters(
            "fake-hci",
            "advertising interval max (%d) greater than spec max (%d)",
            state.interval_max,
-           hci_spec::kLEAdvertisingIntervalMax);
+           hci_spec::kLEExtendedAdvertisingIntervalMax);
     RespondWithCommandComplete(
         pwemb::OpCode::LE_SET_EXTENDED_ADVERTISING_PARAMETERS_V1,
         pwemb::StatusCode::UNSUPPORTED_FEATURE_OR_PARAMETER);
@@ -3142,7 +3388,7 @@ void FakeController::OnLESetExtendedAdvertisingData(
     bt_log(
         INFO,
         "fake-hci",
-        "extended advertising command rejected, legacy advertising is in use");
+        "extended advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_EXTENDED_ADVERTISING_DATA,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -3264,11 +3510,11 @@ void FakeController::OnLESetExtendedAdvertisingData(
 
 void FakeController::OnLESetExtendedScanResponseData(
     const pwemb::LESetExtendedScanResponseDataCommandView& params) {
-  if (!EnableExtendedAdvertising()) {
+  if (!EnableExtendedScanning()) {
     bt_log(
         INFO,
         "fake-hci",
-        "extended advertising command rejected, legacy advertising is in use");
+        "extended advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_EXTENDED_SCAN_RESPONSE_DATA,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -3397,7 +3643,7 @@ void FakeController::OnLESetExtendedAdvertisingEnable(
     bt_log(
         INFO,
         "fake-hci",
-        "extended advertising command rejected, legacy advertising is in use");
+        "extended advertising command rejected, another type already in use");
     RespondWithCommandStatus(pwemb::OpCode::LE_SET_EXTENDED_ADVERTISING_ENABLE,
                              pwemb::StatusCode::COMMAND_DISALLOWED);
     return;
@@ -3924,6 +4170,15 @@ void FakeController::OnAndroidLEMultiAdvtSetAdvtParam(
   view.sub_opcode().Write(
       android_emb::LEMultiAdvtSubOpcode::SET_ADVERTISING_PARAMETERS);
 
+  if (!EnableVendorAdvertising()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor advertising command rejected, another advertising in use");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_MULTI_ADVT, &packet);
+    return;
+  }
+
   hci_spec::AdvertisingHandle handle = params.adv_handle().Read();
   if (!IsValidAdvertisingHandle(handle)) {
     bt_log(ERROR, "fake-hci", "advertising handle outside range: %d", handle);
@@ -4031,6 +4286,15 @@ void FakeController::OnAndroidLEMultiAdvtSetAdvtData(
   view.sub_opcode().Write(
       android_emb::LEMultiAdvtSubOpcode::SET_ADVERTISING_DATA);
 
+  if (!EnableVendorAdvertising()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor advertising command rejected, another advertising in use");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_MULTI_ADVT, &packet);
+    return;
+  }
+
   hci_spec::AdvertisingHandle handle = params.adv_handle().Read();
   if (!IsValidAdvertisingHandle(handle)) {
     bt_log(ERROR, "fake-hci", "advertising handle outside range: %d", handle);
@@ -4104,6 +4368,15 @@ void FakeController::OnAndroidLEMultiAdvtSetScanResp(
   auto view = packet.view_t();
   view.sub_opcode().Write(
       android_emb::LEMultiAdvtSubOpcode::SET_SCAN_RESPONSE_DATA);
+
+  if (!EnableVendorAdvertising()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor advertising command rejected, another advertising in use");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_MULTI_ADVT, &packet);
+    return;
+  }
 
   hci_spec::AdvertisingHandle handle = params.adv_handle().Read();
   if (!IsValidAdvertisingHandle(handle)) {
@@ -4182,6 +4455,15 @@ void FakeController::OnAndroidLEMultiAdvtSetRandomAddr(
   view.sub_opcode().Write(
       android_emb::LEMultiAdvtSubOpcode::SET_RANDOM_ADDRESS);
 
+  if (!EnableVendorAdvertising()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor advertising command rejected, another advertising in use");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_MULTI_ADVT, &packet);
+    return;
+  }
+
   hci_spec::AdvertisingHandle handle = params.adv_handle().Read();
   if (!IsValidAdvertisingHandle(handle)) {
     bt_log(ERROR, "fake-hci", "advertising handle outside range: %d", handle);
@@ -4230,6 +4512,15 @@ void FakeController::OnAndroidLEMultiAdvtEnable(
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::LEMultiAdvtSubOpcode::ENABLE);
 
+  if (!EnableVendorAdvertising()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor advertising command rejected, another advertising in use");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_MULTI_ADVT, &packet);
+    return;
+  }
+
   hci_spec::AdvertisingHandle handle = params.advertising_handle().Read();
 
   if (!IsValidAdvertisingHandle(handle)) {
@@ -4255,7 +4546,6 @@ void FakeController::OnAndroidLEMultiAdvtEnable(
 void FakeController::OnAndroidLEMultiAdvt(
     const PacketView<hci_spec::CommandHeader>& command_packet) {
   const auto& payload = command_packet.payload_data();
-
   uint8_t subopcode = payload.To<uint8_t>();
 
   if (MaybeRespondWithDefaultAndroidStatus(command_packet.header().opcode,
@@ -4380,6 +4670,20 @@ void FakeController::OnAndroidLEApcfSetFilteringParametersCommandAdd(
   filter.rssi_high_threshold = params.rssi_high_threshold().Read();
   filter.rssi_low_threshold = params.rssi_low_threshold().Read();
 
+  switch (params.delivery_mode().Read()) {
+    case android_emb::ApcfDeliveryMode::IMMEDIATE:
+      filter.delivery_mode =
+          hci::AdvertisingPacketFilter::Config::DeliveryMode::kImmediate;
+      break;
+    case android_emb::ApcfDeliveryMode::BATCHED:
+      filter.delivery_mode =
+          hci::AdvertisingPacketFilter::Config::DeliveryMode::kBatched;
+      break;
+    case android_emb::ApcfDeliveryMode::ON_FOUND:
+      PW_CRASH("fake controller doesn't support the on_found delivery mode");
+      break;
+  }
+
   // We ignore devliery modes other than immediate delivery for testing
   // purposes: fields related to a delivery mode of ON_FOUND aren't read
   // here. The testing focus is on the logic and functionality in the
@@ -4388,15 +4692,13 @@ void FakeController::OnAndroidLEApcfSetFilteringParametersCommandAdd(
 
   packet_filter_state_.filters[filter_index] = filter;
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters - packet_filter_state_.filters.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SET_FILTERING_PARAMETERS);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4422,15 +4724,13 @@ void FakeController::OnAndroidLEApcfSetFilteringParametersCommandDelete(
   packet_filter_state_.filters_advertising_data.erase(filter_index);
   packet_filter_state_.filters.erase(filter_index);
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters - packet_filter_state_.filters.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SET_FILTERING_PARAMETERS);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4444,15 +4744,13 @@ void FakeController::OnAndroidLEApcfSetFilteringParametersCommandClear(
   packet_filter_state_.filters_advertising_data.clear();
   packet_filter_state_.filters.clear();
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters - packet_filter_state_.filters.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SET_FILTERING_PARAMETERS);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4491,15 +4789,13 @@ void FakeController::OnAndroidLEApcfBroadcastAddressCommandAdd(
   filter->broadcast_address = DeviceAddressBytes(params.broadcaster_address());
   packet_filter_state_.filters_broadcast_address[filter_index] = filter;
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters - packet_filter_state_.filters.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::BROADCAST_ADDRESS);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4520,15 +4816,13 @@ void FakeController::OnAndroidLEApcfBroadcastAddressCommandDelete(
   packet_filter_state_.filters[filter_index].broadcast_address.reset();
   packet_filter_state_.filters_broadcast_address.erase(filter_index);
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters - packet_filter_state_.filters.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::BROADCAST_ADDRESS);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4539,16 +4833,13 @@ void FakeController::OnAndroidLEApcfBroadcastAddressCommandClear(
   }
   packet_filter_state_.filters_broadcast_address.clear();
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_broadcast_address.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::BROADCAST_ADDRESS);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4590,15 +4881,13 @@ void FakeController::OnAndroidLEApcfServiceUUID16CommandAdd(
   filter->service_uuid = UUID(uuid);
   packet_filter_state_.filters_service_uuid[filter_index] = filter;
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4619,15 +4908,13 @@ void FakeController::OnAndroidLEApcfServiceUUID16CommandDelete(
   packet_filter_state_.filters[filter_index].service_uuid.reset();
   packet_filter_state_.filters_service_uuid.erase(filter_index);
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4638,15 +4925,13 @@ void FakeController::OnAndroidLEApcfServiceUUID16CommandClear(
   }
   packet_filter_state_.filters_service_uuid.clear();
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4688,15 +4973,13 @@ void FakeController::OnAndroidLEApcfServiceUUID32CommandAdd(
   filter->service_uuid = UUID(uuid);
   packet_filter_state_.filters_service_uuid[filter_index] = filter;
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4717,15 +5000,13 @@ void FakeController::OnAndroidLEApcfServiceUUID32CommandDelete(
   packet_filter_state_.filters[filter_index].service_uuid.reset();
   packet_filter_state_.filters_service_uuid.erase(filter_index);
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4736,15 +5017,13 @@ void FakeController::OnAndroidLEApcfServiceUUID32CommandClear(
   }
   packet_filter_state_.filters_service_uuid.clear();
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4786,15 +5065,13 @@ void FakeController::OnAndroidLEApcfServiceUUID128CommandAdd(
   filter->service_uuid = UUID(uuid);
   packet_filter_state_.filters_service_uuid[filter_index] = filter;
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4815,15 +5092,13 @@ void FakeController::OnAndroidLEApcfServiceUUID128CommandDelete(
   packet_filter_state_.filters[filter_index].service_uuid.reset();
   packet_filter_state_.filters_service_uuid.erase(filter_index);
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4834,15 +5109,13 @@ void FakeController::OnAndroidLEApcfServiceUUID128CommandClear(
   }
   packet_filter_state_.filters_service_uuid.clear();
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4884,16 +5157,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID16CommandAdd(
   filter->solicitation_uuid = UUID(uuid);
   packet_filter_state_.filters_solicitation_uuid[filter_index] = filter;
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4914,16 +5184,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID16CommandDelete(
   packet_filter_state_.filters[filter_index].solicitation_uuid.reset();
   packet_filter_state_.filters_solicitation_uuid.erase(filter_index);
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4934,16 +5201,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID16CommandClear(
   }
   packet_filter_state_.filters_solicitation_uuid.clear();
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -4985,16 +5249,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID32CommandAdd(
   filter->solicitation_uuid = UUID(uuid);
   packet_filter_state_.filters_solicitation_uuid[filter_index] = filter;
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5015,16 +5276,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID32CommandDelete(
   packet_filter_state_.filters[filter_index].solicitation_uuid.reset();
   packet_filter_state_.filters_solicitation_uuid.erase(filter_index);
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5035,16 +5293,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID32CommandClear(
   }
   packet_filter_state_.filters_solicitation_uuid.clear();
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5086,16 +5341,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID128CommandAdd(
   filter->solicitation_uuid = UUID(uuid);
   packet_filter_state_.filters_solicitation_uuid[filter_index] = filter;
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5116,16 +5368,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID128CommandDelete(
   packet_filter_state_.filters[filter_index].solicitation_uuid.reset();
   packet_filter_state_.filters_solicitation_uuid.erase(filter_index);
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5136,16 +5385,13 @@ void FakeController::OnAndroidLEApcfSolicitationUUID128CommandClear(
   }
   packet_filter_state_.filters_solicitation_uuid.clear();
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_solicitation_uuid.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SOLICITATION_UUID);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5186,15 +5432,13 @@ void FakeController::OnAndroidLEApcfLocalNameCommandAdd(
   filter->local_name = local_name.AsString();
   packet_filter_state_.filters_local_name[filter_index] = filter;
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_local_name.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::LOCAL_NAME);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5215,15 +5459,13 @@ void FakeController::OnAndroidLEApcfLocalNameCommandDelete(
   packet_filter_state_.filters[filter_index].local_name.reset();
   packet_filter_state_.filters_local_name.erase(filter_index);
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_local_name.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::LOCAL_NAME);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5234,15 +5476,13 @@ void FakeController::OnAndroidLEApcfLocalNameCommandClear(
   }
   packet_filter_state_.filters_local_name.clear();
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_local_name.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::LOCAL_NAME);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5281,27 +5521,28 @@ void FakeController::OnAndroidLEApcfManufacturerDataCommandAdd(
 
   filter->manufacturer_data = std::vector<uint8_t>();
   filter->manufacturer_data->resize(params.manufacturer_data().SizeInBytes());
-  std::memcpy(filter->manufacturer_data->data(),
-              params.manufacturer_data().BackingStorage().data(),
-              filter->manufacturer_data->size());
+  if (!filter->manufacturer_data->empty()) {
+    std::memcpy(filter->manufacturer_data->data(),
+                params.manufacturer_data().BackingStorage().data(),
+                filter->manufacturer_data->size());
+  }
 
   filter->manufacturer_data_mask = std::vector<uint8_t>();
-  filter->manufacturer_data_mask->reserve(
+  filter->manufacturer_data_mask->resize(
       params.manufacturer_data_mask().SizeInBytes());
-  std::memcpy(filter->manufacturer_data_mask->data(),
-              params.manufacturer_data_mask().BackingStorage().data(),
-              filter->manufacturer_data_mask->size());
+  if (!filter->manufacturer_data_mask->empty()) {
+    std::memcpy(filter->manufacturer_data_mask->data(),
+                params.manufacturer_data_mask().BackingStorage().data(),
+                filter->manufacturer_data_mask->size());
+  }
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_manufacturer_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::MANUFACTURER_DATA);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5324,16 +5565,13 @@ void FakeController::OnAndroidLEApcfManufacturerDataCommandDelete(
   filter.manufacturer_data_mask.reset();
   packet_filter_state_.filters_manufacturer_data.erase(filter_index);
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_manufacturer_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::MANUFACTURER_DATA);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5345,16 +5583,13 @@ void FakeController::OnAndroidLEApcfManufacturerDataCommandClear(
   }
   packet_filter_state_.filters_manufacturer_data.clear();
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_manufacturer_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::MANUFACTURER_DATA);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5393,25 +5628,27 @@ void FakeController::OnAndroidLEApcfServiceDataCommandAdd(
 
   filter->service_data = std::vector<uint8_t>();
   filter->service_data->resize(params.service_data().SizeInBytes());
-  std::memcpy(filter->service_data->data(),
-              params.service_data().BackingStorage().data(),
-              filter->service_data->size());
+  if (!filter->service_data->empty()) {
+    std::memcpy(filter->service_data->data(),
+                params.service_data().BackingStorage().data(),
+                filter->service_data->size());
+  }
 
   filter->service_data_mask = std::vector<uint8_t>();
-  filter->service_data_mask->reserve(params.service_data_mask().SizeInBytes());
-  std::memcpy(filter->service_data_mask->data(),
-              params.service_data_mask().BackingStorage().data(),
-              filter->service_data_mask->size());
+  filter->service_data_mask->resize(params.service_data_mask().SizeInBytes());
+  if (!filter->service_data_mask->empty()) {
+    std::memcpy(filter->service_data_mask->data(),
+                params.service_data_mask().BackingStorage().data(),
+                filter->service_data_mask->size());
+  }
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_DATA);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5434,15 +5671,13 @@ void FakeController::OnAndroidLEApcfServiceDataCommandDelete(
   filter.service_data_mask.reset();
   packet_filter_state_.filters_manufacturer_data.erase(filter_index);
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_DATA);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5454,15 +5689,13 @@ void FakeController::OnAndroidLEApcfServiceDataCommandClear(
   }
   packet_filter_state_.filters_service_data.clear();
 
-  uint8_t available_filters = packet_filter_state_.max_filters -
-                              packet_filter_state_.filters_service_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::SERVICE_DATA);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5501,27 +5734,28 @@ void FakeController::OnAndroidLEApcfAdTypeCommandAdd(
   filter->advertising_data_type = params.ad_type().Read();
 
   filter->advertising_data = std::vector<uint8_t>();
-  filter->advertising_data->reserve(params.ad_data().SizeInBytes());
-  std::memcpy(filter->advertising_data->data(),
-              params.ad_data().BackingStorage().data(),
-              filter->advertising_data->size());
+  filter->advertising_data->resize(params.ad_data().SizeInBytes());
+  if (!filter->advertising_data->empty()) {
+    std::memcpy(filter->advertising_data->data(),
+                params.ad_data().BackingStorage().data(),
+                filter->advertising_data->size());
+  }
 
   filter->advertising_data_mask = std::vector<uint8_t>();
-  filter->advertising_data_mask->reserve(params.ad_data_mask().SizeInBytes());
-  std::memcpy(filter->advertising_data_mask->data(),
-              params.ad_data_mask().BackingStorage().data(),
-              filter->advertising_data_mask->size());
+  filter->advertising_data_mask->resize(params.ad_data_mask().SizeInBytes());
+  if (!filter->advertising_data_mask->empty()) {
+    std::memcpy(filter->advertising_data_mask->data(),
+                params.ad_data_mask().BackingStorage().data(),
+                filter->advertising_data_mask->size());
+  }
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_advertising_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::AD_TYPE_FILTER);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5545,16 +5779,13 @@ void FakeController::OnAndroidLEApcfAdTypeCommandDelete(
   filter.advertising_data_mask.reset();
   packet_filter_state_.filters_advertising_data.erase(filter_index);
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_advertising_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::AD_TYPE_FILTER);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5567,16 +5798,13 @@ void FakeController::OnAndroidLEApcfAdTypeCommandClear(
   }
   packet_filter_state_.filters_advertising_data.clear();
 
-  uint8_t available_filters =
-      packet_filter_state_.max_filters -
-      packet_filter_state_.filters_advertising_data.size();
   auto packet =
       hci::EventPacket::New<android_emb::LEApcfCommandCompleteEventWriter>(
           hci_spec::kCommandCompleteEventCode);
   auto view = packet.view_t();
   view.sub_opcode().Write(android_emb::ApcfSubOpcode::AD_TYPE_FILTER);
   view.action().Write(params.action().Read());
-  view.available_spaces().Write(available_filters);
+  view.available_spaces().Write(packet_filter_state_.available_filters());
   RespondWithCommandComplete(pwemb::OpCode::ANDROID_APCF, &packet);
 }
 
@@ -5723,6 +5951,308 @@ void FakeController::OnAndroidLEApcfCommand(
   }
 }
 
+void FakeController::OnAndroidLEBatchScanEnableCommand(
+    const android_emb::LEBatchScanEnableCommandView& params) {
+  auto packet =
+      hci::EventPacket::New<android_emb::LEBatchScanCommandCompleteEventWriter>(
+          hci_spec::kCommandCompleteEventCode);
+  auto view = packet.view_t();
+  view.sub_opcode().Write(android_emb::BatchScanSubOpcode::ENABLE);
+
+  if (!EnableVendorBatchScanning()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor batch scanning command rejected, another scan type in use");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+    return;
+  }
+
+  if (params.enabled().Read() == pwemb::GenericEnableParam::ENABLE) {
+    le_scan_state_.batch_scan_enabled = true;
+  } else {
+    le_scan_state_.batch_scan_enabled = false;
+  }
+
+  le_scan_state_.batch_scan_num_peers_read = 0;
+  RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+}
+
+void FakeController::OnAndroidLEBatchScanSetStorageParametersCommand(
+    [[maybe_unused]] const android_emb::
+        LEBatchScanSetStorageParametersCommandView& params) {
+  auto packet =
+      hci::EventPacket::New<android_emb::LEBatchScanCommandCompleteEventWriter>(
+          hci_spec::kCommandCompleteEventCode);
+  auto view = packet.view_t();
+  view.sub_opcode().Write(
+      android_emb::BatchScanSubOpcode::SET_STORAGE_PARAMETERS);
+
+  if (!EnableVendorBatchScanning()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor batch scanning command rejected, another scan type in use");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+    return;
+  }
+
+  // For testing purposes, we don't store storage threshold configurations for
+  // truncated and full format batched scan results or the storage threshold to
+  // send the results back to the Host. Rather, the tests themselves can
+  // simulate these conditions by calling trigger functions on the
+  // FakeController itself.
+  if (!le_scan_state_.batch_scan_enabled) {
+    bt_log(WARN, "fake-hci", "Cannot set storage parameters without enabling");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+  }
+
+  le_scan_state_.batch_scan_num_peers_read = 0;
+  RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+}
+
+void FakeController::OnAndroidLEBatchScanSetScanParametersCommand(
+    const android_emb::LEBatchScanSetScanParametersCommandView& params) {
+  auto packet =
+      hci::EventPacket::New<android_emb::LEBatchScanCommandCompleteEventWriter>(
+          hci_spec::kCommandCompleteEventCode);
+  auto view = packet.view_t();
+  view.sub_opcode().Write(android_emb::BatchScanSubOpcode::SET_SCAN_PARAMETERS);
+
+  if (!EnableVendorBatchScanning()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor batch scanning command rejected, another scan type in use");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+    return;
+  }
+
+  if (!le_scan_state_.batch_scan_enabled) {
+    bt_log(WARN, "fake-hci", "Cannot set scan parameters without enabling");
+    view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+    return;
+  }
+
+  // Sapphire doesn't support truncated scan mode because it doesn't contain the
+  // advertising data or scan response data. Disallow our code to try and enable
+  // only truncated mode.
+  if (params.full_mode_enabled().Read()) {
+    le_scan_state_.enabled = true;
+  } else {
+    if (params.truncated_mode_enabled().Read()) {
+      bt_log(WARN, "fake-hci", "Cannot enable only batch scan truncated mode");
+      view.status().Write(pwemb::StatusCode::INVALID_HCI_COMMAND_PARAMETERS);
+      RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+      return;
+    } else {
+      le_scan_state_.enabled = false;
+    }
+  }
+
+  le_scan_state_.scan_window = params.window().Read();
+  le_scan_state_.scan_interval = params.interval().Read();
+  le_scan_state_.batch_scan_num_peers_read = 0;
+
+  if (params.own_address_type().Read() ==
+      android_emb::BatchScanOwnAddressType::PUBLIC) {
+    le_scan_state_.own_address_type = pwemb::LEOwnAddressType::PUBLIC;
+  } else if (params.own_address_type().Read() ==
+             android_emb::BatchScanOwnAddressType::RANDOM) {
+    le_scan_state_.own_address_type = pwemb::LEOwnAddressType::RANDOM;
+  }
+
+  // For testing purposes, we don't store the discard rule. The tests themselves
+  // can simulate these conditions by calling trigger functions on the
+  // FakeController itself.
+  RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+}
+
+auto FakeController::LEBatchScanReadResultNextPacketSize() const {
+  struct result {
+    int num_records;
+    size_t packet_size;
+  };
+
+  uint8_t num_records = 0;
+  size_t max_hci_packet_size = std::numeric_limits<uint8_t>::max();
+  size_t packet_size =
+      android_emb::LEBatchScanReadResultsCommandCompleteEvent::MinSizeInBytes();
+
+  auto itr = peers_.cbegin();
+  std::advance(itr, le_scan_state_.batch_scan_num_peers_read);
+  for (; itr != peers_.cend(); ++itr) {
+    const std::unique_ptr<FakePeer>& peer = itr->second;
+    size_t full_result_size =
+        android_emb::LEBatchScanFullResult::MinSizeInBytes() +
+        peer->advertising_data().size() + peer->scan_response().size();
+
+    if (packet_size + full_result_size > max_hci_packet_size) {
+      break;
+    }
+
+    num_records++;
+    packet_size += full_result_size;
+  }
+
+  return result{num_records, packet_size};
+}
+
+void FakeController::LEBatchScanFillFullResult(
+    android_emb::LEBatchScanFullResultWriter& full_result,
+    const std::unique_ptr<FakePeer>& peer) const {
+  full_result.peer_address().bd_addr().CopyFrom(
+      peer->address().value().view().bd_addr());
+
+  if (peer->address().type() == DeviceAddress::Type::kLERandom) {
+    full_result.peer_address_type().Write(pwemb::LEAddressType::RANDOM);
+  } else {
+    full_result.peer_address_type().Write(pwemb::LEAddressType::PUBLIC);
+  }
+
+  full_result.tx_power().Write(peer->tx_power());
+  full_result.rssi().Write(peer->rssi());
+
+  full_result.advertising_data_length().Write(peer->advertising_data().size());
+  if (!peer->advertising_data().empty()) {
+    std::memcpy(full_result.advertising_data().BackingStorage().begin(),
+                peer->advertising_data().data(),
+                peer->advertising_data().size());
+  }
+
+  full_result.scan_response_length().Write(peer->scan_response().size());
+  if (!peer->scan_response().empty()) {
+    std::memcpy(full_result.scan_response_data().BackingStorage().begin(),
+                peer->scan_response().data(),
+                peer->scan_response().size());
+  }
+}
+
+void FakeController::OnAndroidLEBatchScanReadResultsCommand(
+    const android_emb::LEBatchScanReadResultsCommandView& params) {
+  auto regular_packet =
+      hci::EventPacket::New<android_emb::LEBatchScanCommandCompleteEventWriter>(
+          hci_spec::kCommandCompleteEventCode);
+  auto regular_view = regular_packet.view_t();
+  regular_view.sub_opcode().Write(
+      android_emb::BatchScanSubOpcode::READ_RESULT_PARAMETERS);
+
+  if (!EnableVendorBatchScanning()) {
+    bt_log(INFO,
+           "fake-hci",
+           "vendor batch scanning command rejected, another scan type in use");
+    regular_view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN,
+                               &regular_packet);
+    return;
+  }
+
+  if (!le_scan_state_.batch_scan_enabled) {
+    bt_log(WARN, "fake-hci", "Cannot read batch scan results without enabling");
+    regular_view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN,
+                               &regular_packet);
+    return;
+  }
+
+  // Sapphire doesn't support truncated scan mode because it doesn't contain
+  // the advertising data or scan response data. Disallow our code to try and
+  // enable only truncated mode.
+  if (params.read_mode().Read() == android_emb::BatchScanReadMode::TRUNCATED) {
+    bt_log(WARN, "fake-hci", "Cannot read truncated batch scan results");
+    regular_view.status().Write(pwemb::StatusCode::COMMAND_DISALLOWED);
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN,
+                               &regular_packet);
+    return;
+  }
+
+  auto [num_records, packet_size] = LEBatchScanReadResultNextPacketSize();
+
+  auto packet = hci::EventPacket::New<
+      android_emb::LEBatchScanReadResultsCommandCompleteEventWriter>(
+      hci_spec::kCommandCompleteEventCode, packet_size);
+  auto view = packet.view_t();
+  view.status().Write(pwemb::StatusCode::SUCCESS);
+  view.sub_opcode().Write(
+      android_emb::BatchScanSubOpcode::READ_RESULT_PARAMETERS);
+  view.read_mode().Write(android_emb::BatchScanReadMode::FULL);
+  view.num_records().Write(num_records);
+
+  if (num_records == 0) {
+    RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+    return;
+  }
+
+  size_t write_offset = 0;
+  int start_num_peers_read = le_scan_state_.batch_scan_num_peers_read;
+  auto itr = peers_.cbegin();
+  for (; itr != peers_.cend(); ++itr) {
+    if (start_num_peers_read + num_records <=
+        le_scan_state_.batch_scan_num_peers_read) {
+      break;
+    }
+
+    le_scan_state_.batch_scan_num_peers_read++;
+
+    const std::unique_ptr<FakePeer>& peer = itr->second;
+    size_t full_result_size =
+        android_emb::LEBatchScanFullResult::MinSizeInBytes() +
+        peer->advertising_data().size() + peer->scan_response().size();
+
+    android_emb::LEBatchScanFullResultWriter full_result(
+        view.full_results().BackingStorage().begin() + write_offset,
+        full_result_size);
+
+    LEBatchScanFillFullResult(full_result, peer);
+    write_offset += full_result_size;
+  }
+
+  RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN, &packet);
+}
+
+void FakeController::OnAndroidLEBatchScanCommand(
+    const PacketView<hci_spec::CommandHeader>& command_packet) {
+  const auto& payload = command_packet.payload_data();
+
+  uint8_t subopcode = payload.To<uint8_t>();
+  switch (subopcode) {
+    case android_hci::kLEBatchScanEnableSubopcode: {
+      auto params = android_emb::MakeLEBatchScanEnableCommandView(
+          command_packet.data().data(), command_packet.size());
+      OnAndroidLEBatchScanEnableCommand(params);
+      break;
+    }
+    case android_hci::kLEBatchScanSetStorageParametersSubopcode: {
+      auto params = android_emb::MakeLEBatchScanSetStorageParametersCommandView(
+          command_packet.data().data(), command_packet.size());
+      OnAndroidLEBatchScanSetStorageParametersCommand(params);
+      break;
+    }
+    case android_hci::kLEBatchScanSetScanParametersSubopcode: {
+      auto params = android_emb::MakeLEBatchScanSetScanParametersCommandView(
+          command_packet.data().data(), command_packet.size());
+      OnAndroidLEBatchScanSetScanParametersCommand(params);
+      break;
+    }
+    case android_hci::kLEBatchScanReadResultParametersSubopcode: {
+      auto params = android_emb::MakeLEBatchScanReadResultsCommandView(
+          command_packet.data().data(), command_packet.size());
+      OnAndroidLEBatchScanReadResultsCommand(params);
+      break;
+    }
+    default: {
+      bt_log(WARN,
+             "fake-hci",
+             "unhandled android batch scan command, subopcode: %#.4x",
+             subopcode);
+      RespondWithCommandComplete(pwemb::OpCode::ANDROID_LE_BATCH_SCAN,
+                                 pwemb::StatusCode::UNKNOWN_COMMAND);
+      break;
+    }
+  }
+}
+
 void FakeController::OnVendorCommand(
     const PacketView<hci_spec::CommandHeader>& command_packet) {
   auto opcode = pw::bytes::ConvertOrderFrom(cpp20::endian::little,
@@ -5740,6 +6270,9 @@ void FakeController::OnVendorCommand(
       break;
     case android_hci::kLEApcf:
       OnAndroidLEApcfCommand(command_packet);
+      break;
+    case android_hci::kLEBatchScan:
+      OnAndroidLEBatchScanCommand(command_packet);
       break;
     default:
       bt_log(WARN,
@@ -5848,8 +6381,9 @@ void FakeController::SetDataCallback(DataCallback callback,
 }
 
 void FakeController::ClearDataCallback() {
-  // Leave dispatcher set (if already set) to preserve its write-once-ness (this
-  // catches bugs with setting multiple data callbacks in class hierarchies).
+  // Leave dispatcher set (if already set) to preserve its write-once-ness
+  // (this catches bugs with setting multiple data callbacks in class
+  // hierarchies).
   acl_data_callback_ = nullptr;
 }
 
@@ -5858,20 +6392,62 @@ bool FakeController::LEAdvertisingState::IsDirectedAdvertising() const {
 }
 
 bool FakeController::EnableLegacyAdvertising() {
-  if (advertising_procedure() == AdvertisingProcedure::kExtended) {
+  if (advertising_procedure() != ExtendedOperationType::kLegacy &&
+      advertising_procedure() != ExtendedOperationType::kUnknown) {
     return false;
   }
 
-  advertising_procedure_ = AdvertisingProcedure::kLegacy;
+  advertising_procedure_ = ExtendedOperationType::kLegacy;
   return true;
 }
 
 bool FakeController::EnableExtendedAdvertising() {
-  if (advertising_procedure() == AdvertisingProcedure::kLegacy) {
+  if (advertising_procedure() != ExtendedOperationType::kExtended &&
+      advertising_procedure() != ExtendedOperationType::kUnknown) {
     return false;
   }
 
-  advertising_procedure_ = AdvertisingProcedure::kExtended;
+  advertising_procedure_ = ExtendedOperationType::kExtended;
+  return true;
+}
+
+bool FakeController::EnableVendorAdvertising() {
+  if (advertising_procedure() != ExtendedOperationType::kVendor &&
+      advertising_procedure() != ExtendedOperationType::kUnknown) {
+    return false;
+  }
+
+  advertising_procedure_ = ExtendedOperationType::kVendor;
+  return true;
+}
+
+bool FakeController::EnableLegacyScanning() {
+  if (scan_procedure() != ExtendedOperationType::kLegacy &&
+      scan_procedure() != ExtendedOperationType::kUnknown) {
+    return false;
+  }
+
+  scan_procedure_ = ExtendedOperationType::kLegacy;
+  return true;
+}
+
+bool FakeController::EnableExtendedScanning() {
+  if (scan_procedure() != ExtendedOperationType::kExtended &&
+      scan_procedure() != ExtendedOperationType::kUnknown) {
+    return false;
+  }
+
+  scan_procedure_ = ExtendedOperationType::kExtended;
+  return true;
+}
+
+bool FakeController::EnableVendorBatchScanning() {
+  if (scan_procedure() != ExtendedOperationType::kVendor &&
+      scan_procedure() != ExtendedOperationType::kUnknown) {
+    return false;
+  }
+
+  scan_procedure_ = ExtendedOperationType::kVendor;
   return true;
 }
 
@@ -5894,8 +6470,8 @@ void FakeController::HandleReceivedCommandPacket(
     return;
   }
 
-  // TODO(fxbug.dev/42175513): Validate size of payload to be the correct length
-  // below.
+  // TODO(fxbug.dev/42175513): Validate size of payload to be the correct
+  // length below.
   switch (opcode) {
     case hci_spec::kReadLocalVersionInfo: {
       OnReadLocalVersionInfo();
@@ -5990,6 +6566,16 @@ void FakeController::HandleReceivedCommandPacket(
     case hci_spec::kLEConnectionUpdate:
     case hci_spec::kLECreateConnection:
     case hci_spec::kLEExtendedCreateConnection:
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC):
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_SYNC_TRANSFER):
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC):
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_ADD_DEVICE_TO_PERIODIC_ADVERTISER_LIST):
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_REMOVE_DEVICE_FROM_PERIODIC_ADVERTISER_LIST):
     case hci_spec::kLEReadMaximumAdvertisingDataLength:
     case hci_spec::kLEReadNumSupportedAdvertisingSets:
     case hci_spec::kLEReadRemoteFeatures:
@@ -6035,10 +6621,10 @@ void FakeController::HandleReceivedCommandPacket(
     case hci_spec::kWriteSecureConnectionsHostSupport:
     case hci_spec::kWriteSimplePairingMode:
     case hci_spec::kWriteSynchronousFlowControlEnable: {
-      // This case is for packet types that have been migrated to the new Emboss
-      // architecture. Their old version can be still be assembled from the
-      // HciEmulator channel, so here we repackage and forward them as Emboss
-      // packets.
+      // This case is for packet types that have been migrated to the new
+      // Emboss architecture. Their old version can be still be assembled from
+      // the HciEmulator channel, so here we repackage and forward them as
+      // Emboss packets.
       auto emboss_packet =
           bt::hci::CommandPacket::New<pwemb::CommandHeaderView>(
               opcode, command_packet.size());
@@ -6337,6 +6923,45 @@ void FakeController::HandleReceivedCommandPacket(
       const auto& params =
           command_packet.view<pwemb::LEExtendedCreateConnectionCommandV1View>();
       OnLEExtendedCreateConnectionCommandReceived(params);
+      break;
+    }
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC): {
+      const auto& params =
+          command_packet
+              .view<pwemb::LEPeriodicAdvertisingCreateSyncCommandView>();
+      OnLEPeriodicAdvertisingCreateSyncCommandReceived(params);
+      break;
+    }
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_SYNC_TRANSFER): {
+      const auto& params =
+          command_packet
+              .view<pwemb::LEPeriodicAdvertisingSyncTransferCommandView>();
+      OnLEPeriodicAdvertisingSyncTransferCommandReceived(params);
+      break;
+    }
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC): {
+      const auto& params =
+          command_packet
+              .view<pwemb::LEPeriodicAdvertisingTerminateSyncCommandView>();
+      OnLEPeriodicAdvertisingTerminateSyncCommandReceived(params);
+      break;
+    }
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_ADD_DEVICE_TO_PERIODIC_ADVERTISER_LIST): {
+      const auto& params =
+          command_packet
+              .view<pwemb::LEAddDeviceToPeriodicAdvertiserListCommandView>();
+      OnLEAddDeviceToPeriodicAdvertiserListCommandReceived(params);
+      break;
+    }
+    case static_cast<uint16_t>(
+        pwemb::OpCode::LE_REMOVE_DEVICE_FROM_PERIODIC_ADVERTISER_LIST): {
+      const auto& params = command_packet.view<
+          pwemb::LERemoveDeviceFromPeriodicAdvertiserListCommandView>();
+      OnLERemoveDeviceFromPeriodicAdvertiserListCommandReceived(params);
       break;
     }
     case hci_spec::kLEConnectionUpdate: {

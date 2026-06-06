@@ -114,6 +114,20 @@ bt::iso::CisEstablishedParameters::CisUnidirectionalParams kMaxUniParams = {
     .max_pdu_size = 0xfb,
 };
 
+bt::hci_spec::BroadcastIsochronousGroupInfo kBigInfo{
+    .num_bis = 0x01,
+    .nse = 0x02,
+    .iso_interval = 0x03,
+    .bn = 0x04,
+    .pto = 0x05,
+    .irc = 0x06,
+    .max_pdu = 0x07,
+    .sdu_interval = 0x08,
+    .max_sdu = 0x09,
+    .phy = pw::bluetooth::emboss::IsoPhyType::LE_1M,
+    .framing = pw::bluetooth::emboss::BigFraming::FRAMED,
+    .encryption = true};
+
 class HelpersTestWithLoop : public bt::testing::TestLoopFixture {
  public:
   pw::async::Dispatcher& pw_dispatcher() { return pw_dispatcher_; }
@@ -1830,12 +1844,15 @@ TEST_F(HelpersAdapterTest, PeerToFidlBondingData_BredrData) {
   auto* peer =
       adapter()->peer_cache()->NewPeer(kTestPeerAddr, /*connectable=*/true);
   EXPECT_TRUE(peer->MutBrEdr().SetBondData(kTestLtk));
+  peer->MutBrEdr().SetDeviceClass(bt::DeviceClass(0x080424));
 
   fsys::BondingData data = PeerToFidlBondingData(adapter().get(), *peer);
   EXPECT_FALSE(data.has_le_bond());
   ASSERT_TRUE(data.has_bredr_bond());
   ASSERT_TRUE(data.bredr_bond().has_link_key());
   EXPECT_TRUE(fidl::Equals(kTestKeyFidl, data.bredr_bond().link_key()));
+  ASSERT_TRUE(data.has_device_class());
+  EXPECT_EQ(0x080424, data.device_class().value);
 }
 
 TEST_F(HelpersAdapterTest, PeerToFidlBondingData_IncludesBredrServices) {
@@ -2746,6 +2763,273 @@ TEST(HelpersTest, CisEstablishedParametersToFidl) {
   params4 = params2;
   params4.p_to_c_params = unconfigured_params;
   ValidateCisEstablishedConversion(params4);
+}
+
+TEST(HelpersTest, IsoPhyToFidl) {
+  EXPECT_EQ(IsoPhyToFidl(pw::bluetooth::emboss::IsoPhyType::LE_1M),
+            ::fuchsia_bluetooth_le::PhysicalLayer::kLe1M);
+  EXPECT_EQ(IsoPhyToFidl(pw::bluetooth::emboss::IsoPhyType::LE_2M),
+            ::fuchsia_bluetooth_le::PhysicalLayer::kLe2M);
+  EXPECT_EQ(IsoPhyToFidl(pw::bluetooth::emboss::IsoPhyType::LE_CODED),
+            ::fuchsia_bluetooth_le::PhysicalLayer::kLeCoded);
+}
+
+TEST(HelpersTest, LEPhyToFidl) {
+  EXPECT_EQ(LEPhyToFidl(pw::bluetooth::emboss::LEPhy::LE_1M),
+            ::fuchsia_bluetooth_le::PhysicalLayer::kLe1M);
+  EXPECT_EQ(LEPhyToFidl(pw::bluetooth::emboss::LEPhy::LE_2M),
+            ::fuchsia_bluetooth_le::PhysicalLayer::kLe2M);
+  EXPECT_EQ(LEPhyToFidl(pw::bluetooth::emboss::LEPhy::LE_CODED),
+            ::fuchsia_bluetooth_le::PhysicalLayer::kLeCoded);
+}
+
+TEST(HelpersTest, AppearanceToNewFidlValid) {
+  EXPECT_EQ(AppearanceToNewFidl(128u),
+            ::fuchsia_bluetooth::Appearance::kComputer);
+}
+
+TEST(HelpersTest, AppearanceToNewFidlInvalid) {
+  EXPECT_FALSE(AppearanceToNewFidl(129u).has_value());
+}
+
+TEST(HelpersTest,
+     AdvertisingDataToNewFidlScanDataOmitsNonEnumeratedAppearance) {
+  // There is an "unknown" appearance, which is why this isn't named that.
+  const uint16_t kNonEnumeratedAppearance = 0xFFFFu;
+  bt::AdvertisingData input;
+  input.SetAppearance(kNonEnumeratedAppearance);
+
+  EXPECT_FALSE(AdvertisingDataToNewFidlScanData(input, zx::time())
+                   .appearance()
+                   .has_value());
+
+  const uint16_t kKnownAppearance = 832u;  // HEART_RATE_SENSOR
+  input.SetAppearance(kKnownAppearance);
+
+  EXPECT_TRUE(AdvertisingDataToNewFidlScanData(input, zx::time())
+                  .appearance()
+                  .has_value());
+}
+
+TEST(HelpersTest, EmptyAdvertisingDataToNewFidlScanData) {
+  bt::AdvertisingData input;
+  ::fuchsia_bluetooth_le::ScanData output =
+      AdvertisingDataToNewFidlScanData(input, zx::time(1));
+  EXPECT_FALSE(output.tx_power().has_value());
+  EXPECT_FALSE(output.appearance().has_value());
+  EXPECT_FALSE(output.service_uuids().has_value());
+  EXPECT_FALSE(output.service_data().has_value());
+  EXPECT_FALSE(output.manufacturer_data().has_value());
+  EXPECT_FALSE(output.uris().has_value());
+  ASSERT_TRUE(output.timestamp().has_value());
+  EXPECT_EQ(output.timestamp(), zx::time(1).get());
+}
+
+TEST(HelpersTest, AdvertisingDataToNewFidlScanData) {
+  bt::AdvertisingData input;
+  input.SetTxPower(4);
+  const uint16_t kAppearance = 193u;  // WATCH_SPORTS
+  input.SetAppearance(kAppearance);
+
+  const uint16_t id = 0x5678;
+  const bt::UUID kServiceUuid = bt::UUID(id);
+  auto service_bytes = bt::StaticByteBuffer(0x01, 0x02);
+  EXPECT_TRUE(input.AddServiceUuid(kServiceUuid));
+  EXPECT_TRUE(input.SetServiceData(kServiceUuid, service_bytes.view()));
+
+  const uint16_t kManufacturer = 0x98;
+  auto manufacturer_bytes = bt::StaticByteBuffer(0x04, 0x03);
+  EXPECT_TRUE(
+      input.SetManufacturerData(kManufacturer, manufacturer_bytes.view()));
+
+  const char* const kUri = "http://fuchsia.cl/461435";
+  EXPECT_TRUE(input.AddUri(kUri));
+
+  ::fuchsia_bluetooth_le::ScanData output =
+      AdvertisingDataToNewFidlScanData(input, zx::time(1));
+  EXPECT_EQ(4, output.tx_power());
+  EXPECT_EQ(::fuchsia_bluetooth::Appearance{kAppearance}, output.appearance());
+  ASSERT_TRUE(output.service_uuids().has_value());
+  ASSERT_EQ(1u, output.service_uuids()->size());
+  EXPECT_EQ(kServiceUuid, NewUuidFromFidl(output.service_uuids()->front()));
+  ASSERT_TRUE(output.service_data().has_value());
+  ASSERT_EQ(1u, output.service_data()->size());
+  ASSERT_TRUE(output.timestamp().has_value());
+  EXPECT_EQ(output.timestamp(), zx::time(1).get());
+  ::fuchsia_bluetooth_le::ServiceData service_data =
+      output.service_data()->front();
+  EXPECT_EQ(kServiceUuid, NewUuidFromFidl(service_data.uuid()));
+  EXPECT_TRUE(
+      ContainersEqual(bt::BufferView(service_bytes), service_data.data()));
+  ASSERT_TRUE(output.manufacturer_data().has_value());
+  EXPECT_EQ(1u, output.manufacturer_data()->size());
+  auto manufacturer_data = output.manufacturer_data()->front();
+  EXPECT_EQ(kManufacturer, manufacturer_data.company_id());
+  EXPECT_TRUE(ContainersEqual(bt::BufferView(manufacturer_bytes),
+                              manufacturer_data.data()));
+  ASSERT_TRUE(output.uris().has_value());
+  EXPECT_THAT(output.uris().value(), ::testing::ElementsAre(kUri));
+}
+
+TEST(HelpersTest, BroadcastIsochronousGroupInfoToFidl) {
+  ::fuchsia_bluetooth_le::BroadcastIsochronousGroupInfo out =
+      BroadcastIsochronousGroupInfoToFidl(kBigInfo);
+  EXPECT_EQ(out.streams_count(), 1u);
+  EXPECT_EQ(out.max_sdu_size(), 9u);
+  EXPECT_EQ(out.phy(), ::fuchsia_bluetooth_le::PhysicalLayer::kLe1M);
+  EXPECT_EQ(out.encryption(), true);
+}
+
+TEST(HelpersTest, SyncReportFromPeriodicAdvertisingReport) {
+  bt::AdvertisingData data;
+  const uint16_t kAppearance = 193u;  // WATCH_SPORTS
+  data.SetAppearance(kAppearance);
+
+  bt::gap::PeriodicAdvertisingReport report;
+  report.event_counter = 9;
+  report.data = std::move(data);
+
+  ::fuchsia_bluetooth_le::SyncReport out = ReportFrom(report, zx::time(1));
+  ASSERT_TRUE(out.periodic_advertising_report().has_value());
+  EXPECT_EQ(out.periodic_advertising_report()->event_counter(), 9);
+  ASSERT_TRUE(out.periodic_advertising_report()->data().has_value());
+  EXPECT_EQ(out.periodic_advertising_report()->data()->appearance(),
+            ::fuchsia_bluetooth::Appearance::kWatchSports);
+  EXPECT_EQ(out.periodic_advertising_report()->timestamp(), 1);
+}
+
+TEST(HelpersTest, SyncReportFromBroadcastIsochronousGroupInfo) {
+  ::fuchsia_bluetooth_le::SyncReport out = ReportFrom(kBigInfo, zx::time(1));
+  ASSERT_TRUE(out.broadcast_isochronous_group_info_report().has_value());
+  ASSERT_TRUE(
+      out.broadcast_isochronous_group_info_report()->info().has_value());
+  EXPECT_EQ(
+      out.broadcast_isochronous_group_info_report()->info()->streams_count(),
+      1u);
+  EXPECT_EQ(out.broadcast_isochronous_group_info_report()->timestamp(), 1u);
+}
+
+TEST(HelpersTest, FidlToCigParams) {
+  fble::CigParameters input;
+  input.set_sdu_interval_c_to_p(10000);
+  input.set_sdu_interval_p_to_c(12000);
+  input.set_packing(fble::CigPacking::INTERLEAVED);
+  input.set_framing(fble::CigFramingOptions::FRAMED);
+  input.set_max_transport_latency_c_to_p(20);
+  input.set_max_transport_latency_p_to_c(25);
+
+  std::optional<bt::iso::CigParams> output = FidlToCigParams(input);
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(output->sdu_interval_c_to_p, 10000u);
+  EXPECT_EQ(output->sdu_interval_p_to_c, 12000u);
+  EXPECT_EQ(output->packing, bt::iso::CigPacking::kInterleaved);
+  EXPECT_EQ(output->framing, bt::iso::CigFraming::kFramed);
+  EXPECT_EQ(output->max_transport_latency_c_to_p, 20u);
+  EXPECT_EQ(output->max_transport_latency_p_to_c, 25u);
+  EXPECT_FALSE(output->worst_case_sca.has_value());
+}
+
+TEST(HelpersTest, FidlToCigCisParams) {
+  fble::CisRequestedParameters input;
+  input.set_cis_id(42);
+  input.set_max_sdu_size_outgoing(128);
+  input.set_max_sdu_size_incoming(256);
+  fidl::InterfaceHandle<fble::IsochronousStream> stream;
+  input.set_connection_stream(stream.NewRequest());
+
+  bool cb_called = false;
+  auto callback = [&](auto, auto, auto) { cb_called = true; };
+
+  std::optional<bt::iso::CigCisParams> output =
+      FidlToCigCisParams(input, std::move(callback));
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(output->config.cis_id, 42);
+  EXPECT_EQ(output->config.max_sdu_c_to_p, 128);
+  EXPECT_EQ(output->config.max_sdu_p_to_c, 256);
+
+  output->on_established_cb(
+      pw::bluetooth::emboss::StatusCode::SUCCESS, std::nullopt, std::nullopt);
+  EXPECT_TRUE(cb_called);
+}
+
+TEST(HelpersTest, FidlToCigParamsMissingSduIntervalCToP) {
+  fble::CigParameters input;
+  input.set_sdu_interval_p_to_c(12000);
+  input.set_max_transport_latency_c_to_p(20);
+  input.set_max_transport_latency_p_to_c(25);
+
+  std::optional<bt::iso::CigParams> output = FidlToCigParams(input);
+  EXPECT_FALSE(output.has_value());
+}
+
+TEST(HelpersTest, FidlToCigParamsMissingSduIntervalPToC) {
+  fble::CigParameters input;
+  input.set_sdu_interval_c_to_p(10000);
+  input.set_max_transport_latency_c_to_p(20);
+  input.set_max_transport_latency_p_to_c(25);
+
+  std::optional<bt::iso::CigParams> output = FidlToCigParams(input);
+  EXPECT_FALSE(output.has_value());
+}
+
+TEST(HelpersTest, FidlToCigParamsMissingMaxLatencyCToP) {
+  fble::CigParameters input;
+  input.set_sdu_interval_c_to_p(10000);
+  input.set_sdu_interval_p_to_c(12000);
+  input.set_max_transport_latency_p_to_c(25);
+
+  std::optional<bt::iso::CigParams> output = FidlToCigParams(input);
+  EXPECT_FALSE(output.has_value());
+}
+
+TEST(HelpersTest, FidlToCigParamsMissingMaxLatencyPToC) {
+  fble::CigParameters input;
+  input.set_sdu_interval_c_to_p(10000);
+  input.set_sdu_interval_p_to_c(12000);
+  input.set_max_transport_latency_c_to_p(20);
+
+  std::optional<bt::iso::CigParams> output = FidlToCigParams(input);
+  EXPECT_FALSE(output.has_value());
+}
+
+TEST(HelpersTest, FidlToCigCisParamsMissingCisId) {
+  fble::CisRequestedParameters input;
+  input.set_max_sdu_size_outgoing(128);
+  input.set_max_sdu_size_incoming(256);
+  fidl::InterfaceHandle<fble::IsochronousStream> stream;
+  input.set_connection_stream(stream.NewRequest());
+
+  auto callback = [](auto, auto, auto) {};
+  std::optional<bt::iso::CigCisParams> output =
+      FidlToCigCisParams(input, std::move(callback));
+  EXPECT_FALSE(output.has_value());
+}
+
+TEST(HelpersTest, FidlToCigParamsDefaults) {
+  fble::CigParameters input;
+  input.set_sdu_interval_c_to_p(10000);
+  input.set_sdu_interval_p_to_c(12000);
+  input.set_max_transport_latency_c_to_p(20);
+  input.set_max_transport_latency_p_to_c(25);
+
+  std::optional<bt::iso::CigParams> output = FidlToCigParams(input);
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(output->packing, bt::iso::CigPacking::kSequential);
+  EXPECT_EQ(output->framing, bt::iso::CigFraming::kUnframed);
+}
+
+TEST(HelpersTest, FidlToCigCisParamsDefaults) {
+  fble::CisRequestedParameters input;
+  input.set_cis_id(42);
+  fidl::InterfaceHandle<fble::IsochronousStream> stream;
+  input.set_connection_stream(stream.NewRequest());
+
+  auto callback = [](auto, auto, auto) {};
+  std::optional<bt::iso::CigCisParams> output =
+      FidlToCigCisParams(input, std::move(callback));
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(output->config.max_sdu_c_to_p, 0);
+  EXPECT_EQ(output->config.max_sdu_p_to_c, 0);
 }
 
 }  // namespace

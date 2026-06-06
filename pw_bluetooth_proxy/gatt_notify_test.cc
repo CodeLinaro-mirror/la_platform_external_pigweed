@@ -32,6 +32,8 @@
 namespace pw::bluetooth::proxy {
 
 namespace {
+constexpr uint16_t kConnectionHandle = 123;
+
 struct AttNotifyWithStorage {
   BFrameWithStorage bframe;
   emboss::AttHandleValueNtfWriter writer;
@@ -46,13 +48,15 @@ Result<AttNotifyWithStorage> SetupAttNotify(
       emboss::AttHandleValueNtf::MinSizeInBytes() + attribute_value.size();
 
   AttNotifyWithStorage frame;
-  PW_TRY_ASSIGN(frame.bframe,
-                SetupBFrame(connection_handle, kAttChannelId, att_size));
+  PW_TRY_ASSIGN(
+      frame.bframe,
+      SetupBFrame(
+          connection_handle, kAttChannelId, static_cast<uint16_t>(att_size)));
 
   EXPECT_EQ(att_size, frame.bframe.writer.payload().SizeInBytes());
   PW_TRY_ASSIGN(frame.writer,
                 MakeEmbossWriter<emboss::AttHandleValueNtfWriter>(
-                    attribute_value.size(),
+                    static_cast<int32_t>(attribute_value.size()),
                     frame.bframe.writer.payload().BackingStorage().data(),
                     frame.bframe.writer.payload().SizeInBytes()));
   EXPECT_TRUE(frame.writer.IsComplete());
@@ -108,7 +112,11 @@ TEST_F(GattNotifyTest, GetAttributeHandle) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   GattNotifyChannel channel =
       BuildGattNotifyChannel(proxy, {.attribute_handle = 0x234});
@@ -119,7 +127,7 @@ TEST_F(GattNotifyTest, Send1ByteAttribute) {
   struct {
     int sends_called = 0;
     // First four bits 0x0 encode PB & BC flags
-    uint16_t handle = 0x0ACB;
+    uint16_t handle = kConnectionHandle;
     // Length of L2CAP PDU
     uint16_t acl_data_total_length = 0x0008;
     // Length of ATT PDU
@@ -183,15 +191,21 @@ TEST_F(GattNotifyTest, Send1ByteAttribute) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   // Allow proxy to reserve 1 credit.
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   GattNotifyChannel channel = BuildGattNotifyChannel(
       proxy,
       {.handle = capture.handle, .attribute_handle = capture.attribute_handle});
-  PW_TEST_EXPECT_OK(
-      channel.Write(MultiBufFromArray(capture.attribute_value)).status);
+  multibuf::MultiBuf mbuf = MultiBufFromArray(capture.attribute_value);
+  PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+  RunDispatcher();
+
   EXPECT_EQ(capture.sends_called, 1);
 }
 
@@ -199,7 +213,7 @@ TEST_F(GattNotifyTest, Send2ByteAttribute) {
   struct {
     int sends_called = 0;
     // Max connection_handle value; first four bits 0x0 encode PB & BC flags
-    const uint16_t handle = 0x0EFF;
+    const uint16_t handle = kConnectionHandle;
     // Length of L2CAP PDU
     const uint16_t acl_data_total_length = 0x0009;
     // Length of ATT PDU
@@ -264,15 +278,21 @@ TEST_F(GattNotifyTest, Send2ByteAttribute) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/1,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
   // Allow proxy to reserve 1 credit.
   PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 1));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   GattNotifyChannel channel = BuildGattNotifyChannel(
       proxy,
       {.handle = capture.handle, .attribute_handle = capture.attribute_handle});
-  PW_TEST_EXPECT_OK(
-      channel.Write(MultiBufFromArray(capture.attribute_value)).status);
+  multibuf::MultiBuf mbuf = MultiBufFromArray(capture.attribute_value);
+  PW_TEST_EXPECT_OK(channel.Write(std::move(mbuf)).status);
+  RunDispatcher();
+
   EXPECT_EQ(capture.sends_called, 1);
 }
 
@@ -285,19 +305,23 @@ TEST_F(GattNotifyTest, ReturnsErrorIfAttributeTooLarge) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
-  PW_TEST_EXPECT_OK(SendLeReadBufferResponseFromController(proxy, 0));
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  const uint16_t kLeAclLength = 250;
+  PW_TEST_EXPECT_OK(
+      SendLeReadBufferResponseFromController(proxy, 0, kLeAclLength));
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   // attribute_value 1 byte too large
   std::array<uint8_t,
-             proxy.GetMaxAclSendSize() -
-                 emboss::AclDataFrameHeader::IntrinsicSizeInBytes() -
-                 emboss::BasicL2capHeader::IntrinsicSizeInBytes() -
+             kLeAclLength - emboss::BasicL2capHeader::IntrinsicSizeInBytes() -
                  emboss::AttHandleValueNtf::MinSizeInBytes() + 1>
       attribute_value_too_large;
   GattNotifyChannel channel = BuildGattNotifyChannel(proxy, {});
-  EXPECT_EQ(channel.Write(MultiBufFromArray(attribute_value_too_large)).status,
-            PW_STATUS_INVALID_ARGUMENT);
+  multibuf::MultiBuf mbuf = MultiBufFromArray(attribute_value_too_large);
+  EXPECT_EQ(channel.Write(std::move(mbuf)).status, Status::InvalidArgument());
 }
 
 TEST_F(GattNotifyTest, ChannelIsNotConstructedIfParametersInvalid) {
@@ -309,7 +333,11 @@ TEST_F(GattNotifyTest, ChannelIsNotConstructedIfParametersInvalid) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   // attribute value is zero
   EXPECT_EQ(
@@ -331,18 +359,21 @@ TEST_F(GattNotifyTest, PayloadIsReturnedOnError) {
   ProxyHost proxy = ProxyHost(std::move(send_to_host_fn),
                               std::move(send_to_controller_fn),
                               /*le_acl_credits_to_reserve=*/0,
-                              /*br_edr_acl_credits_to_reserve=*/0);
+                              /*br_edr_acl_credits_to_reserve=*/0,
+                              GetProxyHostAllocator());
+  StartDispatcherOnCurrentThread(proxy);
+  PW_TEST_ASSERT_OK(SendLeConnectionCompleteEvent(
+      proxy, kConnectionHandle, emboss::StatusCode::SUCCESS));
 
   const std::array<const uint8_t, 2> attribute_value = {5};
 
   GattNotifyChannel channel = BuildGattNotifyChannel(proxy, {});
-  StatusWithMultiBuf result =
-      channel.Write(MultiBufFromSpan(pw::span{attribute_value}));
+  multibuf::MultiBuf mbuf = MultiBufFromSpan(pw::span{attribute_value});
+  StatusWithMultiBuf result = channel.Write(std::move(mbuf));
   ASSERT_EQ(result.status, Status::FailedPrecondition());
-  auto s = result.buf->ContiguousSpan();
-  ASSERT_TRUE(s.has_value());
-  EXPECT_EQ(s.value().size(), attribute_value.size());
-  EXPECT_EQ((std::byte)attribute_value[0], s.value().data()[0]);
+  auto bytes = result.buf->ContiguousSpan().value();
+  EXPECT_EQ(bytes.size(), attribute_value.size());
+  EXPECT_EQ(bytes[0], static_cast<const std::byte>(attribute_value[0]));
 }
 
 }  // namespace

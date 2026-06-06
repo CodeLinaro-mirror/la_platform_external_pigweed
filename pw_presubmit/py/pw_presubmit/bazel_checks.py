@@ -13,6 +13,7 @@
 # the License.
 """Bazel related checks."""
 
+from pw_presubmit.private.result import PresubmitFailure
 from . import build, git_repo, presubmit, presubmit_context
 
 
@@ -60,21 +61,18 @@ def includes_presubmit_check(
             # The check has passed: the query returned no targets.
             return
 
-        with open(ctx.failure_summary_log, 'w') as outs:
-            print(
-                'The following cc_library targets contain the `includes` '
-                'attribute. This attribute is forbidden. Use '
-                '`strip_include_prefix` instead.',
-                file=outs,
-            )
-            print('', file=outs)
-            for target in contents:
-                print(target.strip(), file=outs)
+        output_lines = [
+            'The following cc_library targets contain the `includes` '
+            'attribute. This attribute is forbidden. Use '
+            '`strip_include_prefix` instead.',
+            '',
+        ]
+        for target in contents:
+            output_lines.append(target.strip())
 
-        print(ctx.failure_summary_log.read_text(), end=None)
-        raise presubmit_context.PresubmitFailure(
-            'cc_library targets contain includes'
-        )
+        output_text = '\n'.join(output_lines)
+        ctx.fail(output_text)
+        raise PresubmitFailure('cc_library targets contain includes')
 
     return includes_check
 
@@ -101,6 +99,4 @@ def lockfile_check(ctx: presubmit_context.PresubmitContext) -> None:
     with open(diff_path, 'w') as stdout:
         stdout.write(diff)
 
-    raise presubmit_context.PresubmitFailure(
-        f'git diff output is not empty; see {diff_path}'
-    )
+    raise PresubmitFailure(f'git diff output is not empty; see {diff_path}')

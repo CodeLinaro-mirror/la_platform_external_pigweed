@@ -13,6 +13,7 @@
 # the License.
 """Tests for the WorkflowsManager."""
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -20,7 +21,12 @@ from pathlib import Path
 
 from pw_build.build_recipe import BuildRecipe
 from pw_build.proto import build_driver_pb2, workflows_pb2
-from pw_build.workflows.manager import WorkflowsManager, expand_action
+from pw_build.workflows.manager import (
+    WorkflowsManager,
+    expand_action,
+    NoMatchingOutputsError,
+    StripPrefixError,
+)
 from pw_build.workflows.build_driver import BuildDriver
 
 
@@ -43,17 +49,26 @@ class FakeBuildDriver(BuildDriver):
 class WorkflowsManagerTest(unittest.TestCase):
     """Tests for the WorkflowsManager class."""
 
+    # pylint: disable=too-many-public-methods
+
     def setUp(self):
         """Set up a test environment."""
         self.project_root = Path('/test/project/root')
         self.working_dir = Path('/test/working/dir')
-        self.base_out_dir = Path('/test/working/dir/out')
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.base_out_dir = Path(self.temp_dir.name)
         self.workflow_suite = workflows_pb2.WorkflowSuite(
             configs=[
                 workflows_pb2.BuildConfig(
                     name='shared_config',
                     build_type='fake_build_type',
                 )
+            ],
+            output_specs=[
+                workflows_pb2.OutputGroupSpec(
+                    name='output_1',
+                    glob_patterns=['one*'],
+                ),
             ],
             tools=[
                 workflows_pb2.Tool(
@@ -63,11 +78,18 @@ class WorkflowsManagerTest(unittest.TestCase):
                         build_type='fake_build_type',
                     ),
                     target='//my_tool',
+                    use_output=['output_1'],
                 ),
                 workflows_pb2.Tool(
                     name='tool_with_shared_config',
                     use_config='shared_config',
                     target='//another_tool',
+                    output_spec=[
+                        workflows_pb2.OutputGroupSpec(
+                            name='output_2',
+                            glob_patterns=['two*'],
+                        ),
+                    ],
                 ),
                 workflows_pb2.Tool(
                     name='analyzer_tool',
@@ -77,6 +99,7 @@ class WorkflowsManagerTest(unittest.TestCase):
                         build_type='fake_build_type',
                     ),
                     target='//my_tool',
+                    use_output=['output_1'],
                 ),
                 workflows_pb2.Tool(
                     name='analyzer_friendly_tool',
@@ -102,16 +125,84 @@ class WorkflowsManagerTest(unittest.TestCase):
                     targets=['//:my_target'],
                     use_config='shared_config',
                 ),
+                workflows_pb2.Build(
+                    name='build_with_args',
+                    targets=['//:my_target'],
+                    build_config=workflows_pb2.BuildConfig(
+                        name='build_config_with_args',
+                        build_type='fake_build_type',
+                        args=['--existing-arg'],
+                    ),
+                ),
+                workflows_pb2.Build(
+                    name='build_for_artifact_success',
+                    targets=['//:placeholder'],
+                    build_config=workflows_pb2.BuildConfig(
+                        name='cfg_success', build_type='fake_build_type'
+                    ),
+                    output_spec=[
+                        workflows_pb2.OutputGroupSpec(
+                            name='files', glob_patterns=['*.txt']
+                        ),
+                        workflows_pb2.OutputGroupSpec(
+                            name='stripped',
+                            glob_patterns=['prefix/f.elf'],
+                            strip_prefix='prefix/',
+                        ),
+                        workflows_pb2.OutputGroupSpec(
+                            name='empty_ok',
+                            glob_patterns=['nonexistent/*'],
+                            allow_empty=True,
+                        ),
+                    ],
+                ),
+                workflows_pb2.Build(
+                    name='build_for_artifact_no_match',
+                    targets=['//:placeholder'],
+                    build_config=workflows_pb2.BuildConfig(
+                        name='cfg_no_match', build_type='fake_build_type'
+                    ),
+                    output_spec=[
+                        workflows_pb2.OutputGroupSpec(
+                            name='empty_not_ok',
+                            glob_patterns=['nonexistent/*'],
+                            allow_empty=False,
+                        )
+                    ],
+                ),
+                workflows_pb2.Build(
+                    name='build_for_artifact_bad_prefix',
+                    targets=['//:placeholder'],
+                    build_config=workflows_pb2.BuildConfig(
+                        name='cfg_bad_prefix', build_type='fake_build_type'
+                    ),
+                    output_spec=[
+                        workflows_pb2.OutputGroupSpec(
+                            name='bad_prefix',
+                            glob_patterns=['f.txt'],
+                            strip_prefix='wrong/',
+                        )
+                    ],
+                ),
             ],
             groups=[
                 workflows_pb2.TaskGroup(
                     name='my_group',
                     builds=['my_build'],
                     analyzers=['analyzer_tool'],
-                )
+                ),
+                workflows_pb2.TaskGroup(
+                    name='nested_group',
+                    groups=['my_group'],
+                    builds=['build_with_shared_config'],
+                ),
             ],
         )
         self.build_drivers = {'fake_build_type': FakeBuildDriver()}
+
+    def tearDown(self):
+        """Clean up the test environment."""
+        self.temp_dir.cleanup()
 
     def test_init_success(self):
         """Test successful initialization of WorkflowsManager."""
@@ -153,10 +244,26 @@ class WorkflowsManagerTest(unittest.TestCase):
         self.assertEqual(len(recipes), 1)
         recipe = recipes[0]
         self.assertIsInstance(recipe, BuildRecipe)
-        self.assertEqual(recipe.title, 'tool_config')
+        self.assertEqual(recipe.title, 'check my_tool')
         self.assertEqual(len(recipe.steps), 1)
         step = recipe.steps[0]
         self.assertEqual(step.command, ['fake_executable', 'fake_arg'])
+
+    def test_program_tool_with_forwarded_args(self):
+        """Test that program_tool forwards arguments correctly."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        with patch.object(
+            manager, '_create_build_recipes', return_value=[]
+        ) as mock_create:
+            manager.program_tool('my_tool', ['--forwarded'])
+            mock_create.assert_called_once()
+            self.assertEqual(mock_create.call_args[0][1], ['--forwarded'])
 
     def test_program_tool_not_a_tool_raises_error(self):
         """Test that TypeError is raised for non-tool fragments."""
@@ -227,7 +334,7 @@ class WorkflowsManagerTest(unittest.TestCase):
         self.assertEqual(len(recipes), 1)
         recipe = recipes[0]
         self.assertIsInstance(recipe, BuildRecipe)
-        self.assertEqual(recipe.title, 'build_config')
+        self.assertEqual(recipe.title, 'build my_build')
         self.assertEqual(recipe.steps[0].targets, ['//:my_target'])
 
     def test_program_build_not_a_build_raises_error(self):
@@ -253,10 +360,32 @@ class WorkflowsManagerTest(unittest.TestCase):
         )
         recipes = manager.program_group('my_group')
         self.assertEqual(len(recipes), 2)
-        build_recipe = next(r for r in recipes if r.title == 'build_config')
-        tool_recipe = next(r for r in recipes if r.title == 'analyzer_config')
+        build_recipe = next(r for r in recipes if r.title.startswith('build '))
+        tool_recipe = next(r for r in recipes if r.title.startswith('check '))
         self.assertIsNotNone(build_recipe)
         self.assertIsNotNone(tool_recipe)
+
+    def test_program_nested_group_success(self):
+        """Test generating recipes for a nested group."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        recipes = manager.program_group('nested_group')
+        # my_group has 2 recipes, nested_group adds 1 build
+        self.assertEqual(len(recipes), 3)
+        titles = {r.title for r in recipes}
+        self.assertEqual(
+            titles,
+            {
+                'build my_build',
+                'check analyzer_tool',
+                'build build_with_shared_config',
+            },
+        )
 
     def test_program_group_not_a_group_raises_error(self):
         """Test that TypeError is raised for non-group fragments."""
@@ -268,7 +397,33 @@ class WorkflowsManagerTest(unittest.TestCase):
             self.project_root,
         )
         with self.assertRaises(TypeError):
-            manager.program_group('my_build')
+            manager.program_group('build my_build')
+
+    def test_program_group_build_dir(self):
+        """Test that build directories are correctly assigned in groups."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        recipes = manager.program_group('my_group')
+        self.assertEqual(len(recipes), 2)
+
+        build_recipe = next(r for r in recipes if r.title == 'build my_build')
+        tool_recipe = next(
+            r for r in recipes if r.title == 'check analyzer_tool'
+        )
+
+        self.assertEqual(
+            build_recipe.steps[0].build_dir,
+            self.base_out_dir / 'build_config',
+        )
+        self.assertEqual(
+            tool_recipe.steps[0].build_dir,
+            self.base_out_dir / 'analyzer_config',
+        )
 
     def test_expand_action_simple(self):
         """Test simple variable expansion."""
@@ -302,7 +457,7 @@ class WorkflowsManagerTest(unittest.TestCase):
         )
         recipes = manager.program_build('build_with_shared_config')
         self.assertEqual(len(recipes), 1)
-        self.assertEqual(recipes[0].title, 'shared_config')
+        self.assertEqual(recipes[0].title, 'build build_with_shared_config')
 
     def test_program_by_name_group_success(self):
         """Test program_by_name with a group."""
@@ -356,6 +511,250 @@ class WorkflowsManagerTest(unittest.TestCase):
         )
         with self.assertRaises(TypeError):
             manager.program_by_name('not_a_real_program')
+
+    def test_get_unified_driver_request_single_build(self):
+        """Test get_unified_driver_request with a single build."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        request = manager.get_unified_driver_request(['my_build'])
+        self.assertEqual(len(request.jobs), 1)
+        self.assertEqual(request.jobs[0].build.name, 'my_build')
+        self.assertEqual(
+            request.jobs[0].build.build_config.name, 'build_config'
+        )
+
+    def test_get_unified_driver_request_single_build_sanitized(self):
+        """Test get_unified_driver_request with a sanitized single build."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        request = manager.get_unified_driver_request(
+            ['my_build'], sanitize=True
+        )
+        self.assertEqual(len(request.jobs), 1)
+        self.assertEqual(request.jobs[0].build.name, '')
+        self.assertEqual(request.jobs[0].build.build_config.name, '')
+
+    def test_get_unified_driver_request_single_tool(self):
+        """Test get_unified_driver_request with a single tool."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        request = manager.get_unified_driver_request(['my_tool'])
+        self.assertEqual(len(request.jobs), 1)
+        self.assertEqual(request.jobs[0].tool.name, 'my_tool')
+
+    def test_get_unified_driver_request_group(self):
+        """Test get_unified_driver_request with a group."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        request = manager.get_unified_driver_request(['my_group'])
+        self.assertEqual(len(request.jobs), 2)
+        job_fragments = [
+            job.build if job.WhichOneof('type') == 'build' else job.tool
+            for job in request.jobs
+        ]
+        job_names = {fragment.name for fragment in job_fragments}
+        self.assertEqual(job_names, {'my_build', 'analyzer_tool'})
+
+    def test_get_unified_driver_request_mix_build_and_tool(self):
+        """Test get_unified_driver_request with a mix of build and tool."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        request = manager.get_unified_driver_request(['my_build', 'my_tool'])
+        self.assertEqual(len(request.jobs), 2)
+        job_fragments = [
+            job.build if job.WhichOneof('type') == 'build' else job.tool
+            for job in request.jobs
+        ]
+        job_names = {fragment.name for fragment in job_fragments}
+        self.assertEqual(job_names, {'my_build', 'my_tool'})
+
+    def test_get_unified_driver_request_non_existent_raises_error(self):
+        """Test get_unified_driver_request with a non-existent name."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        with self.assertRaises(AssertionError):
+            manager.get_unified_driver_request(['not_a_real_thing'])
+
+    def test_extra_args_injected_into_build_without_args(self):
+        """Test extra args injection into a build with no existing args."""
+        extra_args = {'fake_build_type': ['--extra', '--args']}
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+            extra_build_args=extra_args,
+        )
+        driver = self.build_drivers['fake_build_type']
+        with patch.object(
+            driver, 'generate_jobs', wraps=driver.generate_jobs
+        ) as mock_generate_jobs:
+            manager.program_build('my_build')
+            mock_generate_jobs.assert_called_once()
+            request = mock_generate_jobs.call_args[0][0]
+            self.assertEqual(len(request.jobs), 1)
+            self.assertEqual(
+                list(request.jobs[0].build.build_config.args),
+                ['--extra', '--args'],
+            )
+
+    def test_extra_args_injected_into_build_with_args(self):
+        """Test extra args injection into a build with existing args."""
+        extra_args = {'fake_build_type': ['--extra', '--args']}
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+            extra_build_args=extra_args,
+        )
+        driver = self.build_drivers['fake_build_type']
+        with patch.object(
+            driver, 'generate_jobs', wraps=driver.generate_jobs
+        ) as mock_generate_jobs:
+            manager.program_build('build_with_args')
+            mock_generate_jobs.assert_called_once()
+            request = mock_generate_jobs.call_args[0][0]
+            self.assertEqual(len(request.jobs), 1)
+            self.assertEqual(
+                list(request.jobs[0].build.build_config.args),
+                ['--existing-arg', '--extra', '--args'],
+            )
+
+    def test_extra_args_injected_into_tool(self):
+        """Test that extra args are correctly added to tools."""
+        extra_args = {'fake_build_type': ['--extra', '--args']}
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+            extra_build_args=extra_args,
+        )
+        driver = self.build_drivers['fake_build_type']
+        with patch.object(
+            driver, 'generate_jobs', wraps=driver.generate_jobs
+        ) as mock_generate_jobs:
+            manager.program_tool('my_tool', [])
+            mock_generate_jobs.assert_called_once()
+            request = mock_generate_jobs.call_args[0][0]
+            self.assertEqual(len(request.jobs), 1)
+            self.assertEqual(
+                list(request.jobs[0].tool.build_config.args),
+                ['--extra', '--args'],
+            )
+
+    def test_collect_artifacts_success(self):
+        """Test successful artifact collection."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        output_root = self.base_out_dir / 'cfg_success'
+        output_root.mkdir()
+        (output_root / 'a.txt').touch()
+        (output_root / 'b.txt').touch()
+        (output_root / 'prefix').mkdir()
+        (output_root / 'prefix' / 'f.elf').touch()
+
+        artifacts = manager.collect_artifacts('build_for_artifact_success')
+        self.assertEqual(str(output_root), artifacts.output_root)
+        self.assertEqual(len(artifacts.output_groups), 2)
+
+        unstripped_group = next(
+            g for g in artifacts.output_groups if not g.strip_prefix
+        )
+        stripped_group = next(
+            g for g in artifacts.output_groups if g.strip_prefix
+        )
+
+        self.assertCountEqual(
+            unstripped_group.matching_files,
+            ['a.txt', 'b.txt'],
+        )
+        self.assertEqual(stripped_group.matching_files, ['prefix/f.elf'])
+
+    def test_collect_artifacts_no_matching_outputs_error(self):
+        """Test that NoMatchingOutputsError is raised when required."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        output_root = self.base_out_dir / 'cfg_no_match'
+        output_root.mkdir()
+
+        with self.assertRaises(NoMatchingOutputsError):
+            manager.collect_artifacts('build_for_artifact_no_match')
+
+    def test_collect_artifacts_strip_prefix_error(self):
+        """Test that StripPrefixError is raised for mismatched prefixes."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        output_root = self.base_out_dir / 'cfg_bad_prefix'
+        output_root.mkdir()
+        (output_root / 'f.txt').touch()
+
+        with self.assertRaises(StripPrefixError):
+            manager.collect_artifacts('build_for_artifact_bad_prefix')
+
+    def test_collect_artifacts_no_output_spec(self):
+        """Test that an empty result is returned for fragments with no spec."""
+        manager = WorkflowsManager(
+            self.workflow_suite,
+            self.build_drivers,
+            self.working_dir,
+            self.base_out_dir,
+            self.project_root,
+        )
+        artifacts = manager.collect_artifacts('my_build')
+        self.assertEqual(len(artifacts.output_groups), 0)
+        self.assertEqual(
+            artifacts.output_root, str(self.base_out_dir / 'build_config')
+        )
 
 
 if __name__ == '__main__':

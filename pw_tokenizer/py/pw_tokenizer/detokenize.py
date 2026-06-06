@@ -69,51 +69,46 @@ _LOG = logging.getLogger('pw_tokenizer')
 
 ENCODED_TOKEN = struct.Struct('<I')
 _BASE64_CHARS = string.ascii_letters + string.digits + '+/-_='
-DEFAULT_RECURSION = 9
-NESTED_TOKEN_BASE_PREFIX = encode.NESTED_TOKEN_BASE_PREFIX.encode()
-NESTED_DOMAIN_START_PREFIX = encode.NESTED_DOMAIN_START_PREFIX.encode()
-NESTED_DOMAIN_END_PREFIX = encode.NESTED_DOMAIN_END_PREFIX.encode()
+DEFAULT_RECURSION = 5
 
-_BASE8_TOKEN_REGEX = rb'(?P<base8>[0-7]{11})'
-_BASE10_TOKEN_REGEX = rb'(?P<base10>[0-9]{10})'
-_BASE16_TOKEN_REGEX = rb'(?P<base16>[A-Fa-f0-9]{8})'
+_BASE10_TOKEN_REGEX = r'(?P<base10>[0-9]{10})'
+_BASE16_TOKEN_REGEX = r'(?P<base16>[A-Fa-f0-9]{8})'
 _BASE64_TOKEN_REGEX = (
-    rb'(?P<base64>'
+    r'(?P<base64>'
     # Tokenized Base64 contains 0 or more blocks of four Base64 chars.
-    rb'(?:[A-Za-z0-9+/\-_]{4})*'
+    r'(?:[A-Za-z0-9+/\-_]{4})*'
     # The last block of 4 chars may have one or two padding chars (=).
-    rb'(?:[A-Za-z0-9+/\-_]{3}=|[A-Za-z0-9+/\-_]{2}==)?'
-    rb')'
-)
-_NESTED_TOKEN_FORMATS = (
-    _BASE8_TOKEN_REGEX,
-    _BASE10_TOKEN_REGEX,
-    _BASE16_TOKEN_REGEX,
-    _BASE64_TOKEN_REGEX,
+    r'(?:[A-Za-z0-9+/\-_]{3}=|[A-Za-z0-9+/\-_]{2}==)?'
+    r')'
 )
 
 
 def _token_regex(prefix: str) -> Pattern[bytes]:
     """Returns a regular expression for prefixed tokenized strings."""
+    base_prefix = re.escape(encode.NESTED_TOKEN_BASE_PREFIX)
+
     return re.compile(
-        # Tokenized strings start with the prefix character ($).
-        re.escape(prefix.encode())
-        # Optional; no domain specifier defaults to (empty) domain.
-        # Brackets ({}) specifies domain string
-        + rb'(?P<domainspec>('
-        + NESTED_DOMAIN_START_PREFIX
-        + rb'(?P<domain>\s*|\s*[a-zA-Z_:][a-zA-Z0-9_:\s]*)'
-        + NESTED_DOMAIN_END_PREFIX
-        + rb'))?'
-        # Optional; no base specifier defaults to BASE64.
-        # Hash (#) with no number specified defaults to Base-16.
-        + rb'(?P<basespec>(?P<base>[0-9]*)?'
-        + NESTED_TOKEN_BASE_PREFIX
-        + rb')?'
-        # Match one of the following token formats.
-        + rb'('
-        + rb'|'.join(_NESTED_TOKEN_FORMATS)
-        + rb')'
+        (
+            # Tokenized strings start with the prefix character (e.g. '$').
+            fr'{re.escape(prefix)}'
+            # Optional domain specifier, e.g. '{domain}' (defaults to empty).
+            fr'(?P<domainspec>('
+            fr'{re.escape(encode.NESTED_DOMAIN_START_PREFIX)}'
+            fr'(?P<domain>\s*|\s*[a-zA-Z_:][a-zA-Z0-9_:\s]*)'
+            fr'{re.escape(encode.NESTED_DOMAIN_END_PREFIX)}'
+            fr'))?'
+            fr'(?:'
+            # Non-Base64 tokens: base prefix (e.g. '#', '10#', or '16#'),
+            # followed by either 10 decimal digits or 8 hexadecimal digits.
+            fr'(?P<basespec>(?P<base>10|16)?{base_prefix})'
+            fr'(?:{_BASE10_TOKEN_REGEX}|{_BASE16_TOKEN_REGEX})'
+            fr'|'
+            # Base64 messages: optionally prefixed with base (e.g. '64#'),
+            # followed by a Base64 encoded token and its arguments.
+            fr'(?P<basespec_b64>(?P<base_b64>[0-9]*)?{base_prefix})?'
+            fr'{_BASE64_TOKEN_REGEX}'
+            fr')'
+        ).encode()
     )
 
 
@@ -159,9 +154,16 @@ class DetokenizedString:
             else:
                 self.failures.append(result)
 
+        if not decode_attempts or not decode_attempts[0][1].ok():
+            self._ok = False
+        elif len(decode_attempts) == 1:
+            self._ok = True
+        else:
+            self._ok = decode_attempts[0][0] > decode_attempts[1][0]
+
     def ok(self) -> bool:
-        """True if exactly one string decoded the arguments successfully."""
-        return len(self.successes) == 1
+        """True if the message decoded successfully and unambiguously."""
+        return self._ok
 
     def matches(self) -> list[decode.FormattedString]:
         """Returns the strings that matched the token, best matches first."""
@@ -275,6 +277,7 @@ class Detokenizer:
     def detokenize(
         self,
         encoded_message: bytes,
+        domain: str | None = None,
         recursion: int = DEFAULT_RECURSION,
     ) -> DetokenizedString:
         """Decodes and detokenizes a message as a DetokenizedString."""
@@ -296,9 +299,17 @@ class Detokenizer:
         if recursion > 0:
             recursive_detokenize = self._detokenize_nested_callback(recursion)
 
+        if domain is None:
+            entries = self.lookup(token)
+        else:
+            entries = [
+                _TokenizedFormatString(entry, decode.FormatString(str(entry)))
+                for entry in self.database.domains[domain][token]
+            ]
+
         return DetokenizedString(
             token,
-            self.lookup(token),
+            entries,
             encoded_message,
             self.show_errors,
             recursive_detokenize,
@@ -396,51 +407,67 @@ class Detokenizer:
             domain = tokens.DEFAULT_DOMAIN
         else:
             domain = domain.decode()
+
+        domain = ''.join(domain.split())
+
         if not basespec or (base == b'64'):
-            return self._detokenize_once_base64(match)
+            return self._detokenize_once_base64(
+                match.group(0), domain, match.group('base64')
+            )
 
         if not base:
             base = b'16'
 
-        domain = ''.join(domain.split())
-        return self._detokenize_once(match, base, domain)
-
-    def _detokenize_once(
-        self, match: Match[bytes], base: bytes, domain: str
-    ) -> bytes:
-        """Performs lookup on a plain token"""
-        original = match.group(0)
         token = match.group('base' + base.decode())
         if not token:
-            return original
+            return match.group(0)
 
-        token = int(token, int(base))
+        return self._detokenize_once_token(match.group(0), domain, token, base)
+
+    def _detokenize_once_token(
+        self, original: bytes, domain: str, token_str: bytes, base: bytes
+    ) -> bytes:
+        """Performs lookup on a plain token"""
+        token = int(token_str, int(base))
         entries = self.database.domains[domain][token]
 
+        # Detokenize if there is only one match, or if there are multiple
+        # matches but only one that is active.
+        # TODO: b/401878237 - report collisions in the decoded output
         if len(entries) == 1:
             return str(entries[0]).encode()
 
-        # TODO(gschen): improve token collision reporting
+        if len(active := [e for e in entries if e.date_removed is None]) == 1:
+            return str(active[0]).encode()
 
         return original
 
     def _detokenize_once_base64(
         self,
-        match: Match[bytes],
+        original: bytes,
+        domain: str,
+        base64_message: bytes,
     ) -> bytes:
         """Performs lookup on a Base64 token"""
-        original = match.group(0)
+        if not base64_message:
+            return original
 
         try:
-            encoded_token = match.group('base64')
-            if not encoded_token:
-                return original
-
             detokenized_string = self.detokenize(
-                base64.b64decode(encoded_token, validate=True), recursion=0
+                base64.b64decode(base64_message, validate=True),
+                domain=domain,
+                recursion=0,
             )
 
-            if detokenized_string.matches():
+            # TODO: b/401878237 - report collisions in the decoded output
+            # Detokenize if there is an unambiguous match, or if there is only
+            # one match that failed to decode because no argument data was
+            # provided
+            if detokenized_string.ok() or (
+                len(detokenized_string.matches()) == 1
+                and len(detokenized_string.encoded_message)
+                == ENCODED_TOKEN.size
+            ):
                 return str(detokenized_string).encode()
 
         except binascii.Error:
@@ -496,21 +523,43 @@ class AutoUpdatingDetokenizer(Detokenizer):
         min_poll_period_s: float = 1.0,
         pool: Executor = ThreadPoolExecutor(max_workers=1),
         prefix: str | bytes = encode.NESTED_TOKEN_PREFIX,
+        extra_databases: Iterable = (),
     ) -> None:
+        """Constructs the AutoUpdatingDetokenizer.
+
+        Args:
+          *paths_or_files: a path or string to an ELF or CSV path with the token
+              database
+          min_poll_period_s: the minimum time between polls in seconds
+          pool: thread executor pool
+          prefix: a one-character byte string that signals the start of a
+              message
+          extra_databases: an optional tokens.Database list that is always
+              merged with the paths_or_files.
+              Note: adding or removing tokens form this database is not visible
+              to the underlying Detokenizer. However, these databases are
+              re-loaded when a path changes.
+        """
         self.paths = tuple(self._DatabasePath(path) for path in paths_or_files)
         self.min_poll_period_s = min_poll_period_s
         self._last_checked_time: float = time.time()
         # Thread pool to use for loading the databases. Limit to a single
         # worker since this is low volume and not time critical.
         self._pool = pool
-        super().__init__(*(path.load() for path in self.paths), prefix=prefix)
+        self._extra_databases = list(extra_databases)
+        super().__init__(
+            *([path.load() for path in self.paths] + self._extra_databases),
+            prefix=prefix,
+        )
 
     def __del__(self) -> None:
         if hasattr(self, '_pool'):
             self._pool.shutdown(wait=False)
 
     def _reload_paths(self) -> None:
-        self._initialize_database([path.load() for path in self.paths])
+        self._initialize_database(
+            [path.load() for path in self.paths] + self._extra_databases
+        )
 
     def _reload_if_changed(self) -> None:
         if time.time() - self._last_checked_time >= self.min_poll_period_s:

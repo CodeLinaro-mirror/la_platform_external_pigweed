@@ -1,121 +1,50 @@
-.. _docs-contrib-docs-changelog:
+.. _contrib-changelog:
 
-=================
-Changelog updates
-=================
-This page describes how to write a bi-weekly :ref:`changelog <docs-changelog>`
-update.
+================================
+Changelog guide for contributors
+================================
+This page shows upstream Pigweed maintainers how to update the changelog and
+understand how the changelog automation works.
 
-The :ref:`docs-contrib-docs-changelog-appendix` contains some general
-information about how Pigweed approaches changelogs.
+.. _contrib-changelog-quickstart:
 
-.. _docs-contrib-docs-changelog-timeline:
+----------
+Quickstart
+----------
+#. Open an agent product that supports skills, e.g. Antigravity.
 
---------
-Timeline
---------
-.. _//pw_docgen/py/pw_docgen/sphinx/pigweed_live.py: https://cs.opensource.google/pigweed/pigweed/+/main:pw_docgen/py/pw_docgen/sphinx/pigweed_live.py
+#. Start the changelog automation by providing a prompt like this:
 
-#. You should start working on the update on the Thursday before Pigweed Live.
-   The Pigweed Live schedule is listed in
-   `//pw_docgen/py/pw_docgen/sphinx/pigweed_live.py`_.
-   Follow the :ref:`docs-contrib-docs-changelog-instructions`.
+   .. code-block:: none
 
-#. You should have a rough draft pushed up to Gerrit and ready for review by
-   noon on Friday.
+      Create a changelog update for March 2026.
 
-#. The update must be published before Pigweed Live.
+.. _contrib-changelog-theory:
 
-.. _docs-contrib-docs-changelog-instructions:
+-------------------
+Theory of operation
+-------------------
+The changelog automation follows an iterative process to transform a large number
+of raw git commits into a curated list of "stories" that are meaningful to
+downstream projects.
 
-------------
-Instructions
-------------
-#. Use the :ref:`changelog tool <docs-contrib-docs-changelog-tool>` to kickstart
-   your rough draft.
+#. **Commit ingestion**: The agent runs a script that returns commit data, typically
+   in batches of 25.
 
-   This tool grabs all the commits between the start and end dates that you
-   specify, organizes them, and then outputs reStructuredText (reST).
+#. **Story aggregation**: The agent groups related commits into a single "story"
+   with a title, body, one-line highlight, and score (representing user-facing impact).
+   The agent does all of its work in a TOML file. This TOML file is a temporary artifact.
 
-#. Copy-paste the reST into ``//docs/sphinx/changelog.rst``. The new text should go
-   right below the line that says ``.. _docs-changelog-latest:``.
+#. **Iterative refinement**: Similar stories are merged, overly broad ones are split.
 
-#. Go to the last bi-weekly update (the one that was at the top before you added
-   your new text) and delete the line that contains
-   ``.. changelog_highlights_start`` and also the line that contains
-   ``.. changelog_highlights_end``.
+#. **Validation**: When the agent attempts to fetch the next batch of commits,
+   the ``next`` script that the agent invokes validates the WIP data and refuses to
+   yield the next batch until the agent fixes the issues that the script has detected.
 
-   These comments are how the :ref:`docs-root-changelog` section on
-   the homepage (``https://pigweed.dev``) is populated.
+#. **Transformation**: The agent invokes the ``end`` script, and this script transforms
+   the TOML data into reStructuredText.
 
-#. Review each section of the new text:
+All relevant source code can be found in the following directories:
 
-   * Review each commit. You just need to get a sense of whether there were
-     any notable customer-facing updates; you don't need to understand every
-     detail of the changes.
-
-   * Add a short 1-paragraph summary describing notable changes such as new
-     methods or a collection of commits representing a larger body of work.
-
-   * If the commits were trivial or obvious, don't add a summary.
-
-.. tip::
-
-   In the commit message or the updated documentation there's usually
-   a sentence that accurately sums up the change. When you find accurate
-   summaries like this, you can use that content as your changelog description.
-
-When in doubt about anything, look at ``//docs/sphinx/changelog.rst`` and follow the
-previous content.
-
-.. _docs-contrib-docs-changelog-tool:
-
---------------
-Changelog tool
---------------
-.. raw:: html
-
-   <label for="start">Start:</label>
-   <input type="text" id="start">
-   <label for="end">End:</label>
-   <input type="text" id="end">
-   <button id="generate" disabled>Generate</button>
-   <noscript>
-     It seems like you have JavaScript disabled. This tool requires JavaScript.
-   </noscript>
-   <p>
-     Status: <span id="status">Waiting for the start and end dates (YYYY-MM-DD format)</span>
-   </p>
-   <section id="output">Output will be rendered here...</section>
-   <!-- Use a relative path here so that the changelog tool also works when
-        you preview the page locally on a `file:///...` path. -->
-   <script src="../../../_static/js/changelog.js"></script>
-
-.. _docs-contrib-docs-changelog-appendix:
-
---------
-Appendix
---------
-
-.. _docs-contrib-docs-changelog-release-notes:
-
-Why "changelog" and not "release notes"?
-========================================
-Because Pigweed doesn't have releases.
-
-.. _docs-contrib-docs-changelog-organization:
-
-Why organize by module and category?
-====================================
-Why not organize by features, fixes, and breaking changes?
-
-* Because some Pigweed customers only use a few modules. Organizing by module
-  helps them filter out all the changes that aren't relevant to them faster.
-* If we keep the changelog section heading text fairly structured, we may
-  be able to present the changelog in other interesting ways. For example,
-  it should be possible to collect every ``pw_base64`` section in the changelog
-  and then provide a changelog for only ``pw_base64`` over in the ``pw_base64``
-  docs.
-* The changelog tool is easily able to organize by module and category due to
-  how we annotate our commits. We will not be able to publish changelog updates
-  every 2 weeks if there is too much manual work involved.
+* :cs:`.agents/skills/changelog/`
+* :cs:`docs/sphinx/changelog/`

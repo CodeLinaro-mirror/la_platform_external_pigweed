@@ -46,10 +46,10 @@ class IsoStreamManagerTest : public MockControllerTestBase {
                                         /*max_num_packets=*/5);
     transport()->InitializeIsoDataChannel(iso_buffer_info);
     iso_stream_manager_ =
-        std::make_unique<IsoStreamManager>(kAclConnectionHandleId1,
+        IsoStreamManager::CreatePeripheral(kAclConnectionHandleId1,
                                            transport()->GetWeakPtr(),
-                                           lease_provider(),
-                                           dispatcher());
+                                           dispatcher(),
+                                           lease_provider());
   }
 
   void TearDown() override {
@@ -266,6 +266,55 @@ TEST_F(IsoStreamManagerTest, DisconnectCIS) {
   // handle.
   test_device()->SendCommandChannelPacket(disconnect_cis_packet);
   RunUntilIdle();
+}
+
+TEST_F(IsoStreamManagerTest, CreateCisConfiguration) {
+  const CigCisIdentifier kId(0x14, 0x04);
+  const hci_spec::ConnectionHandle kCisHandle = 0x123;
+
+  bool on_established_cb_called = false;
+  bool on_closed_cb_called = false;
+
+  IsoStream::WeakPtr stream = iso_stream_manager()->CreateCisConfiguration(
+      kId,
+      kCisHandle,
+      [&](pw::bluetooth::emboss::StatusCode status,
+          std::optional<WeakSelf<IsoStream>::WeakPtr> iso_weak_ptr,
+          const std::optional<CisEstablishedParameters>& params) {
+        on_established_cb_called = true;
+        EXPECT_EQ(status, pw::bluetooth::emboss::StatusCode::SUCCESS);
+        EXPECT_TRUE(iso_weak_ptr.has_value());
+        EXPECT_TRUE(params.has_value());
+      },
+      [&]() { on_closed_cb_called = true; });
+
+  ASSERT_TRUE(stream.is_alive());
+  EXPECT_EQ(stream->cis_handle(), kCisHandle);
+
+  DynamicByteBuffer le_cis_established_packet =
+      LECisEstablishedPacketWithDefaultValues(kCisHandle);
+  test_device()->SendCommandChannelPacket(le_cis_established_packet);
+  RunUntilIdle();
+
+  EXPECT_TRUE(on_established_cb_called);
+  EXPECT_FALSE(on_closed_cb_called);
+}
+
+TEST_F(IsoStreamManagerTest, AcceptCisFailsWhenNotPeripheral) {
+  // Create an IsoStreamManager without an ACL connection handle (Central role)
+  auto central_manager = IsoStreamManager::CreateCentral(
+      transport()->GetWeakPtr(), dispatcher(), lease_provider());
+
+  const CigCisIdentifier kId(0x14, 0x04);
+
+  // AcceptCis should fail immediately with kNotPeripheral
+  AcceptCisStatus status = central_manager->AcceptCis(
+      kId,
+      [](pw::bluetooth::emboss::StatusCode,
+         std::optional<WeakSelf<IsoStream>::WeakPtr>,
+         const std::optional<CisEstablishedParameters>&) {});
+
+  EXPECT_EQ(status, AcceptCisStatus::kNotPeripheral);
 }
 
 }  // namespace bt::iso

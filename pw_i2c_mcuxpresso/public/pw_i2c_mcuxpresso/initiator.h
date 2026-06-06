@@ -32,6 +32,22 @@ class McuxpressoInitiator final : public Initiator {
     uint32_t flexcomm_address;
     clock_name_t clock_name;
     uint32_t baud_rate_bps;
+
+    // Automatically restart the I2C interface when a transaction has timed
+    // out. This usually indicates the host interface has become stuck and
+    // will require a restart.
+    bool auto_restart_interface = false;
+
+    // Use hardware timeout registers for deadlines. This will cause I2C
+    // transactions to fail sooner, rather than spinning needlessly in
+    // busy-wait loops deep in the MCUxpresso code.
+    bool use_hardware_timeouts = false;
+
+    // If a read transfer reports arbitration loss but the full number of
+    // bytes were read out, treat the transfer as an `OkStatus` rather than
+    // `Aborted`. This is useful in situations where a misbehaving I2C client
+    // ACKs the last byte rather than NACKing.
+    bool treat_arb_loss_on_full_read_as_ok = false;
   };
 
   McuxpressoInitiator(const Config& config,
@@ -50,12 +66,25 @@ class McuxpressoInitiator final : public Initiator {
   void Enable() PW_LOCKS_EXCLUDED(mutex_);
   void Disable() PW_LOCKS_EXCLUDED(mutex_);
 
+  // Returns a pointer to the underlying MCUXpresso I2C peripheral base address
+  // structure. This can be used for direct interaction with the I2C hardware
+  // register.
+  I2C_Type* base() const { return base_; }
+
   ~McuxpressoInitiator() final;
 
  private:
+  void EnableLocked() PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void DisableLocked() PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void ResetLocked() PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   Status DoTransferFor(span<const Message> messages,
                        chrono::SystemClock::duration timeout) override
       PW_LOCKS_EXCLUDED(mutex_);
+
+  Status TransferSequenceUntilLocked(span<const Message> messages,
+                                     chrono::SystemClock::time_point deadline)
+      PW_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   // inclusive-language: disable
   Status InitiateNonBlockingTransferUntil(

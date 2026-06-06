@@ -14,11 +14,13 @@
 
 #include "vending_machine.h"
 
+#include "pw_async2/await.h"
+#include "pw_async2/try.h"
 #include "pw_log/log.h"
 
 namespace codelab {
 
-pw::async2::Poll<> VendingMachineTask::DoPend(pw::async2::Context&) {
+pw::async2::Poll<> VendingMachineTask::DoPend(pw::async2::Context& cx) {
   // Fill in your implementation here.
   return pw::async2::Ready();
 }

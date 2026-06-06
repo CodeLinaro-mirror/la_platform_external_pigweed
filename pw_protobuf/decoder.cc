@@ -49,13 +49,20 @@ Status Decoder::SkipField() {
 }
 
 uint32_t Decoder::FieldNumber() const {
-  uint64_t key;
-  varint::Decode(proto_, &key);
-  if (!FieldKey::IsValidKey(key)) {
+  Result<FieldKey> key = GetFieldKey();
+  if (!key.ok()) {
     return 0;
   }
+  return key.value().field_number();
+}
+
+Result<FieldKey> Decoder::GetFieldKey() const {
+  uint64_t key;
+  if (varint::Decode(proto_, &key) == 0 || !FieldKey::IsValidKey(key)) {
+    return Status::DataLoss();
+  }
   PW_DCHECK(key <= std::numeric_limits<uint32_t>::max());
-  return FieldKey(static_cast<uint32_t>(key)).field_number();
+  return FieldKey(static_cast<uint32_t>(key));
 }
 
 Status Decoder::ReadUint32(uint32_t* out) {
@@ -80,7 +87,7 @@ Status Decoder::ReadSint32(int32_t* out) {
   if (value > std::numeric_limits<int32_t>::max()) {
     return Status::OutOfRange();
   }
-  *out = static_cast<uint32_t>(value);
+  *out = static_cast<int32_t>(value);
   return OkStatus();
 }
 
@@ -154,7 +161,8 @@ Decoder::FieldSize Decoder::GetFieldSize() const {
       break;
   }
 
-  if (key_size + expected_value_size > proto_.size()) {
+  if (expected_value_size > proto_.size() ||
+      key_size > proto_.size() - expected_value_size) {
     return FieldSize::Invalid();
   }
 

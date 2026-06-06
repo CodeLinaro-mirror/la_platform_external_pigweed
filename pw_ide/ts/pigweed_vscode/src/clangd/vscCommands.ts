@@ -13,6 +13,7 @@
 // the License.
 
 import * as vscode from 'vscode';
+import { cpus } from 'os';
 import { ClangdActiveFilesCache } from './activeFilesCache';
 import { clangdPath as bazelClangdPath } from './bazel';
 import {
@@ -23,6 +24,7 @@ import {
   CDB_FILE_DIR,
   CDB_FILE_NAME,
 } from './paths';
+import { decodeBazelName } from '../bazelUtils';
 
 import { didChangeClangdConfig, didChangeTarget } from '../events';
 
@@ -43,6 +45,16 @@ import {
   saveProcessedMapping,
 } from './processedMapping';
 import { saveUnprocessedMapping } from './unprocessedMapping';
+
+export function getClangdArgs(targetDir: string, cores: number): string[] {
+  return [
+    `--compile-commands-dir=${targetDir}`,
+    '--query-driver=/*',
+    '--header-insertion=never',
+    '--background-index',
+    '-j=' + Math.max(1, Math.round(cores / 4)),
+  ];
+}
 
 export async function setTargetWithClangd(
   target: Target | undefined,
@@ -91,21 +103,17 @@ export async function setTargetWithClangd(
 
   const { update: updatePath } = stringSettingFor('path', 'clangd');
   const { update: updateArgs } = settingFor<string[]>('arguments', 'clangd');
+  const cores = cpus().length;
 
   // These updates all happen asynchronously, and we want to make sure they're
   // all done before we trigger a clangd restart.
   await Promise.all([
     updatePath(clangdPath),
-    updateArgs([
-      `--compile-commands-dir=${target.dir}`,
-      '--query-driver=**',
-      '--header-insertion=never',
-      '--background-index',
-    ]),
+    updateArgs(getClangdArgs(target.dir, cores)),
     settingsFileWriter(target.name),
   ]);
   // Restart the clangd server so it picks up the new setting.
-  vscode.commands.executeCommand('clangd.restart');
+  await restartClangd();
 }
 
 /** Show a checkmark next to the item if it's the current setting. */
@@ -118,14 +126,23 @@ export async function setCompileCommandsTarget(
 ): Promise<void> {
   const currentTarget = getTarget();
   const targets = await availableTargets();
-  const targetNameMap = Object.fromEntries(
-    targets.map((target) => [target.displayName, target]),
-  );
 
-  const targetEntries = targets.map((target) => ({
-    label: target.displayName,
-    iconPath: markIfActive(target === currentTarget),
-  }));
+  const targetEntries = targets.map((target) => {
+    const decodedName = decodeBazelName(target.name);
+    const label =
+      target.displayName !== target.name
+        ? `${target.displayName} (${decodedName})`
+        : decodedName;
+    return {
+      label,
+      target,
+      iconPath: markIfActive(target === currentTarget),
+    };
+  });
+
+  const targetNameMap = Object.fromEntries(
+    targetEntries.map((entry) => [entry.label, entry.target]),
+  );
 
   if (targetEntries.length === 0) {
     vscode.window
@@ -208,7 +225,7 @@ export async function disableInactiveFileCodeIntelligence(
   await settings.disableInactiveFileCodeIntelligence(true);
   didChangeClangdConfig.fire();
   await activeFilesCache.writeToSettings(settings.codeAnalysisTarget());
-  await vscode.commands.executeCommand('clangd.restart');
+  await restartClangd();
 }
 
 export async function enableInactiveFileCodeIntelligence(
@@ -218,5 +235,10 @@ export async function enableInactiveFileCodeIntelligence(
   await settings.disableInactiveFileCodeIntelligence(false);
   didChangeClangdConfig.fire();
   await activeFilesCache.writeToSettings();
+  await restartClangd();
+}
+
+export async function restartClangd(): Promise<void> {
+  logger.warn(`Restarting clangd.`);
   await vscode.commands.executeCommand('clangd.restart');
 }

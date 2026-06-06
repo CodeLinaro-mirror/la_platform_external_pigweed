@@ -23,6 +23,7 @@ rust_library(
     srcs = [
         "time.rs",
     ],
+    edition = "2024",
     rustc_flags = KERNEL_TEST_RUSTC_FLAGS,
     tags = ["kernel"],
     deps = [
@@ -33,9 +34,6 @@ rust_library(
 rust_doc_test(
     name = "time_doc_test",
     crate = ":time",
-    tags = [
-        "kernel",
-        "kernel_doc_test",
-    ],
+    tags = ["kernel"],
     target_compatible_with = incompatible_with_mcu(),
 )

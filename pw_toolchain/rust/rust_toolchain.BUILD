@@ -13,6 +13,7 @@
 # the License.
 
 load("@pigweed//pw_toolchain/rust:no_stdlibs.bzl", "build_with_core_only", "build_with_no_stdlibs")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_stdlib_filegroup")
 
 exports_files(glob(["**"]))
@@ -39,6 +40,47 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+cargo_build_script(
+    name = "compiler_builtins_build_script",
+    srcs = glob(["lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/*.rs"]) + [
+        "lib/rustlib/src/rust/library/compiler-builtins/libm/configure.rs",
+    ],
+    crate_features = [
+        "unmangled-names",
+    ],
+    crate_root = "lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/build.rs",
+    data = glob([
+        "lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/**/*",
+    ]),
+    edition = "2024",
+)
+
+rust_library(
+    name = "compiler_builtins",
+    srcs = glob([
+        "lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/**/*.rs",
+        "lib/rustlib/src/rust/library/compiler-builtins/libm/src/**/*.rs",
+    ]),
+    compile_data = glob(
+        [
+            "lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/**/*.md",
+            "lib/rustlib/src/rust/library/compiler-builtins/libm/src/**/*.md",
+        ],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "compiler-builtins",
+        "mem",
+        "no-f16-f128",
+        "unmangled-names",
+    ],
+    crate_root = "lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/lib.rs",
+    edition = "2024",
+    deps = [
+        ":compiler_builtins_build_script",
+    ],
+)
+
 rust_library(
     name = "libcore",
     srcs = glob([
@@ -46,13 +88,17 @@ rust_library(
         "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/**/*.rs",
         "lib/rustlib/src/rust/library/portable-simd/crates/core_simd/src/**/*.rs",
     ]),
-    compile_data = glob([
-        "lib/rustlib/src/rust/library/core/src/**/*.md",
-        "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/**/*.md",
-        "lib/rustlib/src/rust/library/portable-simd/crates/core_simd/src/**/*.md",
-    ]),
+    compile_data = glob(
+        [
+            "lib/rustlib/src/rust/library/core/src/**/*.md",
+            "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/**/*.md",
+            "lib/rustlib/src/rust/library/portable-simd/crates/core_simd/src/**/*.md",
+        ],
+        allow_empty = True,
+    ),
     crate_features = ["stdsimd"],
     crate_name = "core",
+    edition = "2024",
     rustc_flags = [
         "--cap-lints=allow",
     ],
@@ -76,7 +122,7 @@ build_with_core_only(
     name = "rust_libs_compiler_builtin_files",
     visibility = ["//visibility:public"],
     deps = [
-        "@rust_crates//:compiler_builtins",
+        ":compiler_builtins",
     ],
 )
 
@@ -91,6 +137,54 @@ rust_stdlib_filegroup(
 rust_stdlib_filegroup(
     name = "rust_libs_core",
     srcs = [
+        ":rust_libs_compiler_builtin_files",
+        ":rust_libs_core_files",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "liballoc",
+    srcs = glob([
+        "lib/rustlib/src/rust/library/alloc/src/**/*.rs",
+    ]),
+    compile_data = glob(
+        ["lib/rustlib/src/rust/library/alloc/src/**/*.md"],
+        allow_empty = True,
+    ),
+    crate_name = "alloc",
+    edition = "2024",
+    rustc_flags = [
+        "--cap-lints=allow",
+    ],
+    deps = [
+        ":compiler_builtins",
+        ":libcore",
+    ],
+)
+
+build_with_core_only(
+    name = "rust_libs_alloc_files",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":liballoc",
+    ],
+)
+
+rust_stdlib_filegroup(
+    name = "rust_libs_core_alloc",
+    srcs = [
+        ":rust_libs_alloc_files",
+        ":rust_libs_compiler_builtin_files",
+        ":rust_libs_core_files",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_stdlib_filegroup(
+    name = "rust_libs_core_alloc_std",
+    srcs = [
+        ":rust_libs_alloc_files",
         ":rust_libs_compiler_builtin_files",
         ":rust_libs_core_files",
     ],

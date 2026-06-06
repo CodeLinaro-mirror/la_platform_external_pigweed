@@ -17,6 +17,7 @@
 
 #include <memory>
 
+#include "pw_async/dispatcher.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/constants.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/advertising_handle_map.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/local_address_delegate.h"
@@ -32,25 +33,30 @@ class Transport;
 
 class AdvertisingIntervalRange final {
  public:
-  // Constructs an advertising interval range, capping the values based on the
-  // allowed range (Vol 2, Part E, 7.8.5).
-  constexpr AdvertisingIntervalRange(uint16_t min, uint16_t max)
-      : min_(std::max(min, hci_spec::kLEAdvertisingIntervalMin)),
-        max_(std::min(max, hci_spec::kLEAdvertisingIntervalMax)) {
-    PW_ASSERT(min < max);
+  // Constructs an advertising interval range. When sending an HCI command to
+  // the Controller, legacy advertising uses a two byte interval (0x0020,
+  // 0x4000) and extended advertising uses a three byte interval (0x000020,
+  // 0xffffff). AdvertisingIntervalRange is used in both legacy and extended
+  // advertising and therefore uses uint32_t instead of uint16_t for its
+  // interval ranges. Validation that the interval is within range occurs
+  // elsewhere (i.e. LowEnergyAdvertisingManager).
+  constexpr AdvertisingIntervalRange(uint32_t min, uint32_t max)
+      : min_(min), max_(max) {
+    PW_ASSERT(min <= max);
   }
 
-  uint16_t min() const { return min_; }
-  uint16_t max() const { return max_; }
+  uint32_t min() const { return min_; }
+  uint32_t max() const { return max_; }
 
  private:
-  uint16_t min_;
-  uint16_t max_;
+  uint32_t min_;
+  uint32_t max_;
 };
 
 class LowEnergyAdvertiser : public LocalAddressClient {
  public:
   explicit LowEnergyAdvertiser(hci::Transport::WeakPtr hci,
+                               pw::async::Dispatcher& dispatcher,
                                uint16_t max_advertising_data_length);
   ~LowEnergyAdvertiser() override = default;
 
@@ -115,19 +121,23 @@ class LowEnergyAdvertiser : public LocalAddressClient {
                        AdvFlags init_flags,
                        bool init_extended_pdu,
                        bool init_anonymous,
-                       bool init_include_tx_power_level)
+                       bool init_include_tx_power_level,
+                       int8_t init_max_tx_power =
+                           hci_spec::kLEExtendedAdvertisingTxPowerNoPreference)
         : interval(init_interval),
           flags(init_flags),
           extended_pdu(init_extended_pdu),
           include_tx_power_level(init_include_tx_power_level),
+          max_tx_power(init_max_tx_power),
           anonymous(init_anonymous) {}
 
     AdvertisingIntervalRange interval;
     AdvFlags flags;
     bool extended_pdu;
     bool include_tx_power_level;
+    int8_t max_tx_power;
 
-    // TODO(b/42157563): anonymous advertising is currently not // supported
+    // TODO(b/42157563): anonymous advertising is currently not supported
     bool anonymous;
   };
 
@@ -181,14 +191,16 @@ class LowEnergyAdvertiser : public LocalAddressClient {
 
   // Stops advertisement on all currently advertising addresses. Idempotent and
   // asynchronous.
-  virtual void StopAdvertising(
-      fit::function<void(Result<>)> result_cb = nullptr) = 0;
+  virtual void StopAdvertising(fit::function<void(Result<>)> result_cb) = 0;
+  void StopAdvertising() { StopAdvertising(nullptr); }
 
   // Stops the advertisement identified by |handle|. Idempotent and
   // asynchronous.
-  virtual void StopAdvertising(
-      hci::AdvertisementId advertisement_id,
-      fit::function<void(Result<>)> result_cb = nullptr) = 0;
+  virtual void StopAdvertising(hci::AdvertisementId advertisement_id,
+                               fit::function<void(Result<>)> result_cb) = 0;
+  void StopAdvertising(hci::AdvertisementId advertisement_id) {
+    StopAdvertising(advertisement_id, nullptr);
+  }
 
   // Callback for an incoming LE connection. This function should be called in
   // reaction to any connection that was not initiated locally. This object will
@@ -213,6 +225,8 @@ class LowEnergyAdvertiser : public LocalAddressClient {
 
   // Returns the maximum number of advertisements that can be supported
   virtual size_t MaxAdvertisements() const = 0;
+
+  virtual bool IsExtendedAdvertiser() const { return false; }
 
   virtual void AttachInspect(inspect::Node& /*parent*/) {}
 
@@ -241,6 +255,7 @@ class LowEnergyAdvertiser : public LocalAddressClient {
   virtual std::optional<SetAdvertisingParams> BuildSetAdvertisingParams(
       const DeviceAddress& address,
       const AdvertisingEventProperties& properties,
+      const AdvertisingOptions& options,
       pw::bluetooth::emboss::LEOwnAddressType own_address_type,
       const AdvertisingIntervalRange& interval) = 0;
 
@@ -365,6 +380,7 @@ class LowEnergyAdvertiser : public LocalAddressClient {
   bool EnqueueStopAdvertisingCommands(hci::AdvertisementId advertisement_id);
 
   hci::Transport::WeakPtr hci_;
+  pw::async::Dispatcher& dispatcher_;
   std::unique_ptr<SequentialCommandRunner> hci_cmd_runner_;
   StagedParameters staged_parameters_;
 

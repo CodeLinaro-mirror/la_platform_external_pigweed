@@ -406,7 +406,7 @@ class DetokenizeWithCollisions(unittest.TestCase):
 
     def test_collision_no_args_favors_most_recently_present(self) -> None:
         no_args = self.detok.detokenize(b'\xad\xba\0\0')
-        self.assertFalse(no_args.ok())
+        self.assertTrue(no_args.ok())
         self.assertEqual(len(no_args.successes), 2)
         self.assertEqual(len(no_args.failures), 5)
         self.assertEqual(len(no_args.matches()), 7)
@@ -420,8 +420,7 @@ class DetokenizeWithCollisions(unittest.TestCase):
         self,
     ) -> None:
         multiple_correct = self.detok.detokenize(b'\xad\xba\0\0\x7a')
-        self.assertFalse(multiple_correct.ok())
-        self.assertIn('ERROR', repr(multiple_correct))
+        self.assertTrue(multiple_correct.ok())
         self.assertEqual(len(multiple_correct.successes), 2)
         self.assertEqual(len(multiple_correct.failures), 5)
         self.assertEqual(len(multiple_correct.matches()), 7)
@@ -558,11 +557,14 @@ class AutoUpdatingDetokenizerTest(unittest.TestCase):
         mock_getmtime.side_effect = move_back_time_if_file_exists
 
         with tempfile.TemporaryDirectory() as dbdir:
-            with tempfile.NamedTemporaryFile(
-                'wb', delete=False, suffix='.pw_tokenizer.csv', dir=dbdir
-            ) as matching_suffix_file, tempfile.NamedTemporaryFile(
-                'wb', delete=False, suffix='.not.right', dir=dbdir
-            ) as mismatched_suffix_file:
+            with (
+                tempfile.NamedTemporaryFile(
+                    'wb', delete=False, suffix='.pw_tokenizer.csv', dir=dbdir
+                ) as matching_suffix_file,
+                tempfile.NamedTemporaryFile(
+                    'wb', delete=False, suffix='.not.right', dir=dbdir
+                ) as mismatched_suffix_file,
+            ):
                 try:
                     matching_suffix_file.close()
                     mismatched_suffix_file.close()
@@ -670,6 +672,89 @@ class AutoUpdatingDetokenizerTest(unittest.TestCase):
                 min_poll_period_s=0,
                 pool=InlinePoolExecutor(),
             )
+
+    def test_extra_databases(self, mock_getmtime) -> None:
+        """Tests that extra_databases are merged and survive reloads."""
+        db = database.load_token_database(
+            io.BytesIO(ELF_WITH_TOKENIZER_SECTIONS)
+        )
+        extra_token = 0x1234
+        extra_db = tokens.Database(
+            [tokens.TokenizedStringEntry(extra_token, 'extra token')]
+        )
+
+        the_time = [100]
+        mock_getmtime.side_effect = lambda _: the_time[0]
+
+        with tempfile.NamedTemporaryFile('wb', delete=False) as file:
+            try:
+                tokens.write_binary(db, file.file)  # type: ignore[arg-type]
+                file.close()
+
+                pool = InlinePoolExecutor()
+                detok = detokenize.AutoUpdatingDetokenizer(
+                    file.name,
+                    min_poll_period_s=0,
+                    pool=pool,
+                    extra_databases=[extra_db],
+                )
+
+                # Both the file tokens and the extra token should be present.
+                self.assertTrue(detok.detokenize(JELLO_WORLD_TOKEN).ok())
+                self.assertTrue(
+                    detok.detokenize(struct.pack('<I', extra_token)).ok()
+                )
+                self.assertEqual(
+                    str(detok.detokenize(struct.pack('<I', extra_token))),
+                    'extra token',
+                )
+
+                # Update the file and trigger a reload.
+                the_time[0] += 1
+                with open(file.name, 'wb') as fd:
+                    # Write an empty database to the file.
+                    tokens.write_binary(tokens.Database(), fd)
+
+                # The file token should be gone, but the extra token should
+                # remain.
+                self.assertFalse(detok.detokenize(JELLO_WORLD_TOKEN).ok())
+                self.assertTrue(
+                    detok.detokenize(struct.pack('<I', extra_token)).ok()
+                )
+                self.assertEqual(
+                    str(detok.detokenize(struct.pack('<I', extra_token))),
+                    'extra token',
+                )
+
+            finally:
+                os.unlink(file.name)
+
+    def test_extra_databases_multiple_and_iterable(self, mock_getmtime) -> None:
+        """Tests that multiple extra_databases and iterables are supported."""
+        db1 = tokens.Database([tokens.TokenizedStringEntry(0x1, 'token 1')])
+        db2 = tokens.Database([tokens.TokenizedStringEntry(0x2, 'token 2')])
+
+        mock_getmtime.return_value = 100
+
+        # Test with a generator of multiple databases
+        def db_gen():
+            yield db1
+            yield db2
+
+        detok = detokenize.AutoUpdatingDetokenizer(
+            extra_databases=db_gen(),
+            min_poll_period_s=0,
+            pool=InlinePoolExecutor(),
+        )
+
+        self.assertTrue(detok.detokenize(struct.pack('<I', 0x1)).ok())
+        self.assertEqual(
+            str(detok.detokenize(struct.pack('<I', 0x1))), 'token 1'
+        )
+        self.assertTrue(detok.detokenize(struct.pack('<I', 0x2)).ok())
+        self.assertEqual(
+            str(detok.detokenize(struct.pack('<I', 0x2))), 'token 2'
+        )
 
 
 def _next_char(message: bytes) -> bytes:
@@ -1102,7 +1187,13 @@ class DetokenizeNestedDomains(unittest.TestCase):
         )
         self.assertEqual(
             str(detok.detokenize(b'\x02\0\0\0\x09$AQAAAA==')),  # token for 1
+            'This is a $AQAAAA==',
+            'Nested decoding fails no domain was specified, but token is in D1',
+        )
+        self.assertEqual(
+            str(detok.detokenize(b'\x02\0\0\0\x0D${D1}AQAAAA==')),
             'This is a nested base64 argument',
+            'Succeeds when domain is specified',
         )
 
     def test_nested_hashed_arg_with_domain_whitespace(self) -> None:
@@ -1193,6 +1284,37 @@ class DetokenizeNestedDomains(unittest.TestCase):
             str(detok.detokenize(b'\x02\0\0\0\x14')),  # token for 2
             'This is a double-nested token :)',
         )
+
+    def test_nested_token_unresolved_collisions_do_not_decode(self) -> None:
+        detok = detokenize.Detokenizer(
+            tokens.Database(
+                [
+                    tokens.TokenizedStringEntry(0, 'This is a message', ''),
+                    tokens.TokenizedStringEntry(0, 'Uh oh, collision!', ''),
+                    tokens.TokenizedStringEntry(1, 'There are two', ''),
+                    tokens.TokenizedStringEntry(1, 'But this has %d', ''),
+                ]
+            )
+        )
+
+        self.assertFalse(detok.detokenize(b'\x00\0\0\0').ok())
+        self.assertTrue(detok.detokenize(b'\x01\0\0\0').ok())
+
+        self.assertEqual(
+            detok.detokenize_text('$AAAAAA=='),
+            '$AAAAAA==',
+            'Should not decode due to a collision',
+        )
+        self.assertEqual(
+            detok.detokenize_text('$AQAAAA=='),
+            'There are two',
+            'Collision resolves, should decode',
+        )
+
+        # Collision resolution logic doesn't apply for base 10/16 nested
+        # messages since they can't have arguments.
+        self.assertEqual(detok.detokenize_text('$#00000000'), '$#00000000')
+        self.assertEqual(detok.detokenize_text('$#00000001'), '$#00000001')
 
 
 if __name__ == '__main__':

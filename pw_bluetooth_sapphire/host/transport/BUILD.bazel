@@ -14,6 +14,7 @@
 
 load("@pigweed//pw_unit_test:pw_cc_test.bzl", "pw_cc_test")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -56,7 +57,10 @@ cc_library(
     features = ["-conversion_warnings"],
     strip_include_prefix = "public",
     tags = ["noclangtidy"],
+    target_compatible_with = incompatible_with_mcu(unless_platform_has = "//pw_function:dynamic_allocation_enabled"),
     deps = [
+        "//pw_allocator",
+        "//pw_allocator:libc_allocator",
         "//pw_async:dispatcher",
         "//pw_async:task",
         "//pw_bluetooth",
@@ -64,6 +68,11 @@ cc_library(
         "//pw_bluetooth_sapphire:lease",
         "//pw_bluetooth_sapphire/host/common",
         "//pw_bluetooth_sapphire/host/hci-spec",
+        "//pw_bytes",
+        "//pw_multibuf/v2:multibuf",
+        "//pw_result",
+        "//pw_status",
+        "//pw_string",
         "//third_party/fuchsia:fit",
     ],
 )
@@ -101,14 +110,20 @@ pw_cc_test(
         "slab_allocators_test.cc",
         "transport_test.cc",
     ],
+    copts = [
+        # TODO: https://pwbug.dev/464024322 - Fix warnings.
+        "-Wno-shadow",
+    ],
     features = ["-conversion_warnings"],
     test_main = "//pw_bluetooth_sapphire/host/testing:gtest_main",
     deps = [
         ":testing",
         ":transport",
+        "//pw_allocator:testing",
         "//pw_bluetooth:emboss_hci_test",
         "//pw_bluetooth_sapphire/host/testing",
         "//pw_bluetooth_sapphire/host/testing:mock_controller",
         "//pw_bluetooth_sapphire/host/testing:test_helpers",
+        "//pw_multibuf/v2:multibuf",
     ],
 )

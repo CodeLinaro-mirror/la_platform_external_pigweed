@@ -23,11 +23,14 @@
 #include "pw_bluetooth_sapphire/internal/host/gatt/fake_layer.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/constants.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/util.h"
+#include "pw_bluetooth_sapphire/internal/host/iso/iso_common.h"
 #include "pw_bluetooth_sapphire/internal/host/l2cap/fake_l2cap.h"
 #include "pw_bluetooth_sapphire/internal/host/testing/controller_test.h"
 #include "pw_bluetooth_sapphire/internal/host/testing/fake_controller.h"
 #include "pw_bluetooth_sapphire/internal/host/testing/fake_peer.h"
 #include "pw_bluetooth_sapphire/internal/host/testing/inspect.h"
+#include "pw_bluetooth_sapphire/internal/host/testing/test_packets.h"
+#include "pw_result/expected.h"
 
 namespace bt::gap {
 namespace {
@@ -573,6 +576,7 @@ TEST_F(AdapterTest, LeAutoConnect) {
       BondingData{.identifier = kPeerId,
                   .address = kTestAddr,
                   .name = std::nullopt,
+                  .device_class = {},
                   .le_pairing_data = pdata,
                   .bredr_link_key = std::nullopt,
                   .bredr_services = {}});
@@ -583,6 +587,119 @@ TEST_F(AdapterTest, LeAutoConnect) {
   RunFor(kTestScanPeriod);
 
   // The peer should have been auto-connected.
+  ASSERT_TRUE(conn);
+  EXPECT_EQ(kPeerId, conn->peer_identifier());
+}
+
+TEST_F(AdapterTest, LeAutoConnectIgnoredWhenAlreadyConnected) {
+  constexpr pw::chrono::SystemClock::duration kTestScanPeriod =
+      std::chrono::seconds(10);
+  constexpr PeerId kPeerId(1234);
+
+  FakeController::Settings settings;
+  settings.ApplyLEOnlyDefaults();
+  test_device()->set_settings(settings);
+
+  InitializeAdapter([](bool) {});
+  adapter()->le()->set_scan_period_for_testing(kTestScanPeriod);
+
+  auto fake_peer =
+      std::make_unique<FakePeer>(kTestAddr, dispatcher(), true, false);
+  fake_peer->set_directed_advertising_enabled(true);
+  test_device()->AddPeer(std::move(fake_peer));
+
+  std::unique_ptr<bt::gap::LowEnergyConnectionHandle> conn;
+  adapter()->set_auto_connect_callback(
+      [&](auto conn_ref) { conn = std::move(conn_ref); });
+
+  std::unique_ptr<LowEnergyDiscoverySession> session;
+  adapter()->le()->StartDiscovery(
+      /*active=*/false, {}, [&session](auto cb_session) {
+        session = std::move(cb_session);
+      });
+  RunUntilIdle();
+  EXPECT_FALSE(conn);
+  EXPECT_EQ(0u, adapter()->peer_cache()->count());
+
+  sm::PairingData pdata;
+  pdata.peer_ltk = sm::LTK();
+  pdata.local_ltk = sm::LTK();
+  adapter()->peer_cache()->AddBondedPeer(
+      BondingData{.identifier = kPeerId,
+                  .address = kTestAddr,
+                  .name = std::nullopt,
+                  .device_class = {},
+                  .le_pairing_data = pdata,
+                  .bredr_link_key = std::nullopt,
+                  .bredr_services = {}});
+  EXPECT_EQ(1u, adapter()->peer_cache()->count());
+
+  auto* peer = adapter()->peer_cache()->FindById(kPeerId);
+  ASSERT_TRUE(peer);
+
+  // Emulate an existing connection on the peer.
+  auto conn_token = peer->MutLe().RegisterConnection();
+
+  RunFor(kTestScanPeriod);
+
+  // The peer should NOT have been auto-connected because it is already
+  // connected.
+  EXPECT_FALSE(conn);
+}
+
+TEST_F(AdapterTest, LeAutoConnectProceedsWhenConnectedOnlyOverBrEdr) {
+  constexpr pw::chrono::SystemClock::duration kTestScanPeriod =
+      std::chrono::seconds(10);
+  constexpr PeerId kPeerId(1234);
+
+  FakeController::Settings settings;
+  settings.ApplyLEOnlyDefaults();
+  test_device()->set_settings(settings);
+
+  InitializeAdapter([](bool) {});
+  adapter()->le()->set_scan_period_for_testing(kTestScanPeriod);
+
+  auto fake_peer =
+      std::make_unique<FakePeer>(kTestAddr, dispatcher(), true, false);
+  fake_peer->set_directed_advertising_enabled(true);
+  test_device()->AddPeer(std::move(fake_peer));
+
+  std::unique_ptr<bt::gap::LowEnergyConnectionHandle> conn;
+  adapter()->set_auto_connect_callback(
+      [&](auto conn_ref) { conn = std::move(conn_ref); });
+
+  std::unique_ptr<LowEnergyDiscoverySession> session;
+  adapter()->le()->StartDiscovery(
+      /*active=*/false, {}, [&session](auto cb_session) {
+        session = std::move(cb_session);
+      });
+  RunUntilIdle();
+  EXPECT_FALSE(conn);
+  EXPECT_EQ(0u, adapter()->peer_cache()->count());
+
+  sm::PairingData pdata;
+  pdata.peer_ltk = sm::LTK();
+  pdata.local_ltk = sm::LTK();
+  adapter()->peer_cache()->AddBondedPeer(
+      BondingData{.identifier = kPeerId,
+                  .address = kTestAddr,
+                  .name = std::nullopt,
+                  .device_class = {},
+                  .le_pairing_data = pdata,
+                  .bredr_link_key = std::nullopt,
+                  .bredr_services = {}});
+  EXPECT_EQ(1u, adapter()->peer_cache()->count());
+
+  auto* peer = adapter()->peer_cache()->FindById(kPeerId);
+  ASSERT_TRUE(peer);
+
+  // Emulate an existing connection over BR/EDR.
+  auto conn_token = peer->MutBrEdr().RegisterConnection();
+
+  RunFor(kTestScanPeriod);
+
+  // The peer should have been auto-connected over LE because it is only
+  // connected over BR/EDR.
   ASSERT_TRUE(conn);
   EXPECT_EQ(kPeerId, conn->peer_identifier());
 }
@@ -627,6 +744,7 @@ TEST_F(AdapterTest, LeSkipAutoConnectBehavior) {
       BondingData{.identifier = kPeerId,
                   .address = kTestAddr,
                   .name = std::nullopt,
+                  .device_class = {},
                   .le_pairing_data = pdata,
                   .bredr_link_key = std::nullopt,
                   .bredr_services = {}});
@@ -1314,6 +1432,103 @@ TEST_F(AdapterTest,
   conn_result.reset();
 }
 
+TEST_F(AdapterTest, CreateAdvertiserExtendedAdvertisingSupported) {
+  FakeController::Settings settings;
+  settings.ApplyExtendedLEConfig();
+  test_device()->set_settings(settings);
+  InitializeAdapter([](bool) {});
+
+  adapter()->le()->StartAdvertising(AdvertisingData(),
+                                    AdvertisingData(),
+                                    AdvertisingInterval::FAST1,
+                                    /*extended_pdu=*/false,
+                                    /*anonymous=*/false,
+                                    /*include_tx_power_level=*/false,
+                                    /*connectable=*/std::nullopt,
+                                    /*address_type=*/std::nullopt,
+                                    [&](AdvertisementInstance, auto status) {
+                                      ASSERT_EQ(fit::ok(), status);
+                                    });
+  RunUntilIdle();
+  EXPECT_EQ(bt::testing::FakeController::ExtendedOperationType::kExtended,
+            test_device()->advertising_procedure());
+}
+
+TEST_F(AdapterTest,
+       CreateAdvertiserVendorAdvertisingSupportedExtendedSupported) {
+  TearDown();
+  SetUp(FeaturesBits::kAndroidVendorExtensions);
+
+  FakeController::Settings settings;
+  settings.ApplyExtendedLEConfig();
+  test_device()->set_settings(settings);
+  InitializeAdapter([](bool) {});
+
+  adapter()->le()->StartAdvertising(AdvertisingData(),
+                                    AdvertisingData(),
+                                    AdvertisingInterval::FAST1,
+                                    /*extended_pdu=*/false,
+                                    /*anonymous=*/false,
+                                    /*include_tx_power_level=*/false,
+                                    /*connectable=*/std::nullopt,
+                                    /*address_type=*/std::nullopt,
+                                    [&](AdvertisementInstance, auto status) {
+                                      ASSERT_EQ(fit::ok(), status);
+                                    });
+  RunUntilIdle();
+  EXPECT_EQ(bt::testing::FakeController::ExtendedOperationType::kExtended,
+            test_device()->advertising_procedure());
+}
+
+TEST_F(AdapterTest,
+       CreateAdvertiserVendorAdvertisingSupportedExtendedUnsupported) {
+  TearDown();
+  SetUp(FeaturesBits::kAndroidVendorExtensions);
+
+  FakeController::Settings settings;
+  settings.ApplyLegacyLEConfig();
+  settings.ApplyAndroidVendorExtensionDefaults();
+  test_device()->set_settings(settings);
+  InitializeAdapter([](bool) {});
+
+  adapter()->le()->StartAdvertising(AdvertisingData(),
+                                    AdvertisingData(),
+                                    AdvertisingInterval::FAST1,
+                                    /*extended_pdu=*/false,
+                                    /*anonymous=*/false,
+                                    /*include_tx_power_level=*/false,
+                                    /*connectable=*/std::nullopt,
+                                    /*address_type=*/std::nullopt,
+                                    [&](AdvertisementInstance, auto status) {
+                                      ASSERT_EQ(fit::ok(), status);
+                                    });
+  RunUntilIdle();
+  EXPECT_EQ(bt::testing::FakeController::ExtendedOperationType::kVendor,
+            test_device()->advertising_procedure());
+}
+
+TEST_F(AdapterTest, CreateAdvertiserLegacyAdvertisingSupported) {
+  FakeController::Settings settings;
+  settings.ApplyLegacyLEConfig();
+  test_device()->set_settings(settings);
+  InitializeAdapter([](bool) {});
+
+  adapter()->le()->StartAdvertising(AdvertisingData(),
+                                    AdvertisingData(),
+                                    AdvertisingInterval::FAST1,
+                                    /*extended_pdu=*/false,
+                                    /*anonymous=*/false,
+                                    /*include_tx_power_level=*/false,
+                                    /*connectable=*/std::nullopt,
+                                    /*address_type=*/std::nullopt,
+                                    [&](AdvertisementInstance, auto status) {
+                                      ASSERT_EQ(fit::ok(), status);
+                                    });
+  RunUntilIdle();
+  EXPECT_EQ(bt::testing::FakeController::ExtendedOperationType::kLegacy,
+            test_device()->advertising_procedure());
+}
+
 // Tests where the constructor must run in the test, rather than Setup.
 
 class AdapterConstructorTest : public TestingBase {
@@ -1807,6 +2022,257 @@ TEST_F(AdapterTest, RemotePublicKeyValidationNotSupported) {
   EXPECT_TRUE(EnsureInitialized());
   EXPECT_FALSE(
       adapter()->state().IsControllerRemotePublicKeyValidationSupported());
+}
+
+struct PeriodicAdvertisingSyncDelegate
+    : public Adapter::LowEnergy::PeriodicAdvertisingSyncDelegate {
+ public:
+  void OnSyncEstablished(
+      hci::SyncId, PeriodicAdvertisingSyncManager::SyncParameters) override {}
+  void OnSyncLost(hci::SyncId, hci::Error) override {}
+  void OnAdvertisingReport(hci::SyncId,
+                           const PeriodicAdvertisingReport&) override {}
+  void OnBigInfoReport(
+      hci::SyncId, const hci_spec::BroadcastIsochronousGroupInfo&) override {}
+};
+
+TEST_F(AdapterTest, PeriodicAdvertisingSynchronizationSupported) {
+  FakeController::Settings settings;
+  settings.ApplyDualModeDefaults();
+  settings.le_features |= static_cast<uint64_t>(
+      hci_spec::LESupportedFeature::kSynchronizedReceiver);
+  test_device()->set_settings(settings);
+  EXPECT_TRUE(EnsureInitialized());
+  EXPECT_TRUE(adapter()->state().low_energy_state.IsFeatureSupported(
+      hci_spec::LESupportedFeature::kSynchronizedReceiver));
+
+  Peer* le_peer =
+      adapter()->peer_cache()->NewPeer(kTestAddr, /*connectable=*/true);
+  uint8_t adv_sid = 8;
+  Adapter::LowEnergy::SyncOptions options{.filter_duplicates = true};
+  PeriodicAdvertisingSyncDelegate delegate;
+
+  hci::Result<PeriodicAdvertisingSyncHandle> result =
+      adapter()->le()->SyncToPeriodicAdvertisement(
+          le_peer->identifier(), adv_sid, options, delegate);
+  EXPECT_TRUE(result.is_ok());
+}
+
+TEST_F(AdapterTest, PeriodicAdvertisingSynchronizationNotSupported) {
+  FakeController::Settings settings;
+  settings.ApplyDualModeDefaults();
+  settings.le_features &= ~static_cast<uint64_t>(
+      hci_spec::LESupportedFeature::kSynchronizedReceiver);
+  test_device()->set_settings(settings);
+  EXPECT_TRUE(EnsureInitialized());
+  EXPECT_FALSE(adapter()->state().low_energy_state.IsFeatureSupported(
+      hci_spec::LESupportedFeature::kSynchronizedReceiver));
+
+  Peer* le_peer =
+      adapter()->peer_cache()->NewPeer(kTestAddr, /*connectable=*/true);
+  uint8_t adv_sid = 8;
+  Adapter::LowEnergy::SyncOptions options{.filter_duplicates = true};
+  PeriodicAdvertisingSyncDelegate delegate;
+
+  hci::Result<PeriodicAdvertisingSyncHandle> result =
+      adapter()->le()->SyncToPeriodicAdvertisement(
+          le_peer->identifier(), adv_sid, options, delegate);
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(result.error_value(), Error(HostError::kNotSupported));
+}
+
+TEST_F(AdapterTest,
+       TransferSyncWhenPeriodicAdvertisingSynchronizationSupported) {
+  FakeController::Settings settings;
+  settings.ApplyExtendedLEConfig();
+  settings.le_features |= static_cast<uint64_t>(
+      hci_spec::LESupportedFeature::kSynchronizedReceiver);
+  test_device()->set_settings(settings);
+  EXPECT_TRUE(EnsureInitialized());
+  EXPECT_TRUE(adapter()->state().low_energy_state.IsFeatureSupported(
+      hci_spec::LESupportedFeature::kSynchronizedReceiver));
+
+  auto fake_peer_0 = std::make_unique<FakePeer>(kTestAddr, dispatcher());
+  const uint8_t kAdvSid = 8;
+  fake_peer_0->AddPeriodicAdvertisement(
+      kAdvSid, DynamicByteBuffer(StaticByteBuffer(0x02, 0x01, 0x03)));
+  test_device()->AddPeer(std::move(fake_peer_0));
+  Peer* peer_0 =
+      adapter()->peer_cache()->NewPeer(kTestAddr, /*connectable=*/true);
+
+  auto fake_peer_1 = std::make_unique<FakePeer>(kTestAddr2, dispatcher());
+  FakePeer* fake_peer_1_ptr = fake_peer_1.get();
+  test_device()->AddPeer(std::move(fake_peer_1));
+  Peer* peer_1 =
+      adapter()->peer_cache()->NewPeer(kTestAddr2, /*connectable=*/true);
+
+  Adapter::LowEnergy::SyncOptions options{.filter_duplicates = true};
+  PeriodicAdvertisingSyncDelegate delegate;
+
+  // 1. Sync to peer 0's periodic advertisement
+  hci::Result<PeriodicAdvertisingSyncHandle> sync_handle_result =
+      adapter()->le()->SyncToPeriodicAdvertisement(
+          peer_0->identifier(), kAdvSid, options, delegate);
+  ASSERT_TRUE(sync_handle_result.is_ok());
+
+  std::unique_ptr<bt::gap::LowEnergyConnectionHandle> conn_ref;
+  auto connect_cb = [&conn_ref](auto result) {
+    ASSERT_EQ(fit::ok(), result);
+    conn_ref = std::move(result).value();
+  };
+
+  // 2. Connect to peer 1
+  adapter()->le()->Connect(
+      peer_1->identifier(), connect_cb, LowEnergyConnectionOptions());
+  RunUntilIdle();
+  ASSERT_TRUE(conn_ref);
+
+  // 3. Transfer sync to peer 1
+  std::optional<hci::Result<>> transfer_result;
+  auto callback = [&transfer_result](hci::Result<> result) {
+    transfer_result = result;
+  };
+  const uint16_t kServiceData = 0x0908;
+  conn_ref->TransferPeriodicAdvertisingSync(
+      sync_handle_result->id(), kServiceData, std::move(callback));
+  RunUntilIdle();
+  ASSERT_TRUE(transfer_result.has_value());
+  EXPECT_TRUE(transfer_result->is_ok());
+  std::optional<FakePeer::PeriodicAdvertisingSyncTransfer> transfer =
+      fake_peer_1_ptr->FindPeriodicAdvertisingSyncTransfer(kTestAddr, kAdvSid);
+  ASSERT_TRUE(transfer.has_value());
+  EXPECT_EQ(transfer->service_data, kServiceData);
+}
+
+TEST_F(AdapterTest,
+       TransferSyncWhenPeriodicAdvertisingSynchronizationNotSupported) {
+  FakeController::Settings settings;
+  settings.ApplyExtendedLEConfig();
+  settings.le_features &= ~static_cast<uint64_t>(
+      hci_spec::LESupportedFeature::kSynchronizedReceiver);
+  test_device()->set_settings(settings);
+  EXPECT_TRUE(EnsureInitialized());
+
+  auto fake_peer_1 = std::make_unique<FakePeer>(kTestAddr2, dispatcher());
+  test_device()->AddPeer(std::move(fake_peer_1));
+  Peer* peer_1 =
+      adapter()->peer_cache()->NewPeer(kTestAddr2, /*connectable=*/true);
+
+  std::unique_ptr<bt::gap::LowEnergyConnectionHandle> conn_ref;
+  auto connect_cb = [&conn_ref](auto result) {
+    ASSERT_EQ(fit::ok(), result);
+    conn_ref = std::move(result).value();
+  };
+
+  adapter()->le()->Connect(
+      peer_1->identifier(), connect_cb, LowEnergyConnectionOptions());
+  RunUntilIdle();
+  ASSERT_TRUE(conn_ref);
+
+  std::optional<hci::Result<>> transfer_result;
+  auto callback = [&transfer_result](hci::Result<> result) {
+    transfer_result = result;
+  };
+  const uint16_t kServiceData = 0x0908;
+  conn_ref->TransferPeriodicAdvertisingSync(
+      hci::SyncId(1), kServiceData, std::move(callback));
+  RunUntilIdle();
+  ASSERT_TRUE(transfer_result.has_value());
+  EXPECT_FALSE(transfer_result->is_ok());
+  EXPECT_TRUE(transfer_result->error_value().is(HostError::kNotSupported));
+}
+
+TEST_F(AdapterTest, CreateCigSuccess) {
+  FakeController::Settings settings;
+  settings.ApplyExtendedLEConfig();
+  settings.le_features |= static_cast<uint64_t>(
+      hci_spec::LESupportedFeature::kConnectedIsochronousStreamCentral);
+  test_device()->set_settings(settings);
+  EXPECT_TRUE(EnsureInitialized());
+
+  bool set_cig_received = false;
+  test_device()->pause_responses_for_opcode(
+      hci_spec::kLESetCIGParameters, [&](fit::closure /*resume*/) {
+        set_cig_received = true;
+        auto response = testing::LESetCIGParametersCompletePacket(
+            0, {0x0042}, pw::bluetooth::emboss::StatusCode::SUCCESS);
+        test_device()->SendCommandChannelPacket(response);
+      });
+
+  iso::CigParams cig_params{.sdu_interval_c_to_p = 10000,
+                            .sdu_interval_p_to_c = 10000,
+                            .packing = iso::CigPacking::kSequential,
+                            .framing = iso::CigFraming::kUnframed,
+                            .max_transport_latency_c_to_p = 5,
+                            .max_transport_latency_p_to_c = 5,
+                            .worst_case_sca = std::nullopt};
+  iso::CisConfigParams cis_config{
+      .cis_id = 1, .max_sdu_c_to_p = 100, .max_sdu_p_to_c = 100};
+
+  std::vector<iso::CigCisParams> cis_params;
+  cis_params.push_back(iso::CigCisParams{
+      .config = cis_config,
+      .on_established_cb =
+          [](pw::bluetooth::emboss::StatusCode,
+             std::optional<WeakSelf<iso::IsoStream>::WeakPtr>,
+             const std::optional<iso::CisEstablishedParameters>&) {}});
+
+  bool callback_called = false;
+  auto callback = [&](pw::expected<iso::IsoGroup::WeakPtr, HostError> result) {
+    callback_called = true;
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(result.value().is_alive());
+  };
+
+  adapter()->le()->CreateCig(
+      cig_params, std::move(cis_params), std::move(callback), [](auto&) {});
+
+  RunUntilIdle();
+  EXPECT_TRUE(set_cig_received);
+  EXPECT_TRUE(callback_called);
+
+  test_device()->clear_pause_listener_for_opcode(hci_spec::kLESetCIGParameters);
+}
+
+TEST_F(AdapterTest, CreateCigNotSupported) {
+  // Do not set ConnectedIsochronousStreamCentral feature.
+  FakeController::Settings settings;
+  settings.ApplyExtendedLEConfig();
+  settings.le_features &= ~static_cast<uint64_t>(
+      hci_spec::LESupportedFeature::kConnectedIsochronousStreamCentral);
+  test_device()->set_settings(settings);
+  EXPECT_TRUE(EnsureInitialized());
+
+  iso::CigParams cig_params{.sdu_interval_c_to_p = 10000,
+                            .sdu_interval_p_to_c = 10000,
+                            .packing = iso::CigPacking::kSequential,
+                            .framing = iso::CigFraming::kUnframed,
+                            .max_transport_latency_c_to_p = 5,
+                            .max_transport_latency_p_to_c = 5,
+                            .worst_case_sca = std::nullopt};
+  iso::CisConfigParams cis_config{
+      .cis_id = 1, .max_sdu_c_to_p = 100, .max_sdu_p_to_c = 100};
+
+  std::vector<iso::CigCisParams> cis_params;
+  cis_params.push_back(iso::CigCisParams{
+      .config = cis_config,
+      .on_established_cb =
+          [](pw::bluetooth::emboss::StatusCode,
+             std::optional<WeakSelf<iso::IsoStream>::WeakPtr>,
+             const std::optional<iso::CisEstablishedParameters>&) {}});
+
+  bool callback_called = false;
+  auto callback = [&](pw::expected<iso::IsoGroup::WeakPtr, HostError> result) {
+    callback_called = true;
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), HostError::kNotSupported);
+  };
+
+  adapter()->le()->CreateCig(
+      cig_params, std::move(cis_params), std::move(callback), [](auto&) {});
+
+  RunUntilIdle();
+  EXPECT_TRUE(callback_called);
 }
 
 }  // namespace

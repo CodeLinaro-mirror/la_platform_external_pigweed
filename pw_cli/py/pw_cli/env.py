@@ -84,6 +84,8 @@ def pigweed_environment_parser() -> envparse.EnvironmentParser:
         'PW_DISABLE_CLI_ANALYTICS', type=envparse.strict_bool, default=False
     )
 
+    parser.add_var('PW_IDE_VERBOSE')
+
     return parser
 
 
@@ -104,7 +106,7 @@ def pigweed_environment() -> envparse.EnvNamespace:
 
 _BAZEL_PROJECT_ROOT_ALLOW_LIST = [
     AllowedCaller(
-        filename='pw_build/py/pigweed_upstream_build/main.py',
+        filename='pw_build/py/pigweed_upstream_build/__main__.py',
         name='__main__',
         function='<module>',
     ),

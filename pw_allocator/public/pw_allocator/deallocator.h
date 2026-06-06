@@ -13,28 +13,21 @@
 // the License.
 #pragma once
 
+#include <memory>
+
 #include "pw_allocator/capability.h"
 #include "pw_allocator/hardening.h"
 #include "pw_allocator/layout.h"
-#include "pw_allocator/unique_ptr.h"
 #include "pw_result/result.h"
 #include "pw_status/status.h"
 #include "pw_status/status_with_size.h"
 
 namespace pw {
 
+/// @submodule{pw_allocator,impl}
+
 /// Abstract interface for releasing memory.
 class Deallocator {
- protected:
-  // Alias types and variables needed for SFINAE below.
-  template <typename T>
-  static constexpr bool is_bounded_array_v =
-      allocator::internal::is_bounded_array_v<T>;
-
-  template <typename T>
-  static constexpr bool is_unbounded_array_v =
-      allocator::internal::is_unbounded_array_v<T>;
-
  public:
   using Capabilities = allocator::Capabilities;
   using Capability = allocator::Capability;
@@ -45,7 +38,7 @@ class Deallocator {
   constexpr const Capabilities& capabilities() const { return capabilities_; }
 
   /// Returns whether a given capability is enabled for this object.
-  bool HasCapability(Capability capability) const {
+  constexpr bool HasCapability(Capability capability) const {
     return capabilities_.has(capability);
   }
 
@@ -55,20 +48,7 @@ class Deallocator {
   /// resource; otherwise the behavior is undefined.
   ///
   /// @param[in]  ptr           Pointer to previously-allocated memory.
-  void Deallocate(void* ptr) {
-    if (ptr != nullptr) {
-      DoDeallocate(ptr);
-    }
-  }
-
-  /// Deprecated version of `Deallocate` that takes a `Layout`.
-  /// Do not use this method. It will be removed.
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  void Deallocate(void* ptr, Layout layout) {
-    if (ptr != nullptr) {
-      DoDeallocate(ptr, layout);
-    }
-  }
+  inline void Deallocate(void* ptr);
 
   /// Destroys the object and deallocates the associated memory.
   ///
@@ -94,33 +74,19 @@ class Deallocator {
   template <typename T,
             int&... kExplicitGuard,
             std::enable_if_t<!std::is_array_v<T>, int> = 0>
-  void Delete(T* ptr) {
-    if constexpr (allocator::Hardening::kIncludesDebugChecks) {
-      if (auto result = GetRequestedLayout(ptr); result.ok()) {
-        PW_ASSERT(*result == Layout::Of<T>());
-      }
-    }
-    DeleteArray<T>(ptr, 1);
-  }
+  void Delete(T* ptr);
 
   template <typename T,
             int&... kExplicitGuard,
             typename ElementType = std::remove_extent_t<T>,
             std::enable_if_t<is_bounded_array_v<T>, int> = 0>
-  void Delete(ElementType* ptr) {
-    size_t count = std::extent_v<T>;
-    if (count != 0) {
-      DeleteArray<ElementType>(&ptr[0], count);
-    }
-  }
+  void Delete(ElementType* ptr);
 
   template <typename T,
             int&... kExplicitGuard,
             typename ElementType = std::remove_extent_t<T>,
             std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
-  void Delete(ElementType* ptr, size_t count) {
-    DeleteArray<ElementType>(ptr, count);
-  }
+  void Delete(ElementType* ptr, size_t count);
   /// @}
 
   /// Destroys the array and deallocates the associated memory.
@@ -136,12 +102,7 @@ class Deallocator {
   /// @param[in] ptr      Pointer to previously-allocated array.
   /// @param[in] count    Number of items in the array.
   template <typename ElementType>
-  void DeleteArray(ElementType* ptr, size_t count) {
-    if (!capabilities_.has(Capability::kSkipsDestroy)) {
-      std::destroy_n(ptr, count);
-    }
-    Deallocate(ptr);
-  }
+  void DeleteArray(ElementType* ptr, size_t count);
 
   /// Returns the total amount of memory provided by this object.
   ///
@@ -150,10 +111,7 @@ class Deallocator {
   /// capacity may be less than the memory originally given to an allocator,
   /// e.g. if the allocator must align the region of memory, its capacity may be
   /// reduced.
-  StatusWithSize GetCapacity() const {
-    auto result = DoGetInfo(InfoType::kCapacity, nullptr);
-    return StatusWithSize(result.status(), Layout::Unwrap(result).size());
-  }
+  inline StatusWithSize GetCapacity() const;
 
   /// Returns whether the given object is the same as this one.
   ///
@@ -168,28 +126,19 @@ class Deallocator {
   bool IsEqual(const Deallocator& other) const { return this == &other; }
 
  protected:
+  // There are downstream consumers that have implemented Allocators outside the
+  // `pw` namespace, and that use unqualified names for `is_[un]bounded_array`.
+  template <typename T>
+  static constexpr bool is_bounded_array_v = ::pw::is_bounded_array_v<T>;
+
+  template <typename T>
+  static constexpr bool is_unbounded_array_v = ::pw::is_unbounded_array_v<T>;
+
   /// TODO(b/326509341): Remove when downstream consumers migrate.
   constexpr Deallocator() = default;
 
   explicit constexpr Deallocator(const Capabilities& capabilities)
       : capabilities_(capabilities) {}
-
-  /// Wraps an array of type ``T`` in a ``UniquePtr``
-  ///
-  /// @deprecated  Construct a UniquePtr<T> directly instead.
-  ///
-  /// TODO(b/326509341): Remove when downstream consumers migrate.
-  ///
-  /// @param[in]  ptr         Pointer to memory provided by this object.
-  /// @param[in]  size        The size of the array.
-  template <typename T,
-            int&... kExplicitGuard,
-            typename ElementType = std::remove_extent_t<T>,
-            std::enable_if_t<is_unbounded_array_v<T>, int> = 0>
-  [[deprecated("Use `UniquePtr<T>(...)` instead.")]] UniquePtr<T> WrapUnique(
-      ElementType* ptr, size_t size) {
-    return UniquePtr<T>(ptr, size, this);
-  }
 
   /// Indicates what kind of information to retrieve using `GetInfo`.
   ///
@@ -202,7 +151,9 @@ class Deallocator {
   /// @code{.cpp}
   /// class MyAllocator : public Allocator {
   ///  private:
-  ///   Layout MyGetLayoutFromPointer(const void* ptr) { /* ... */ }
+  ///   Layout MyGetLayoutFromPointer(const void* ptr) {
+  ///     …
+  ///   }
   ///
   ///   Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) override {
   ///     PW_MODIFY_DIAGNOSTICS_PUSH();
@@ -344,33 +295,77 @@ class Deallocator {
     return deallocator.Recognizes(ptr);
   }
 
- private:
-  /// Virtual `Deallocate` function implemented by derived classes.
+  /// @copydoc Deallocator::Deallocate
+  virtual void DoDeallocate([[maybe_unused]] void* ptr) = 0;
+
+  /// @copydoc Deallocator::GetInfo
   ///
-  /// @param[in]  ptr           Pointer to memory, guaranteed to not be null.
-  virtual void DoDeallocate([[maybe_unused]] void* ptr) {
-    // This method will be pure virtual once consumer migrate from the
-    // deprecated version that takes a `Layout` parameter. In the meantime, the
-    // check that this method is implemented is deferred to run-time.
-    PW_ASSERT(false);
-  }
-
-  /// Deprecated version of `DoDeallocate` that takes a `Layout`.
-  /// Do not use this method. It will be removed.
-  virtual void DoDeallocate(void* ptr, Layout) { DoDeallocate(ptr); }
-
-  /// Virtual `GetInfo` function that can be overridden by derived classes.
+  /// The default implementation simply returns UNIMPLEMENTED.
   virtual Result<Layout> DoGetInfo(InfoType, const void*) const {
     return Status::Unimplemented();
   }
 
+ private:
   const Capabilities capabilities_;
 };
 
-namespace allocator {
+/// @endsubmodule
 
-// Alias for module consumers using the older name for the above type.
-using Deallocator = ::pw::Deallocator;
+// Template and inline method implementations.
 
-}  // namespace allocator
+void Deallocator::Deallocate(void* ptr) {
+  if (ptr != nullptr) {
+    DoDeallocate(ptr);
+  }
+}
+
+template <typename T,
+          int&... kExplicitGuard,
+          std::enable_if_t<!std::is_array_v<T>, int>>
+void Deallocator::Delete(T* ptr) {
+  if constexpr (allocator::Hardening::kIncludesDebugChecks) {
+    if (auto result = GetRequestedLayout(ptr); result.ok()) {
+      if constexpr (std::has_virtual_destructor_v<T>) {
+        PW_ASSERT(result->size() >= sizeof(T) &&
+                  result->alignment() >= alignof(T));
+      } else {
+        PW_ASSERT(*result == Layout::Of<T>());
+      }
+    }
+  }
+  DeleteArray<T>(ptr, 1);
+}
+
+template <typename T,
+          int&... kExplicitGuard,
+          typename ElementType,
+          std::enable_if_t<is_bounded_array_v<T>, int>>
+void Deallocator::Delete(ElementType* ptr) {
+  size_t count = std::extent_v<T>;
+  if (count != 0) {
+    DeleteArray<ElementType>(&ptr[0], count);
+  }
+}
+
+template <typename T,
+          int&... kExplicitGuard,
+          typename ElementType,
+          std::enable_if_t<is_unbounded_array_v<T>, int>>
+void Deallocator::Delete(ElementType* ptr, size_t count) {
+  DeleteArray<ElementType>(ptr, count);
+}
+
+template <typename ElementType>
+void Deallocator::DeleteArray(ElementType* ptr, size_t count) {
+  if (!capabilities_.has(Capability::kSkipsDestroy)) {
+    std::destroy_n(ptr, count);
+  }
+  Deallocate(ptr);
+}
+
+StatusWithSize Deallocator::GetCapacity() const {
+  auto result = DoGetInfo(InfoType::kCapacity, nullptr);
+  return StatusWithSize(result.status(), Layout::Unwrap(result).size());
+}
+
 }  // namespace pw

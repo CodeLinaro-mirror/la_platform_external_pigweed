@@ -28,6 +28,8 @@
 
 #undef PW_RPC_CLIENT_STREAM_END_CALLBACK
 
+/// @submodule{pw_rpc,config}
+
 /// pw_rpc clients may request call completion by sending
 /// `CLIENT_REQUEST_COMPLETION` packet. For client streaming or bi-direction
 /// RPCs, this also indicates that the client is done sending requests. While
@@ -191,6 +193,30 @@
 #define PW_RPC_DYNAMIC_ALLOCATION 0
 #endif  // PW_RPC_DYNAMIC_ALLOCATION
 
+/// Whether to remove the requirement that Channel::Send hold the pw_rpc global
+/// lock while calling ChannelOutput::Send.
+///
+/// This option depends on PW_RPC_DYNAMIC_ALLOCATION being enabled.
+#ifndef PW_RPC_LOCKLESS_CHANNEL_SEND
+#define PW_RPC_LOCKLESS_CHANNEL_SEND 0
+#endif  // PW_RPC_LOCKLESS_CHANNEL_SEND
+
+static_assert(
+    !PW_RPC_LOCKLESS_CHANNEL_SEND || PW_RPC_DYNAMIC_ALLOCATION,
+    "PW_RPC_LOCKLESS_CHANNEL_SEND requires PW_RPC_DYNAMIC_ALLOCATION");
+
+/// If set to 0, disables the ability to create RPC call objects directly on the
+/// stack using the regular client. This forces the use of DynamicClient, which
+/// allocates call objects on the heap. This can be useful in environments with
+/// limited stack space. Defaults to 1 (stack allocation allowed).
+#ifndef PW_RPC_ALLOW_INVOCATIONS_ON_STACK
+#define PW_RPC_ALLOW_INVOCATIONS_ON_STACK 1
+#endif  // PW_RPC_ALLOW_INVOCATIONS_ON_STACK
+
+static_assert(PW_RPC_ALLOW_INVOCATIONS_ON_STACK || PW_RPC_DYNAMIC_ALLOCATION,
+              "If PW_RPC_ALLOW_INVOCATIONS_ON_STACK is 0, "
+              "PW_RPC_DYNAMIC_ALLOCATION must be 1 to allow RPC calls.");
+
 #if defined(PW_RPC_DYNAMIC_CONTAINER) || \
     defined(PW_RPC_DYNAMIC_CONTAINER_INCLUDE)
 static_assert(
@@ -252,6 +278,14 @@ static_assert(
 #define PW_RPC_ENCODING_BUFFER_SIZE_BYTES 512
 #endif  // PW_RPC_ENCODING_BUFFER_SIZE_BYTES
 
+/// Size of the stack-allocated scratch buffer in bytes used to calculate the
+/// encoded size of a pw_protobuf message struct.
+///
+/// This defaults to 64 bytes.
+#ifndef PW_RPC_PWPB_SCRATCH_BUFFER_SIZE_BYTES
+#define PW_RPC_PWPB_SCRATCH_BUFFER_SIZE_BYTES 64
+#endif  // PW_RPC_PWPB_SCRATCH_BUFFER_SIZE_BYTES
+
 /// The log level to use for this module. Logs below this level are omitted.
 #ifndef PW_RPC_CONFIG_LOG_LEVEL
 #define PW_RPC_CONFIG_LOG_LEVEL PW_LOG_LEVEL_INFO
@@ -275,14 +309,22 @@ template <typename...>
 constexpr std::bool_constant<PW_RPC_DYNAMIC_ALLOCATION>
     kDynamicAllocationEnabled;
 
+template <typename...>
+constexpr std::bool_constant<PW_RPC_LOCKLESS_CHANNEL_SEND>
+    kLocklessChannelSendEnabled;
+
 inline constexpr size_t kNanopbStructMinBufferSize =
     PW_RPC_NANOPB_STRUCT_MIN_BUFFER_SIZE;
 
 inline constexpr size_t kEncodingBufferSizeBytes =
     PW_RPC_ENCODING_BUFFER_SIZE_BYTES;
 
+inline constexpr size_t kPwpbScratchBufferSizeBytes =
+    PW_RPC_PWPB_SCRATCH_BUFFER_SIZE_BYTES;
+
 #undef PW_RPC_NANOPB_STRUCT_MIN_BUFFER_SIZE
 #undef PW_RPC_ENCODING_BUFFER_SIZE_BYTES
+#undef PW_RPC_PWPB_SCRATCH_BUFFER_SIZE_BYTES
 
 }  // namespace pw::rpc::cfg
 
@@ -302,3 +344,5 @@ inline constexpr size_t kEncodingBufferSizeBytes =
 #endif  // PW_RPC_NANOPB_STRUCT_BUFFER_STACK_ALLOCATE
 
 #undef PW_RPC_NANOPB_STRUCT_BUFFER_STACK_ALLOCATE
+
+/// @}

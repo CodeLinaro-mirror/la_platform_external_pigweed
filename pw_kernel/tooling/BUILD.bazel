@@ -21,6 +21,7 @@ load("//pw_kernel/tooling:code_size.bzl", "code_size")
 rust_binary(
     name = "system_assembler",
     srcs = ["system_assembler.rs"],
+    edition = "2024",
     tags = ["kernel"],
     target_compatible_with = incompatible_with_mcu(),
     deps = [
@@ -33,20 +34,19 @@ rust_binary(
 rust_binary(
     name = "presubmit",
     srcs = ["presubmit.rs"],
+    edition = "2024",
     tags = ["kernel"],
     target_compatible_with = incompatible_with_mcu(),
     visibility = ["//visibility:public"],
     deps = [
-        "@rust_crates//:anyhow",
         "@rust_crates//:cliclack",
-        "@rust_crates//:serde",
-        "@rust_crates//:serde_json",
     ],
 )
 
 pw_py_binary(
     name = "qemu_runner",
     srcs = ["qemu_runner.py"],
+    visibility = ["//visibility:public"],
     deps = [
         "//pw_tokenizer/py:detokenize",
         "@qemu//:qemu-system-arm-runfiles",
@@ -59,6 +59,7 @@ platform_data(
     name = "qemu",
     platform = "@bazel_tools//tools:host_platform",
     target = ":qemu_runner",
+    visibility = ["//visibility:public"],
 )
 
 platform_data(
@@ -71,10 +72,12 @@ platform_data(
 code_size(
     name = "code_size",
     binaries = [
-        "//pw_kernel/target/mps2_an505:kernel_only_demo",
-        "//pw_kernel/target/mps2_an505:userspace_demo",
-        "//pw_kernel/target/qemu_virt_riscv32:kernel_only_demo",
-        "//pw_kernel/target/qemu_virt_riscv32:userspace_demo",
+        "//pw_kernel/target/mps2_an505/threads/kernel:threads",
+        "//pw_kernel/target/mps2_an505/ipc/user:ipc",
+        "//pw_kernel/target/mps2_an505/wait_group:wait_group",
+        "//pw_kernel/target/qemu_virt_riscv32/threads/kernel:threads",
+        "//pw_kernel/target/qemu_virt_riscv32/ipc/user:ipc",
+        "//pw_kernel/target/qemu_virt_riscv32/wait_group:wait_group",
     ],
     tags = ["kernel"],
 )

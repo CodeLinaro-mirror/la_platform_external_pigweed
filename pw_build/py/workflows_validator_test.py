@@ -67,6 +67,15 @@ class ValidatorTest(unittest.TestCase):
         with self.assertRaises(validator.ValidationError):
             val.check_build_references_real_config(build)
 
+    def test_check_build_references_real_output(self):
+        """Test that builds reference real outputs."""
+        workflow_suite = workflows_pb2.WorkflowSuite()
+        build = workflow_suite.builds.add(name='test-build')
+        build.use_output.append('missing-output')
+        val = validator.Validator(workflow_suite, {})
+        with self.assertRaises(validator.ValidationError):
+            val.check_build_references_real_output(build)
+
     def test_check_build_has_config(self):
         """Test that builds have a config."""
         workflow_suite = workflows_pb2.WorkflowSuite()
@@ -93,6 +102,15 @@ class ValidatorTest(unittest.TestCase):
         val = validator.Validator(workflow_suite, {})
         with self.assertRaises(validator.ValidationError):
             val.check_tool_references_real_config(tool)
+
+    def test_check_tool_references_real_output(self):
+        """Test that tools reference real configs."""
+        workflow_suite = workflows_pb2.WorkflowSuite()
+        tool = workflow_suite.tools.add(name='test-tool')
+        tool.use_output.append('missing-output')
+        val = validator.Validator(workflow_suite, {})
+        with self.assertRaises(validator.ValidationError):
+            val.check_tool_references_real_output(tool)
 
     def test_check_tool_has_config(self):
         """Test that tools have a config."""
@@ -128,6 +146,58 @@ class ValidatorTest(unittest.TestCase):
         val = validator.Validator(workflow_suite, {})
         with self.assertRaises(validator.ValidationError):
             val.check_group_analyzers_exist(group)
+
+    def test_check_group_groups_exist(self):
+        """Test that group groups exist."""
+        workflow_suite = workflows_pb2.WorkflowSuite()
+        group = workflow_suite.groups.add(name='test-group')
+        group.groups.append('missing-group')
+        val = validator.Validator(workflow_suite, {})
+        with self.assertRaises(validator.ValidationError):
+            val.check_group_groups_exist(group)
+
+    def test_check_group_groups_are_groups(self):
+        """Test that group groups are TaskGroups."""
+        workflow_suite = workflows_pb2.WorkflowSuite()
+        group = workflow_suite.groups.add(name='test-group')
+        group.groups.append('not-a-group')
+        workflow_suite.builds.add(name='not-a-group')
+        val = validator.Validator(workflow_suite, {})
+        with self.assertRaises(validator.ValidationError):
+            val.check_group_groups_exist(group)
+
+    def test_check_group_has_no_cycles(self):
+        """Test that group cycles are detected."""
+        workflow_suite = workflows_pb2.WorkflowSuite()
+        group1 = workflow_suite.groups.add(name='group1')
+        group2 = workflow_suite.groups.add(name='group2')
+        group1.groups.append('group2')
+        group2.groups.append('group1')
+        val = validator.Validator(workflow_suite, {})
+        with self.assertRaises(validator.ValidationError):
+            val.check_group_has_no_cycles(group1)
+
+    def test_check_general_tools_do_not_set_rerun_shortcut(self):
+        """Test that tools missing analyzer_safe_args do not set shortcut."""
+        workflow_suite = workflows_pb2.WorkflowSuite()
+        general_tool = workflow_suite.tools.add(
+            name='test-tool', rerun_shortcut='test-tool-alt'
+        )
+        val = validator.Validator(workflow_suite, {})
+        with self.assertRaises(validator.ValidationError):
+            val.check_tool_rerun_shortcut_if_hybrid(general_tool)
+
+    def test_check_analyzers_do_not_set_rerun_shortcut(self):
+        """Test analyzers do not use rerun_shortcut."""
+        workflow_suite = workflows_pb2.WorkflowSuite()
+        analyzer = workflow_suite.tools.add(
+            name='test-tool',
+            type=workflows_pb2.Tool.Type.ANALYZER,
+            rerun_shortcut='test-tool-alt',
+        )
+        val = validator.Validator(workflow_suite, {})
+        with self.assertRaises(validator.ValidationError):
+            val.check_tool_rerun_shortcut_if_hybrid(analyzer)
 
     def test_check_group_analyzers_are_tools(self):
         """Test that group analyzers are tools."""

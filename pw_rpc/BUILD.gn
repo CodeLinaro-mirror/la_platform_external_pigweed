@@ -77,6 +77,14 @@ pw_source_set("config") {
   friend = [ "./*" ]
 }
 
+pw_source_set("call_allocator") {
+  sources = [ "public/pw_rpc/internal/call_allocator.h" ]
+  public_configs = [ ":public_include_path" ]
+  public_deps = [ ":config" ]
+  visibility = [ "./*" ]
+  friend = [ "./*" ]
+}
+
 pw_source_set("log_config") {
   sources = [ "public/pw_rpc/internal/log_config.h" ]
   public_configs = [ ":public_include_path" ]
@@ -87,7 +95,10 @@ pw_source_set("log_config") {
 
 pw_source_set("server") {
   public_configs = [ ":public_include_path" ]
-  public_deps = [ ":common" ]
+  public_deps = [
+    ":call_allocator",
+    ":common",
+  ]
   deps = [
     ":log_config",
     dir_pw_log,
@@ -166,9 +177,9 @@ pw_source_set("common") {
     ":config",
     ":protos.pwpb",
     "$dir_pw_containers:intrusive_list",
+    "$dir_pw_memory:no_destructor",
     "$dir_pw_sync:lock_annotations",
     "$dir_pw_sync:no_lock",
-    "$dir_pw_toolchain:no_destructor",
     dir_pw_assert,
     dir_pw_bytes,
     dir_pw_function,
@@ -424,6 +435,7 @@ pw_test_group("tests") {
     ":callback_test",
     ":channel_list_test",
     ":channel_test",
+    ":lockless_channel_send_test",
     ":client_server_test",
     ":test_helpers_test",
     ":fake_channel_output_test",
@@ -498,6 +510,20 @@ pw_test("channel_test") {
 
   # TODO: b/259746255 - Remove this when everything compiles with -Wconversion.
   configs = [ "$dir_pw_build:conversion_warnings" ]
+}
+
+pw_test("lockless_channel_send_test") {
+  enable_if = pw_thread_THREAD_BACKEND == "$dir_pw_thread_stl:thread"
+  deps = [
+    ":common",
+    ":test_utils",
+    "$dir_pw_sync:binary_semaphore",
+    "$dir_pw_thread:sleep",
+    "$dir_pw_thread:test_thread_context",
+    "$dir_pw_thread:thread",
+    "$dir_pw_thread:yield",
+  ]
+  sources = [ "lockless_channel_send_test.cc" ]
 }
 
 pw_python_action("generate_ids_test") {

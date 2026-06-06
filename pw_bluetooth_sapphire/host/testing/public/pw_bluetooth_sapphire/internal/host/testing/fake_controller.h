@@ -26,6 +26,7 @@
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/constants.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/le_connection_parameters.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
+#include "pw_bluetooth_sapphire/internal/host/hci/advertising_packet_filter.h"
 #include "pw_bluetooth_sapphire/internal/host/hci/low_energy_advertiser.h"
 #include "pw_bluetooth_sapphire/internal/host/l2cap/l2cap_defs.h"
 #include "pw_bluetooth_sapphire/internal/host/testing/controller_test_double_base.h"
@@ -103,6 +104,10 @@ class FakeController final : public ControllerTestDoubleBase,
     uint16_t iso_data_packet_length = 0;
     uint8_t total_num_iso_data_packets = 0;
 
+    // The maximum number of advertising packet filters supported by the
+    // controller.
+    uint8_t max_apcf_filters = 0;
+
     // Vendor extensions
     StaticPacket<android_emb::LEGetVendorCapabilitiesCommandCompleteEventWriter>
         android_extension_settings;
@@ -128,12 +133,25 @@ class FakeController final : public ControllerTestDoubleBase,
   // Current device low energy scan state.
   struct LEScanState final {
     bool enabled = false;
+
+    // True if Android's vendor extensions batch scanning mechanism is enabled
+    bool batch_scan_enabled = false;
+
+    // Android's vendor extensions batch scanning mechanism returns peers via
+    // fields in a command complete event. Not all peers may fit in a single
+    // command complete event. In such a case, the Host must repeatedly issue
+    // the read batch scan results command to get the next set of peers. This
+    // variable tracks how many of those peers the Host has already read so that
+    // we start the next command complete event with the correct offset.
+    uint8_t batch_scan_num_peers_read = 0;
+
     pw::bluetooth::emboss::LEScanType scan_type =
         pw::bluetooth::emboss::LEScanType::PASSIVE;
     pw::bluetooth::emboss::LEOwnAddressType own_address_type =
         pw::bluetooth::emboss::LEOwnAddressType::PUBLIC;
     pw::bluetooth::emboss::LEScanFilterPolicy filter_policy =
         pw::bluetooth::emboss::LEScanFilterPolicy::BASIC_UNFILTERED;
+
     uint16_t scan_interval = 0;
     uint16_t scan_window = 0;
     bool filter_duplicates = false;
@@ -181,12 +199,20 @@ class FakeController final : public ControllerTestDoubleBase,
 
     std::optional<uint8_t> rssi_high_threshold = 0;
     std::optional<uint8_t> rssi_low_threshold = 0;
+
+    hci::AdvertisingPacketFilter::Config::DeliveryMode delivery_mode =
+        hci::AdvertisingPacketFilter::Config::DeliveryMode::kImmediate;
   };
 
   struct PacketFilterState final {
     bool enabled = false;
     uint8_t max_filters = 0;
     std::unordered_map<uint8_t, PacketFilter> filters;
+
+    uint8_t available_filters() const {
+      int available = max_filters - filters.size();
+      return std::max(0, available);
+    }
 
     std::unordered_map<uint8_t, PacketFilter*> filters_broadcast_address;
     std::unordered_map<uint8_t, PacketFilter*> filters_service_uuid;
@@ -248,14 +274,24 @@ class FakeController final : public ControllerTestDoubleBase,
     std::unordered_map<InitiatingPHYs, Parameters> phy_conn_params;
   };
 
+  // The state for an established periodic advertising synchronization.
+  struct PeriodicAdvertisingSync {
+    DeviceAddress peer_address;
+    uint8_t advertising_sid;
+    bool duplicate_filtering;
+  };
+
   // Constructor initializes the controller with the minimal default settings
   // (equivalent to calling Settings::ApplyDefaults()).
   explicit FakeController(pw::async::Dispatcher& pw_dispatcher)
       : ControllerTestDoubleBase(pw_dispatcher), WeakSelf(this) {}
   ~FakeController() override = default;
 
-  // Resets the controller settings.
-  void set_settings(const Settings& settings) { settings_ = settings; }
+  // Sets the controller settings.
+  void set_settings(const Settings& settings) {
+    settings_ = settings;
+    packet_filter_state_.max_filters = settings_.max_apcf_filters;
+  }
 
   // Always respond to the given command |opcode| with an Command Status event
   // specifying |status|.
@@ -348,8 +384,8 @@ class FakeController final : public ControllerTestDoubleBase,
     le_create_connection_cb_ = std::move(callback);
   }
 
-  // Sets a callback to be invoked when the the base controller parameters
-  // change due to a HCI command. These parameters are:
+  // Sets a callback to be invoked when the base controller parameters change
+  // due to a HCI command. These parameters are:
   //
   //   - The local name.
   //   - The local class of device.
@@ -611,7 +647,49 @@ class FakeController final : public ControllerTestDoubleBase,
     return hci_spec::LESupportedFeatures{settings_.le_features};
   }
 
+  std::vector<PeriodicAdvertisingSync> periodic_advertising_syncs() const {
+    std::vector<PeriodicAdvertisingSync> out;
+    for (auto& [_, sync] : periodic_advertising_syncs_) {
+      out.push_back(sync);
+    }
+    return out;
+  }
+
+  // Send a Periodic Advertising Sync Lost event and delete the sync state.
+  void LosePeriodicSync(DeviceAddress address, uint8_t advertising_sid);
+
+  enum class ExtendedOperationType : uint8_t {
+    kUnknown,
+    kLegacy,
+    kExtended,
+    kVendor,
+  };
+
+  const ExtendedOperationType& advertising_procedure() const {
+    return advertising_procedure_;
+  }
+
+  const ExtendedOperationType& scan_procedure() const {
+    return scan_procedure_;
+  }
+
  private:
+  struct PeriodicAdvertiserListEntry {
+    DeviceAddress address;
+    uint8_t advertising_sid;
+    bool operator==(const PeriodicAdvertiserListEntry& other) const {
+      return address == other.address &&
+             advertising_sid == other.advertising_sid;
+    }
+  };
+
+  struct PeriodicAdvertiserListEntryHasher {
+    std::size_t operator()(const PeriodicAdvertiserListEntry& e) const {
+      return std::hash<DeviceAddress>{}(e.address) ^
+             std::hash<uint8_t>{}(e.advertising_sid);
+    }
+  };
+
   static bool IsValidAdvertisingHandle(hci_spec::AdvertisingHandle handle) {
     return handle <= hci_spec::kAdvertisingHandleMax;
   }
@@ -680,6 +758,12 @@ class FakeController final : public ControllerTestDoubleBase,
   // the reports are continued to be sent until scan is disabled.
   void SendAdvertisingReports();
 
+  void SendPeriodicAdvertisingReports();
+  void SendPeriodicAdvertisingReport(FakePeer& peer,
+                                     hci_spec::SyncHandle sync_handle,
+                                     uint8_t advertising_sid);
+  void MaybeSendPeriodicAdvertisingSyncEstablishedEvent();
+
   // Notifies |controller_parameters_cb_|.
   void NotifyControllerParametersChanged();
 
@@ -722,6 +806,26 @@ class FakeController final : public ControllerTestDoubleBase,
   void OnLEExtendedCreateConnectionCommandReceived(
       const pw::bluetooth::emboss::LEExtendedCreateConnectionCommandV1View&
           params);
+
+  void OnLEPeriodicAdvertisingCreateSyncCommandReceived(
+      const pw::bluetooth::emboss::LEPeriodicAdvertisingCreateSyncCommandView&
+          params);
+
+  void OnLEPeriodicAdvertisingSyncTransferCommandReceived(
+      const pw::bluetooth::emboss::LEPeriodicAdvertisingSyncTransferCommandView&
+          params);
+
+  void OnLEPeriodicAdvertisingTerminateSyncCommandReceived(
+      const pw::bluetooth::emboss::
+          LEPeriodicAdvertisingTerminateSyncCommandView& params);
+
+  void OnLEAddDeviceToPeriodicAdvertiserListCommandReceived(
+      const pw::bluetooth::emboss::
+          LEAddDeviceToPeriodicAdvertiserListCommandView& params);
+
+  void OnLERemoveDeviceFromPeriodicAdvertiserListCommandReceived(
+      const pw::bluetooth::emboss::
+          LERemoveDeviceFromPeriodicAdvertiserListCommandView& params);
 
   // Called when a HCI_LE_Connection_Update command is received.
   void OnLEConnectionUpdateCommandReceived(
@@ -1196,6 +1300,25 @@ class FakeController final : public ControllerTestDoubleBase,
   void OnAndroidLEApcfAdTypeCommand(
       const android_emb::LEApcfAdTypeCommandView& params);
 
+  void OnAndroidLEBatchScanCommand(
+      const PacketView<hci_spec::CommandHeader>& command_packet);
+
+  void OnAndroidLEBatchScanEnableCommand(
+      const android_emb::LEBatchScanEnableCommandView& params);
+
+  void OnAndroidLEBatchScanSetStorageParametersCommand(
+      const android_emb::LEBatchScanSetStorageParametersCommandView& params);
+
+  void OnAndroidLEBatchScanSetScanParametersCommand(
+      const android_emb::LEBatchScanSetScanParametersCommandView& params);
+
+  auto LEBatchScanReadResultNextPacketSize() const;
+  void LEBatchScanFillFullResult(
+      android_emb::LEBatchScanFullResultWriter& full_result,
+      const std::unique_ptr<FakePeer>& peer) const;
+  void OnAndroidLEBatchScanReadResultsCommand(
+      const android_emb::LEBatchScanReadResultsCommandView& params);
+
   // Called when a command with an OGF of hci_spec::kVendorOGF is received.
   void OnVendorCommand(
       const PacketView<hci_spec::CommandHeader>& command_packet);
@@ -1218,18 +1341,13 @@ class FakeController final : public ControllerTestDoubleBase,
     return (bredr_scan_state_ >> BIT_1) & BIT_1;
   }
 
-  enum class AdvertisingProcedure : uint8_t {
-    kUnknown,
-    kLegacy,
-    kExtended,
-  };
-
-  const AdvertisingProcedure& advertising_procedure() const {
-    return advertising_procedure_;
-  }
-
   bool EnableLegacyAdvertising();
   bool EnableExtendedAdvertising();
+  bool EnableVendorAdvertising();
+
+  bool EnableLegacyScanning();
+  bool EnableExtendedScanning();
+  bool EnableVendorBatchScanning();
 
   Settings settings_;
 
@@ -1348,8 +1466,23 @@ class FakeController final : public ControllerTestDoubleBase,
   bool auto_completed_packets_event_enabled_ = true;
   bool auto_disconnection_complete_event_enabled_ = true;
 
-  AdvertisingProcedure advertising_procedure_ = AdvertisingProcedure::kUnknown;
+  ExtendedOperationType advertising_procedure_ =
+      ExtendedOperationType::kUnknown;
+  ExtendedOperationType scan_procedure_ = ExtendedOperationType::kUnknown;
   uint16_t max_advertising_data_length_ = hci_spec::kMaxLEAdvertisingDataLength;
+
+  std::unordered_set<PeriodicAdvertiserListEntry,
+                     PeriodicAdvertiserListEntryHasher>
+      periodic_advertiser_list_;
+  struct PeriodicAdvertisingCreateSync {
+    bool duplicate_filtering;
+  };
+  std::optional<PeriodicAdvertisingCreateSync>
+      pending_periodic_advertising_create_sync_;
+
+  std::unordered_map<uint16_t /*sync_handle*/, PeriodicAdvertisingSync>
+      periodic_advertising_syncs_;
+  uint16_t next_periodic_advertising_sync_handle_ = 1;
 
   BT_DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(FakeController);
 };

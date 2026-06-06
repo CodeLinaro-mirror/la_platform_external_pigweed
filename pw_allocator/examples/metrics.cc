@@ -20,7 +20,7 @@
 #include "examples/named_u32.h"
 #include "pw_allocator/testing.h"
 #include "pw_allocator/tracking_allocator.h"
-#include "pw_tokenizer/tokenize.h"
+#include "pw_metric/metric.h"
 
 namespace examples {
 
@@ -34,14 +34,13 @@ struct CustomMetrics : public ::pw::allocator::NoMetrics {
 
 void CollectCustomMetrics(pw::Allocator& allocator) {
   // DOCSTAG: [pw_allocator-examples-metrics-custom_metrics2]
-  constexpr pw::metric::Token kToken = PW_TOKENIZE_STRING("CustomMetrics");
-  pw::allocator::TrackingAllocatorImpl<CustomMetrics> tracker(kToken,
-                                                              allocator);
+  constexpr pw::metric::Token kToken = PW_METRIC_TOKEN("CustomMetrics");
+  pw::allocator::TrackingAllocator<CustomMetrics> tracker(kToken, allocator);
   // DOCSTAG: [pw_allocator-examples-metrics-custom_metrics2]
 
   // Keep one UniquePtr in scope, and let the other deallocate immediately.
-  auto ptr = tracker.MakeUnique<NamedU32>("test", 111);
-  ptr = tracker.MakeUnique<NamedU32>("test", 222);
+  auto ptr = tracker.MakeUnique<NamedU32>("test", 111u);
+  ptr = tracker.MakeUnique<NamedU32>("test", 222u);
 
   // DOCSTAG: [pw_allocator-examples-metrics-dump]
   tracker.metric_group().Dump();
@@ -51,15 +50,15 @@ void CollectCustomMetrics(pw::Allocator& allocator) {
 void CollectMultipleTrackers(pw::Allocator& allocator) {
   // DOCSTAG: [pw_allocator-examples-metrics-multiple_trackers]
   using MyTrackingAllocator =
-      pw::allocator::TrackingAllocatorImpl<pw::allocator::internal::AllMetrics>;
+      pw::allocator::TrackingAllocator<pw::allocator::internal::AllMetrics>;
 
-  constexpr pw::metric::Token kToken0 = PW_TOKENIZE_STRING("Combined");
+  constexpr pw::metric::Token kToken0 = PW_METRIC_TOKEN("Combined");
   MyTrackingAllocator combined(kToken0, allocator);
 
-  constexpr pw::metric::Token kToken1 = PW_TOKENIZE_STRING("Tracker1");
+  constexpr pw::metric::Token kToken1 = PW_METRIC_TOKEN("Tracker1");
   MyTrackingAllocator tracker1(kToken1, combined);
 
-  constexpr pw::metric::Token kToken2 = PW_TOKENIZE_STRING("Tracker2");
+  constexpr pw::metric::Token kToken2 = PW_METRIC_TOKEN("Tracker2");
   MyTrackingAllocator tracker2(kToken2, combined);
 
   combined.metric_group().Add(tracker1.metric_group());
@@ -67,9 +66,9 @@ void CollectMultipleTrackers(pw::Allocator& allocator) {
   // DOCSTAG: [pw_allocator-examples-metrics-multiple_trackers]
 
   // Keep one UniquePtr in scope, and let others deallocate immediately.
-  auto ptr = tracker1.MakeUnique<NamedU32>("test", 111);
-  ptr = tracker1.MakeUnique<NamedU32>("test", 222);
-  ptr = tracker2.MakeUnique<NamedU32>("test", 222);
+  auto ptr = tracker1.MakeUnique<NamedU32>("test", 111u);
+  ptr = tracker1.MakeUnique<NamedU32>("test", 222u);
+  ptr = tracker2.MakeUnique<NamedU32>("test", 222u);
 
   combined.metric_group().Dump();
 }

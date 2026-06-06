@@ -12,25 +12,30 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-load("@rules_python//python:defs.bzl", "py_library")
+load("@bazel_skylib//rules:run_binary.bzl", "run_binary")
 load("@rules_python//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
 load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
-load("//pw_build:python.bzl", "pw_py_binary", "pw_py_test")
+load("//pw_build:python.bzl", "pw_py_binary", "pw_py_library", "pw_py_test")
+load("//pw_unit_test:pw_cc_test.bzl", "pw_cc_test")
 
 package(default_visibility = ["//visibility:public"])
 
 licenses(["notice"])
 
-py_library(
+pw_py_library(
     name = "pw_build",
     srcs = [
         "pw_build/__init__.py",
+        "pw_build/bazel_cquery.py",
+        "pw_build/bazel_errors.py",
+        "pw_build/bazel_exec.py",
+        "pw_build/bazel_info.py",
+        "pw_build/bazel_label.py",
+        "pw_build/bazel_mod.py",
         "pw_build/bazel_query.py",
         "pw_build/bazel_to_gn.py",
-        "pw_build/build_recipe.py",
         "pw_build/collect_wheels.py",
         "pw_build/copy_and_patch.py",
-        "pw_build/copy_from_cipd.py",
         "pw_build/create_gn_venv.py",
         "pw_build/create_python_tree.py",
         "pw_build/error.py",
@@ -65,23 +70,33 @@ py_library(
         "pw_build/zephyr_default_prj.conf",
     ],
     imports = ["."],
-    # TODO: b/433321728 - Imports private parts of pw_env_setup.
-    tags = [
-        "nomypy",
-        "nopylint",
-    ],
     deps = [
         "//pw_cli/py:pw_cli",
         "//pw_config_loader/py:pw_config_loader",
+        "@pigweed_python_packages//jsonschema",
         "@pigweed_python_packages//patch",
+        "@pigweed_python_packages//pyyaml",
+        "@pigweed_python_packages//setuptools",
+        "@rules_python//python/runfiles",
     ],
 )
 
-py_library(
+pw_py_library(
+    name = "copy_from_cipd",
+    srcs = ["pw_build/copy_from_cipd.py"],
+    imports = ["."],
+    deps = [
+        "//pw_env_setup/py:pw_env_setup_private",
+    ],
+)
+
+pw_py_library(
     name = "workflows",
     srcs = [
         "pw_build/workflows/bazel_driver.py",
         "pw_build/workflows/build_driver.py",
+        "pw_build/workflows/build_plugin.py",
+        "pw_build/workflows/describe.py",
         "pw_build/workflows/launcher.py",
         "pw_build/workflows/manager.py",
         "pw_build/workflows/private/validator.py",
@@ -94,17 +109,17 @@ py_library(
         ":pw_project_builder",
         "//pw_build:build_driver_proto_py_pb2",
         "//pw_build:pigweed_build_driver_py_pb2",
+        "//pw_build:python_protobuf_runtime",
         "//pw_build:workflows_proto_py_pb2",
         "//pw_cli/py:pw_cli",
         "//pw_config_loader/py:pw_config_loader",
-        "@com_google_protobuf//:protobuf_python",
-        "@com_google_protobuf//:well_known_types_py_pb2",
+        "@pigweed_python_packages//toml",
     ],
 )
 
 # This is separate to isolate pw_presubmit-related dependencies, which tend to
 # rely on pw_env_setup, which tends to be leaky when used from Bazel.
-py_library(
+pw_py_library(
     name = "presubmit_runner",
     srcs = [
         "pw_build/project_builder_presubmit_runner.py",
@@ -115,13 +130,15 @@ py_library(
         ":pw_build",
         ":pw_project_builder",
         "//pw_cli/py:pw_cli",
+        "//pw_presubmit/py:pigweed_presubmit",
         "//pw_presubmit/py:pw_presubmit",
     ],
 )
 
-py_library(
+pw_py_library(
     name = "pw_project_builder",
     srcs = [
+        "pw_build/build_recipe.py",
         "pw_build/project_builder.py",
         "pw_build/project_builder_argparse.py",
         "pw_build/project_builder_context.py",
@@ -134,7 +151,7 @@ py_library(
     ],
 )
 
-py_library(
+pw_py_library(
     name = "python_runfiles",
     srcs = ["pw_build/python_runfiles.py"],
     imports = ["."],
@@ -196,11 +213,15 @@ pw_py_binary(
 
 pw_py_binary(
     name = "pigweed_build",
-    srcs = ["pigweed_upstream_build/main.py"],
-    main = "pigweed_upstream_build/main.py",
+    srcs = [
+        "pigweed_upstream_build/__init__.py",
+        "pigweed_upstream_build/__main__.py",
+    ],
+    main = "pigweed_upstream_build/__main__.py",
     deps = [
         ":presubmit_runner",
         ":pw_project_builder",
+        "//pw_presubmit/py:pigweed_presubmit",
         "//pw_watch/py:pw_watch",
     ],
 )
@@ -225,6 +246,56 @@ pw_py_binary(
     # https://github.com/bazel-contrib/rules_python/blob/main/docs/precompiling.md#known-issues-caveats-and-idiosyncrasies
     tags = ["nomypy"],
     deps = [":pw_build"],
+)
+
+pw_py_test(
+    name = "bazel_info_test",
+    srcs = [
+        "bazel_info_test.py",
+    ],
+    deps = [
+        ":pw_build",
+    ],
+)
+
+pw_py_test(
+    name = "bazel_label_test",
+    srcs = [
+        "bazel_label_test.py",
+    ],
+    deps = [
+        ":pw_build",
+    ],
+)
+
+pw_py_test(
+    name = "bazel_mod_test",
+    srcs = [
+        "bazel_mod_test.py",
+    ],
+    deps = [
+        ":pw_build",
+    ],
+)
+
+pw_py_test(
+    name = "bazel_cquery_test",
+    srcs = [
+        "bazel_cquery_test.py",
+    ],
+    deps = [
+        ":pw_build",
+    ],
+)
+
+pw_py_test(
+    name = "bazel_exec_test",
+    srcs = [
+        "bazel_exec_test.py",
+    ],
+    deps = [
+        ":pw_build",
+    ],
 )
 
 pw_py_test(
@@ -264,6 +335,17 @@ pw_py_test(
 )
 
 pw_py_test(
+    name = "error_test",
+    size = "small",
+    srcs = [
+        "error_test.py",
+    ],
+    deps = [
+        ":pw_build",
+    ],
+)
+
+pw_py_test(
     name = "file_prefix_map_test",
     size = "small",
     srcs = [
@@ -286,6 +368,49 @@ pw_py_test(
 )
 
 pw_py_test(
+    name = "generated_tests_test",
+    size = "small",
+    srcs = ["generated_tests_test.py"],
+    deps = [":pw_build"],
+)
+
+# DOCSTAG: [pw_build-generated-test-example-py]
+pw_py_test(
+    name = "generated_tests_example_test",
+    size = "small",
+    srcs = ["generated_tests_example_test.py"],
+    deps = [":pw_build"],
+)
+# DOCSTAG: [pw_build-generated-test-example-py]
+
+# DOCSTAG: [pw_build-generated-test-example-py-binary]
+pw_py_binary(
+    name = "generate_example_generated_test",
+    srcs = ["generated_tests_example_test.py"],
+    main = "generated_tests_example_test.py",
+    deps = [":pw_build"],
+)
+# DOCSTAG: [pw_build-generated-test-example-py-binary]
+
+# DOCSTAG: [pw_build-generated-test-example-cc]
+run_binary(
+    name = "generate_example_generated_cc_test",
+    outs = ["example_generated_cc_test.cc"],
+    args = [
+        "--generate-cc-test",
+        "$(execpath :example_generated_cc_test.cc)",
+    ],
+    tool = ":generate_example_generated_test",
+    visibility = ["//visibility:private"],
+)
+
+pw_cc_test(
+    name = "example_generated_cc_test",
+    srcs = [":generate_example_generated_cc_test"],
+)
+# DOCSTAG: [pw_build-generated-test-example-cc]
+
+pw_py_test(
     name = "gn_target_test",
     size = "small",
     srcs = [
@@ -306,17 +431,6 @@ pw_py_test(
     tags = ["manual"],
     deps = [
         ":pw_build",
-    ],
-)
-
-pw_py_test(
-    name = "project_builder_test",
-    size = "small",
-    srcs = [
-        "project_builder_test.py",
-    ],
-    deps = [
-        ":pw_project_builder",
     ],
 )
 
@@ -374,6 +488,18 @@ pw_py_test(
     size = "small",
     srcs = [
         "build_recipe_test.py",
+    ],
+    deps = [
+        ":pw_project_builder",
+        "@pigweed_python_packages//parameterized",
+    ],
+)
+
+pw_py_test(
+    name = "project_builder_test",
+    size = "small",
+    srcs = [
+        "project_builder_test.py",
     ],
     deps = [
         ":pw_project_builder",
@@ -442,9 +568,23 @@ pw_py_test(
     ],
 )
 
+pw_py_test(
+    name = "pw_script_integration_test",
+    size = "small",
+    srcs = [
+        "pw_script_integration_test.py",
+    ],
+    target_compatible_with = select({
+        "@platforms//os:windows": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
 sphinx_docs_library(
     name = "docs",
     srcs = [
+        "BUILD.bazel",
+        "generated_tests_example_test.py",
         "gn_tests/BUILD.gn",
         "pw_build/generate_python_wheel_cache.py",
         "workflows_launcher_test.py",

@@ -53,6 +53,7 @@ pw_add_library(pw_bluetooth INTERFACE
   PUBLIC_INCLUDES
     public
   PUBLIC_DEPS
+    pw_bluetooth.config
     pw_containers
     pw_function
     pw_multibuf
@@ -82,6 +83,7 @@ pw_add_library(pw_bluetooth.pw_bluetooth2 INTERFACE
     public/pw_bluetooth/low_energy/channel.h
     public/pw_bluetooth/low_energy/connection2.h
     public/pw_bluetooth/low_energy/peripheral2.h
+    public/pw_bluetooth/low_energy/phy.h
     public/pw_bluetooth/low_energy/security_mode.h
     public/pw_bluetooth/pairing_delegate2.h
     public/pw_bluetooth/peer.h
@@ -92,8 +94,8 @@ pw_add_library(pw_bluetooth.pw_bluetooth2 INTERFACE
     public
   PUBLIC_DEPS
     pw_bluetooth.config
-    pw_async2.dispatcher
-    pw_async2.once_sender
+    pw_async2
+    pw_async2.value_future
     pw_result.expected
     pw_channel
     pw_containers
@@ -275,13 +277,18 @@ pw_add_library(pw_bluetooth.snoop STATIC
   PUBLIC_DEPS
     pw_assert.check
     pw_bluetooth_proxy
+    pw_bluetooth.emboss_hci_group
     pw_bluetooth.emboss_snoop
+    pw_bluetooth.emboss_util
     pw_chrono.system_clock
     pw_containers.inline_var_len_entry_queue
     pw_hex_dump
     pw_log
+    pw_stream
+    pw_string
     pw_sync.mutex
     pw_sync.virtual_basic_lockable
+    pw_trace
     pw_result
 )
 
@@ -348,6 +355,7 @@ pw_add_test(pw_bluetooth.snoop_test
     snoop_test.cc
   PRIVATE_DEPS
     pw_bluetooth.snoop
+    pw_chrono.simulated_system_clock
   GROUPS
     modules
 )

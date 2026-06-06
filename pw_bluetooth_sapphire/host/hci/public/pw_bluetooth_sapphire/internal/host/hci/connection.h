@@ -15,13 +15,11 @@
 #pragma once
 #include <lib/fit/function.h>
 
-#include "pw_bluetooth_sapphire/internal/host/common/device_address.h"
+#include "pw_async/dispatcher.h"
 #include "pw_bluetooth_sapphire/internal/host/common/macros.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
 #include "pw_bluetooth_sapphire/internal/host/transport/command_channel.h"
 #include "pw_bluetooth_sapphire/internal/host/transport/control_packets.h"
-#include "pw_bluetooth_sapphire/internal/host/transport/error.h"
-#include "pw_bluetooth_sapphire/internal/host/transport/link_type.h"
 #include "pw_bluetooth_sapphire/internal/host/transport/transport.h"
 
 namespace bt::hci {
@@ -62,6 +60,7 @@ class Connection {
   // why this isn't a virtual method).
   Connection(hci_spec::ConnectionHandle handle,
              Transport::WeakPtr hci,
+             pw::async::Dispatcher& dispatcher,
              fit::callback<void()> on_disconnection_complete);
 
   // The destructor closes this connection.
@@ -106,6 +105,11 @@ class Connection {
       const EventPacket& event,
       fit::callback<void()> on_disconnection_complete);
 
+  static void LogDisconnectionComplete(
+      const WeakSelf<Connection>::WeakPtr& self,
+      hci_spec::ConnectionHandle handle,
+      const EventPacket& event);
+
   hci_spec::ConnectionHandle handle_;
 
   PeerDisconnectCallback peer_disconnect_callback_;
@@ -113,6 +117,8 @@ class Connection {
   State conn_state_;
 
   Transport::WeakPtr hci_;
+
+  pw::async::Dispatcher& dispatcher_;
 
   WeakSelf<Connection> weak_self_;
 

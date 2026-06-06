@@ -23,6 +23,8 @@
 
 namespace pw::allocator {
 
+/// @submodule{pw_allocator,forwarding}
+
 /// Wraps an `Allocator` with a lock to synchronize access.
 ///
 /// Depending on the `LockType`, this object may be thread- and/or interrupt-
@@ -33,7 +35,7 @@ namespace pw::allocator {
 /// @tparam LockType  The type of the lock used to synchronize allocator access.
 ///                   Must be default-constructible.
 template <typename LockType>
-class SynchronizedAllocator : public Allocator {
+class SynchronizedAllocator : public pw::Allocator {
  private:
   using Pointer = sync::BorrowedPointer<Allocator, LockType>;
 
@@ -61,7 +63,7 @@ class SynchronizedAllocator : public Allocator {
   /// @endcode
   Pointer Borrow() const { return borrowable_.acquire(); }
 
- private:
+ protected:
   /// @copydoc Allocator::Allocate
   void* DoAllocate(Layout layout) override {
     std::lock_guard lock(lock_);
@@ -73,9 +75,6 @@ class SynchronizedAllocator : public Allocator {
     std::lock_guard lock(lock_);
     return allocator_.Deallocate(ptr);
   }
-
-  /// @copydoc Allocator::Deallocate
-  void DoDeallocate(void* ptr, Layout) override { DoDeallocate(ptr); }
 
   /// @copydoc Allocator::Resize
   bool DoResize(void* ptr, size_t new_size) override {
@@ -94,12 +93,19 @@ class SynchronizedAllocator : public Allocator {
     return allocator_.GetAllocated();
   }
 
+  /// @copydoc Allocator::DoMeasureFragmentation
+  std::optional<Fragmentation> DoMeasureFragmentation() const override {
+    std::lock_guard lock(lock_);
+    return allocator_.MeasureFragmentation();
+  }
+
   /// @copydoc Deallocator::GetInfo
   Result<Layout> DoGetInfo(InfoType info_type, const void* ptr) const override {
     std::lock_guard lock(lock_);
     return GetInfo(allocator_, info_type, ptr);
   }
 
+ private:
   Allocator& allocator_ PW_GUARDED_BY(lock_);
   mutable LockType lock_;
   sync::Borrowable<Allocator, LockType> borrowable_;
@@ -110,5 +116,7 @@ class SynchronizedAllocator : public Allocator {
 /// This can be useful with allocator parameters for module configuration, e.g.
 /// PW_MALLOC_LOCK_TYPE.
 using NoSync = pw::sync::NoLock;
+
+/// @}
 
 }  // namespace pw::allocator

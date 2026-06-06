@@ -32,6 +32,7 @@
  *   }
  */
 
+/* LINT.IfChange(tokenizer_sections) */
 SECTIONS
 {
   /*
@@ -83,3 +84,4 @@ SECTIONS
     KEEP(*(.rodata.*_pw_tokenizer_string_entry_*))
   }
 }
+/* LINT.ThenChange(pw_add_tokenizer_sections_to_default_script.ld:tokenizer_sections) */

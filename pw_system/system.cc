@@ -21,8 +21,8 @@
 #include "pw_allocator/best_fit.h"
 #include "pw_allocator/synchronized_allocator.h"
 #include "pw_assert/check.h"
-#include "pw_async2/allocate_task.h"
-#include "pw_async2/pend_func_task.h"
+#include "pw_async2/basic_dispatcher.h"
+#include "pw_async2/func_task.h"
 #include "pw_log/log.h"
 #include "pw_rpc/echo_service_pwpb.h"
 #include "pw_sync/interrupt_spin_lock.h"
@@ -45,9 +45,7 @@
 namespace pw {
 
 void SystemStart(channel::ByteReaderWriter& io_channel) {
-  System().Init(io_channel);
-
-  system::StartScheduler();
+  system::StartAndClobberTheStack(io_channel);
 }
 
 namespace system {
@@ -71,13 +69,8 @@ internal::PacketIO& InitializePacketIoGlobal(
 // be moved to `pw::system::AsyncCore`.
 template <typename Func>
 [[nodiscard]] bool PostTaskFunction(Func&& func) {
-  async2::Task* task = async2::AllocateTask<async2::PendFuncTask<Func>>(
-      System().allocator(), std::forward<Func>(func));
-  if (task == nullptr) {
-    return false;
-  }
-  System().dispatcher().Post(*task);
-  return true;
+  return System().dispatcher().Post(System().allocator(),
+                                    std::forward<Func>(func)) != nullptr;
 }
 
 template <typename Func>
@@ -85,12 +78,14 @@ void PostTaskFunctionOrCrash(Func&& func) {
   PW_CHECK(PostTaskFunction(std::forward<Func>(func)));
 }
 
-}  // namespace
-
-async2::Dispatcher& AsyncCore::dispatcher() {
-  static async2::Dispatcher dispatcher;
+async2::RunnableDispatcher& runnable_dispatcher() {
+  static async2::BasicDispatcher dispatcher;
   return dispatcher;
 }
+
+}  // namespace
+
+async2::Dispatcher& AsyncCore::dispatcher() { return runnable_dispatcher(); }
 
 Allocator& AsyncCore::allocator() {
   alignas(
@@ -136,7 +131,7 @@ void AsyncCore::Init(channel::ByteReaderWriter& io_channel) {
 
   PW_CONSTINIT static ThreadContextFor<kDispatcherThread> dispatcher_thread;
   Thread(dispatcher_thread, [] {
-    System().dispatcher().RunToCompletion();
+    runnable_dispatcher().RunForever();
   }).detach();
 
   PW_CONSTINIT static ThreadContextFor<kWorkQueueThread> work_queue_thread;
@@ -178,6 +173,12 @@ async2::Poll<> AsyncCore::InitTask(async2::Context&) {
 
   PW_LOG_INFO("pw_system initialization complete");
   return async2::Ready();
+}
+
+void StartAndClobberTheStack(channel::ByteReaderWriter& io_channel) {
+  System().Init(io_channel);
+
+  StartSchedulerAndClobberTheStack();
 }
 
 }  // namespace system

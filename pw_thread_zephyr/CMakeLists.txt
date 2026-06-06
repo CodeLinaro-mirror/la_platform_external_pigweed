@@ -47,11 +47,11 @@ pw_add_library(pw_thread_zephyr.sleep STATIC
   PUBLIC_DEPS
     pw_chrono.system_clock
     pw_thread.sleep.facade
+  PRIVATE_DEPS
+    pw_assert.check
+    pw_thread.thread
   SOURCES
     sleep.cc
-  PRIVATE_DEPS
-    pw_chrono_zephyr.system_clock
-    pw_assert.check
 )
 pw_zephyrize_libraries_ifdef(
   CONFIG_PIGWEED_THREAD_SLEEP

@@ -1,4 +1,4 @@
-# Copyright 2023 The Pigweed Authors
+# Copyright 2025 The Pigweed Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not
 # use this file except in compliance with the License. You may obtain a copy of
@@ -13,8 +13,12 @@
 # the License.
 """Tests for the workflows launcher CLI."""
 
+import argparse
 import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from google.protobuf import json_format
 from pw_build.proto import workflows_pb2
@@ -30,6 +34,21 @@ _EXAMPLE_CONFIG = """
       "build_type": "bazel",
       "args": [],
       "env": {}
+    }
+  ],
+  "output_specs": [
+    {
+      "name": "output_one_strip",
+      "glob_patterns": [
+        "bazel-bin/1*"
+      ],
+      "strip_prefix": "bazel-bin/"
+    },
+    {
+      "name": "output_two_nostrip",
+      "glob_patterns": [
+        "bazel-bin/2*"
+      ]
     }
   ],
   "builds": [
@@ -50,6 +69,7 @@ _EXAMPLE_CONFIG = """
           "--//pw_toolchain/cc:cxx_standard=20"
         ]
       },
+      "use_output": ["output_one_strip"],
       "targets": [
         "//..."
       ]
@@ -148,7 +168,25 @@ class TestWorkflowsLauncher(unittest.TestCase):
                 'analyzer_friendly_args: "--check"',
             )
         )
-        actual = cli.dump_fragment('format').strip()
+        actual = cli.describe().describe(['format']).strip()
+        self.assertEqual(actual, expected)
+
+    def test_describe_multiple(self):
+        cli = self._load_config(_EXAMPLE_CONFIG)
+        expected = '''name: "format"
+description: "Find and fix code formatting issues"
+use_config: "bazel_default"
+target: "@pigweed//:format"
+analyzer_friendly_args: "--check"
+---
+name: "presubmit"
+builds: "all_host"
+builds: "docs"
+builds: "rp2040"
+builds: "rp2350"
+analyzers: "format"
+analyzers: "owners_lint"'''
+        actual = cli.describe().describe(['format', 'presubmit']).strip()
         self.assertEqual(actual, expected)
 
     def test_group(self):
@@ -164,7 +202,7 @@ class TestWorkflowsLauncher(unittest.TestCase):
                 'analyzers: "owners_lint"',
             )
         )
-        actual = cli.dump_fragment('presubmit').strip()
+        actual = cli.describe().describe(['presubmit']).strip()
         self.assertEqual(actual, expected)
 
     def test_build(self):
@@ -182,7 +220,7 @@ class TestWorkflowsLauncher(unittest.TestCase):
                 'targets: "//..."',
             )
         )
-        actual = cli.dump_fragment('build_rp2040_tests').strip()
+        actual = cli.describe().describe(['build_rp2040_tests']).strip()
         self.assertEqual(actual, expected)
 
     def test_build_config(self):
@@ -194,18 +232,59 @@ class TestWorkflowsLauncher(unittest.TestCase):
                 'build_type: "bazel"',
             )
         )
-        actual = cli.dump_fragment('bazel_default').strip()
+        actual = cli.describe().describe(['bazel_default']).strip()
         self.assertEqual(actual, expected)
 
     def test_empty_config(self):
         cli = self._load_config('{}')
         with self.assertRaises(ValueError):
-            cli.dump_fragment('bazel_default').strip()
+            cli.describe().describe(['bazel_default']).strip()
 
     def test_empty_fragment_name(self):
         cli = self._load_config(_EXAMPLE_CONFIG)
         with self.assertRaises(ValueError):
-            cli.dump_fragment('').strip()
+            cli.describe().describe(['']).strip()
+
+    @patch('pw_build.workflows.launcher.WorkflowsManager')
+    @patch('pw_build.project_builder.ProjectBuilder')
+    def test_artifacts_manifest_generation(self, _, mock_manager_class):
+        """Generate artifact manifest and check contents"""
+        mock_manager = mock_manager_class.return_value
+        # Ensure 'all_host_cpp20' is recognized as a build name.
+        mock_manager.get_build_names.return_value = ['all_host_cpp20']
+        mock_manager.get_group_names.return_value = []
+        mock_manager.create_build_recipes.return_value = []
+
+        # Mock collect_artifacts to return a sample BuildArtifacts.
+        artifacts = workflows_pb2.BuildArtifacts()
+        artifacts.output_root = 'out/all_host_cpp20'
+        group = artifacts.output_groups.add()
+        group.matching_files.append('foo.bin')
+        mock_manager.collect_artifacts.return_value = artifacts
+
+        cli = self._load_config(_EXAMPLE_CONFIG)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            manifest_path = Path(tmp_dir) / 'manifest.textproto'
+            args = argparse.Namespace(
+                directory=None,
+                output_dir=Path('out'),
+                extra_arg=None,
+                artifacts_manifest=manifest_path,
+            )
+
+            plugins = cli.plugins(args)
+            build_plugin = next(p for p in plugins if p.name() == 'build')
+
+            # Run the plugin for the build that has use_output in the config.
+            build_plugin.run(['all_host_cpp20'])
+
+            # Verify that the manifest file was written with the expected
+            # content.
+            self.assertTrue(manifest_path.exists())
+            content = manifest_path.read_text()
+            self.assertIn('foo.bin', content)
+            self.assertIn('out/all_host_cpp20', content)
 
 
 if __name__ == '__main__':

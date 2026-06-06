@@ -1,4 +1,4 @@
-// Copyright 2024 The Pigweed Authors
+// Copyright 2025 The Pigweed Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not
 // use this file except in compliance with the License. You may obtain a copy of
@@ -14,7 +14,8 @@
 
 #include "pw_bluetooth_proxy/gatt_notify_channel.h"
 
-#include "pw_assert/check.h"
+#include <mutex>
+
 #include "pw_bluetooth/att.emb.h"
 #include "pw_bluetooth/emboss_util.h"
 #include "pw_bluetooth/l2cap_frames.emb.h"
@@ -23,127 +24,37 @@
 
 namespace pw::bluetooth::proxy {
 
-std::optional<H4PacketWithH4> GattNotifyChannel::GenerateNextTxPacket() {
-  if (state() != State::kRunning || PayloadQueueEmpty()) {
-    return std::nullopt;
+GattNotifyChannel::GattNotifyChannel(L2capChannel& channel,
+                                     uint16_t attribute_handle)
+    : internal::GenericL2capChannel(channel),
+      attribute_handle_(attribute_handle) {
+  std::optional<uint16_t> max_l2cap_payload_size =
+      channel.MaxL2capPayloadSize();
+  if (!max_l2cap_payload_size.has_value()) {
+    PW_LOG_ERROR("Maximum L2CAP payload size is not set.");
+  } else if (*max_l2cap_payload_size <=
+             emboss::AttHandleValueNtf::MinSizeInBytes()) {
+    PW_LOG_ERROR(
+        "Maximum L2CAP payload size is smaller than minimum attribute size.");
+  } else {
+    max_attribute_size_ =
+        *max_l2cap_payload_size - emboss::AttHandleValueNtf::MinSizeInBytes();
   }
-
-  ConstByteSpan attribute_value = GetFrontPayloadSpan();
-
-  std::optional<uint16_t> max_l2cap_payload_size = MaxL2capPayloadSize();
-  // This should have been caught during Write.
-  PW_CHECK(max_l2cap_payload_size);
-  const uint16_t max_attribute_size =
-      *max_l2cap_payload_size - emboss::AttHandleValueNtf::MinSizeInBytes();
-  // This should have been caught during Write.
-  PW_CHECK(attribute_value.size() < max_attribute_size);
-
-  size_t att_frame_size =
-      emboss::AttHandleValueNtf::MinSizeInBytes() + attribute_value.size();
-
-  pw::Result<H4PacketWithH4> result = PopulateTxL2capPacket(att_frame_size);
-  if (!result.ok()) {
-    return std::nullopt;
-  }
-  H4PacketWithH4 h4_packet = std::move(result.value());
-
-  // At this point we assume we can return a PDU with the payload.
-  PopFrontPayload();
-
-  // Write ATT PDU.
-  Result<emboss::AclDataFrameWriter> acl =
-      MakeEmbossWriter<emboss::AclDataFrameWriter>(h4_packet.GetHciSpan());
-  PW_CHECK_OK(acl);
-  PW_CHECK(acl->Ok());
-
-  Result<emboss::BFrameWriter> l2cap = MakeEmbossWriter<emboss::BFrameWriter>(
-      acl->payload().BackingStorage().data(),
-      acl->payload().BackingStorage().SizeInBytes());
-  PW_CHECK_OK(l2cap);
-  PW_CHECK(l2cap->Ok());
-
-  PW_CHECK(att_frame_size == l2cap->payload().BackingStorage().SizeInBytes());
-  Result<emboss::AttHandleValueNtfWriter> att_notify =
-      MakeEmbossWriter<emboss::AttHandleValueNtfWriter>(
-          attribute_value.size(),
-          l2cap->payload().BackingStorage().data(),
-          att_frame_size);
-  PW_CHECK_OK(att_notify);
-
-  att_notify->attribute_opcode().Write(emboss::AttOpcode::ATT_HANDLE_VALUE_NTF);
-  att_notify->attribute_handle().Write(attribute_handle_);
-  PW_CHECK(
-      TryToCopyToEmbossStruct(att_notify->attribute_value(), attribute_value));
-  PW_CHECK(att_notify->Ok());
-
-  return h4_packet;
 }
 
 Status GattNotifyChannel::DoCheckWriteParameter(
-    pw::multibuf::MultiBuf& payload) {
-  std::optional<uint16_t> max_l2cap_payload_size = MaxL2capPayloadSize();
-  if (!max_l2cap_payload_size) {
-    PW_LOG_ERROR("Tried to write before LE_Read_Buffer_Size processed.");
+    const multibuf::MultiBuf& payload) {
+  if (max_attribute_size_ == 0) {
+    PW_LOG_WARN("Channel created before LE_Read_Buffer_Size processed.");
     return Status::FailedPrecondition();
   }
-  if (*max_l2cap_payload_size <= emboss::AttHandleValueNtf::MinSizeInBytes()) {
-    PW_LOG_ERROR("LE ACL data packet size limit does not support writing.");
-    return Status::FailedPrecondition();
+  if (payload.size() > max_attribute_size_) {
+    PW_LOG_WARN("Attribute too large (%zu > %d). So will not process.",
+                payload.size(),
+                max_attribute_size_);
+    return Status::InvalidArgument();
   }
-  const uint16_t max_attribute_size =
-      *max_l2cap_payload_size - emboss::AttHandleValueNtf::MinSizeInBytes();
-  if (payload.size() > max_attribute_size) {
-    PW_LOG_ERROR("Attribute too large (%zu > %d). So will not process.",
-                 payload.size(),
-                 max_attribute_size);
-    return pw::Status::InvalidArgument();
-  }
-
-  return pw::OkStatus();
-}
-
-pw::Result<GattNotifyChannel> GattNotifyChannel::Create(
-    L2capChannelManager& l2cap_channel_manager,
-    uint16_t connection_handle,
-    uint16_t attribute_handle,
-    ChannelEventCallback&& event_fn) {
-  if (!AreValidParameters(/*connection_handle=*/connection_handle,
-                          /*local_cid=*/kAttributeProtocolCID,
-                          /*remote_cid=*/kAttributeProtocolCID)) {
-    return pw::Status::InvalidArgument();
-  }
-  if (attribute_handle == 0) {
-    PW_LOG_ERROR("Attribute handle cannot be 0.");
-    return pw::Status::InvalidArgument();
-  }
-  return GattNotifyChannel(/*l2cap_channel_manager=*/l2cap_channel_manager,
-                           /*connection_handle=*/connection_handle,
-                           /*attribute_handle=*/attribute_handle,
-                           std::move(event_fn));
-}
-
-GattNotifyChannel::GattNotifyChannel(L2capChannelManager& l2cap_channel_manager,
-                                     uint16_t connection_handle,
-                                     uint16_t attribute_handle,
-                                     ChannelEventCallback&& event_fn)
-    : SingleChannelProxy(
-          /*l2cap_channel_manager=*/l2cap_channel_manager,
-          /*rx_multibuf_allocator*/ nullptr,
-          /*connection_handle=*/connection_handle,
-          /*transport=*/AclTransportType::kLe,
-          /*local_cid=*/kAttributeProtocolCID,
-          /*remote_cid=*/kAttributeProtocolCID,
-          /*payload_from_controller_fn=*/nullptr,
-          /*payload_from_host_fn=*/nullptr,
-          /*event_fn=*/std::move(event_fn)),
-      attribute_handle_(attribute_handle) {
-  PW_LOG_INFO("btproxy: GattNotifyChannel ctor - attribute_handle: %u",
-              attribute_handle_);
-}
-
-GattNotifyChannel::~GattNotifyChannel() {
-  PW_LOG_INFO("btproxy: GattNotifyChannel dtor - attribute_handle: %u",
-              attribute_handle_);
+  return OkStatus();
 }
 
 }  // namespace pw::bluetooth::proxy

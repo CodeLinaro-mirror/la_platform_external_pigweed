@@ -20,6 +20,8 @@
 // These host link functions should be implemented by the system integrator.
 namespace pw::chre {
 
+/// @module{pw_chre}
+
 /// This is a token representing a message that CHRE allocated.
 /// It must be passed to `FreeMessageToAp` when the message is finished.
 using MessageToApContext = const void*;
@@ -61,7 +63,7 @@ struct MessageToAp {
 /// The client must implement this method, and the client is responsible for
 /// calling `FreeMessageToAp` once they are finished with the message.
 /// @param[in] message The message to be sent.
-/// @param[out] bool Whether this method was successful.
+/// @returns Whether this method was successful.
 bool SendMessageToAp(MessageToAp message);
 
 }  // namespace pw::chre

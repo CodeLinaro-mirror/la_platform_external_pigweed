@@ -22,18 +22,32 @@ from pathlib import Path
 import sys
 from typing import NoReturn
 
-from google.protobuf import json_format, message, text_format
+from google.protobuf import json_format, text_format
+from pw_cli import multitool, argument_types
+from pw_config_loader import find_config
+import yaml
+
+try:
+    import tomllib  # type: ignore
+except ModuleNotFoundError:
+    import toml as tomllib  # type: ignore
+
 from pw_build import project_builder
 from pw_build.proto import workflows_pb2
 from pw_build.workflows.bazel_driver import BazelBuildDriver
+from pw_build.workflows.build_plugin import WorkflowBuildPlugin
+from pw_build.workflows.describe import Describe
 from pw_build.workflows.manager import WorkflowsManager
-from pw_cli import multitool
-from pw_config_loader import find_config
 
 _LOG = logging.getLogger(__name__)
 _PROJECT_BUILDER_LOGGER = logging.getLogger(f'{_LOG.name}.project_builder')
 
-_WORKFLOWS_FILE = 'workflows.json'
+_WORKFLOWS_FILES = (
+    'workflows.json',
+    'workflows.textproto',
+    'workflows.toml',
+    'workflows.yaml',
+)
 
 
 class _BuiltinPlugin(multitool.MultitoolPlugin):
@@ -62,9 +76,11 @@ class _WorkflowToolPlugin(multitool.MultitoolPlugin):
         self,
         fragment: workflows_pb2.Tool,
         manager: WorkflowsManager,
+        artifacts_manifest: Path | None = None,
     ):
         self._fragment = fragment
         self._manager = manager
+        self._artifacts_manifest = artifacts_manifest
 
     def name(self) -> str:
         return self._fragment.name
@@ -81,13 +97,20 @@ class _WorkflowToolPlugin(multitool.MultitoolPlugin):
         # Don't forward project builder output to stdout when launching a
         # tool, it pollutes tool output.
         _PROJECT_BUILDER_LOGGER.propagate = False
-        return project_builder.run_builds(
-            project_builder.ProjectBuilder(
-                build_recipes=recipes,
-                execute_command=project_builder.execute_command_pure,
-                root_logger=_PROJECT_BUILDER_LOGGER,
-            ),
+        builder = project_builder.ProjectBuilder(
+            build_recipes=recipes,
+            execute_command=project_builder.execute_command_pure,
+            root_logger=_PROJECT_BUILDER_LOGGER,
         )
+        result = builder.run_builds()
+
+        if self._artifacts_manifest:
+            artifacts = self._manager.collect_artifacts(self._fragment.name)
+            self._artifacts_manifest.write_text(
+                text_format.MessageToString(artifacts),
+            )
+
+        return result
 
 
 class _WorkflowGroupPlugin(multitool.MultitoolPlugin):
@@ -95,9 +118,11 @@ class _WorkflowGroupPlugin(multitool.MultitoolPlugin):
         self,
         fragment: workflows_pb2.TaskGroup,
         manager: WorkflowsManager,
+        artifacts_manifest: Path | None = None,
     ):
         self._fragment = fragment
         self._manager = manager
+        self._artifacts_manifest = artifacts_manifest
 
     def name(self) -> str:
         return self._fragment.name
@@ -107,7 +132,7 @@ class _WorkflowGroupPlugin(multitool.MultitoolPlugin):
 
     def run(self, plugin_args: Sequence[str]) -> int:
         parser = argparse.ArgumentParser(
-            prog=f'pw {self.name()}',
+            prog=f'./pw {self.name()}',
             description=self.help(),
         )
         step_choices = [
@@ -149,7 +174,15 @@ class _WorkflowGroupPlugin(multitool.MultitoolPlugin):
                 build_recipes=recipes,
                 root_logger=_PROJECT_BUILDER_LOGGER,
             )
-            return builder.run_builds()
+            result = builder.run_builds()
+
+            if self._artifacts_manifest:
+                artifacts = self._manager.collect_artifacts(args.step)
+                self._artifacts_manifest.write_text(
+                    text_format.MessageToString(artifacts),
+                )
+
+            return result
 
         recipes = self._manager.program_group(self.name())
         _PROJECT_BUILDER_LOGGER.propagate = True
@@ -164,8 +197,10 @@ class WorkflowsCli(multitool.MultitoolCli):
     """A CLI entry point for launching project-specific workflows."""
 
     def __init__(self, config: workflows_pb2.WorkflowSuite | None = None):
+        super().__init__()
         self.config: workflows_pb2.WorkflowSuite | None = config
         self._workflows: WorkflowsManager | None = None
+        self._artifacts_manifest: Path | None = None
 
     @staticmethod
     def _load_proto_json(config: Path) -> workflows_pb2.WorkflowSuite:
@@ -175,76 +210,90 @@ class WorkflowsCli(multitool.MultitoolCli):
         return msg
 
     @staticmethod
+    def _load_proto_textproto(config: Path) -> workflows_pb2.WorkflowSuite:
+        return text_format.Parse(
+            config.read_text(),
+            workflows_pb2.WorkflowSuite(),
+        )
+
+    @staticmethod
+    def _load_proto_toml(config: Path) -> workflows_pb2.WorkflowSuite:
+        toml_msg = tomllib.loads(config.read_text())
+        msg = workflows_pb2.WorkflowSuite()
+        json_format.ParseDict(toml_msg, msg)
+        return msg
+
+    @staticmethod
+    def _load_proto_yaml(config: Path) -> workflows_pb2.WorkflowSuite:
+        with config.open() as ins:
+            yaml_msg = yaml.safe_load(ins)
+        msg = workflows_pb2.WorkflowSuite()
+        json_format.ParseDict(yaml_msg, msg)
+        return msg
+
+    @staticmethod
     def _load_config_from(
         search_from: Path = Path.cwd(),
     ) -> workflows_pb2.WorkflowSuite:
         config = next(
-            find_config.configs_in_parents(_WORKFLOWS_FILE, search_from),
+            find_config.configs_in_parents(_WORKFLOWS_FILES, search_from),
             None,
         )
         if not config:
             _LOG.critical(
-                'No `%s` file found in current directory or its parents',
-                _WORKFLOWS_FILE,
+                'No `%s` files found in current directory (%s) or its parents',
+                _WORKFLOWS_FILES,
+                search_from,
             )
             return workflows_pb2.WorkflowSuite()
-        return WorkflowsCli._load_proto_json(config)
 
-    def _dump_textproto(self, plugin_args: Sequence[str]) -> int:
-        parser = argparse.ArgumentParser()
+        if config.suffix == '.json':
+            return WorkflowsCli._load_proto_json(config)
+        if config.suffix == '.textproto':
+            return WorkflowsCli._load_proto_textproto(config)
+        if config.suffix == '.toml':
+            return WorkflowsCli._load_proto_toml(config)
+        if config.suffix == '.yaml':
+            return WorkflowsCli._load_proto_yaml(config)
+
+        raise ValueError(f'{config} has suffix {config.suffix}')
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        super().add_arguments(parser)
         parser.add_argument(
-            'name',
-            nargs='?',
-            default=None,
+            '--output-dir',
+            '-o',
+            default=Path('out'),
+            type=Path,
+            help=(
+                'Output root for builds triggered by launched workflows. '
+                'Builds and tools will be nested in configuration-specific '
+                'subdirectories.'
+            ),
         )
-        args = parser.parse_args(plugin_args)
-        if self.config is None:
-            print('Config is empty')
-            return 0
-        if not args.name:
-            print(self.dump_config())
-        else:
-            print(self.dump_fragment(args.name))
-        return 0
 
-    def dump_config(self) -> str:
-        """Dumps the entire config in a human-readable format."""
-        if self.config is None:
-            return ''
+        parser.add_argument(
+            '--extra-arg',
+            '-X',
+            action=argument_types.DictOfListsAction,
+            metavar=('BUILD_TYPE', 'ARGUMENT'),
+            help=(
+                'Forwards additional arguments to all builds of the specified '
+                'build type. These are always injected at the end of the '
+                'configuration-specific list of arguments.'
+            ),
+        )
 
-        return text_format.MessageToBytes(self.config).decode()
-
-    def dump_fragment(self, fragment_name: str) -> str:
-        """Dumps a fragment of the config in a human-readable format."""
-        if not fragment_name:
-            raise ValueError('Invalid empty fragment name')
-        dump: message.Message | None = None
-
-        if self.config is not None:
-            for conf in self.config.configs:
-                if conf.name == fragment_name:
-                    dump = conf
-                    break
-            for tool in self.config.tools:
-                if tool.name == fragment_name:
-                    dump = tool
-                    break
-                if tool.build_config.name == fragment_name:
-                    dump = tool.build_config
-                    break
-            for build in self.config.builds:
-                if build.name == fragment_name:
-                    dump = build
-                    break
-            for group in self.config.groups:
-                if group.name == fragment_name:
-                    dump = group
-                    break
-        if dump is None:
-            raise ValueError(
-                f'Could not find any config fragment named `{fragment_name}`'
-            )
-        return text_format.MessageToBytes(dump).decode()
+        parser.add_argument(
+            '--artifacts-manifest',
+            default=None,
+            type=Path,
+            help=(
+                'If exactly one step is being executed, any output artifacts '
+                'configured for that step will be written to this path as a '
+                'textproto with message BuildArtifacts.'
+            ),
+        )
 
     def _launch_analyzer(self, args: Sequence[str]) -> int:
         if self._workflows is None:
@@ -255,39 +304,61 @@ class WorkflowsCli(multitool.MultitoolCli):
         # Don't forward project builder output to stdout when launching a
         # tool, it pollutes tool output.
         _PROJECT_BUILDER_LOGGER.propagate = False
-        return project_builder.run_builds(
-            project_builder.ProjectBuilder(
-                build_recipes=self._workflows.program_tool(
-                    args[0], args[1:], as_analyzer=True
-                ),
-                execute_command=project_builder.execute_command_pure,
+        builder = project_builder.ProjectBuilder(
+            build_recipes=self._workflows.program_tool(
+                args[0], args[1:], as_analyzer=True
             ),
+            execute_command=project_builder.execute_command_pure,
         )
+
+        if self._artifacts_manifest:
+            builder.clean_builds()
+
+        result = builder.run_builds()
+
+        if self._artifacts_manifest:
+            artifacts = self._workflows.collect_artifacts(args[0])
+            self._artifacts_manifest.write_text(
+                text_format.MessageToString(artifacts),
+            )
+
+        return result
 
     def _launch_build(self, args: Sequence[str]) -> int:
         if self._workflows is None:
             raise AssertionError(
                 'Internal error: failed to initialize workflows manager'
             )
-        _PROJECT_BUILDER_LOGGER.propagate = False
-        return project_builder.run_builds(
-            project_builder.ProjectBuilder(
-                build_recipes=self._workflows.program_build(args[0]),
-                root_logger=_PROJECT_BUILDER_LOGGER,
-            )
+        _PROJECT_BUILDER_LOGGER.propagate = True
+        recipes = self._workflows.program_build(args[0])
+        builder = project_builder.ProjectBuilder(
+            build_recipes=recipes,
+            root_logger=_PROJECT_BUILDER_LOGGER,
         )
+
+        if self._artifacts_manifest:
+            builder.clean_builds()
+
+        result = builder.run_builds()
+
+        if self._artifacts_manifest:
+            artifacts = self._workflows.collect_artifacts(args[0])
+            self._artifacts_manifest.write_text(
+                text_format.MessageToString(artifacts),
+            )
+
+        return result
+
+    def describe(self) -> Describe:
+        return Describe(config=self.config, workflows=self._workflows)
 
     def _builtin_plugins(self) -> list[multitool.MultitoolPlugin]:
         return [
-            _BuiltinPlugin(
-                name='build',
-                description='Launch one or more builds',
-                callback=self._launch_build,
-            ),
+            WorkflowBuildPlugin(self._workflows, self._artifacts_manifest),
             _BuiltinPlugin(
                 name='describe',
                 description='Describe a build, tool, or group',
-                callback=self._dump_textproto,
+                callback=self.describe().dump,
             ),
             _BuiltinPlugin(
                 name='check',
@@ -296,29 +367,82 @@ class WorkflowsCli(multitool.MultitoolCli):
             ),
         ]
 
-    def plugins(self) -> Sequence[multitool.MultitoolPlugin]:
+    def plugins(
+        self, args: argparse.Namespace
+    ) -> Sequence[multitool.MultitoolPlugin]:
         if not self.config:
-            self.config = self._load_config_from()
+            self.config = self._load_config_from(args.directory or Path.cwd())
+
+        self._artifacts_manifest = args.artifacts_manifest
+
         self._workflows = WorkflowsManager(
             self.config,
             {
                 "bazel": BazelBuildDriver(),
             },
             working_dir=Path.cwd(),
-            base_out_dir=Path.cwd() / 'out',
+            base_out_dir=args.output_dir,
+            extra_build_args=args.extra_arg,
         )
 
         all_plugins = []
         all_plugins.extend(self._builtin_plugins())
         all_plugins.extend(
-            [_WorkflowToolPlugin(t, self._workflows) for t in self.config.tools]
+            [
+                _WorkflowToolPlugin(
+                    t,
+                    self._workflows,
+                    self._artifacts_manifest,
+                )
+                for t in self.config.tools
+            ]
         )
         all_plugins.extend(
             [
-                _WorkflowGroupPlugin(g, self._workflows)
+                _WorkflowGroupPlugin(
+                    g,
+                    self._workflows,
+                    self._artifacts_manifest,
+                )
                 for g in self.config.groups
             ]
         )
+
+        # Helper to work around mypy bug limitation for the lambda pattern of
+        # argument freezing (https://github.com/python/mypy/issues/12557).
+        def create_build_callback(
+            build: workflows_pb2.Build,
+        ) -> Callable[[Sequence[str]], int]:
+            return lambda _: self._launch_build([build.name])
+
+        for build in self.config.builds:
+            if not build.rerun_shortcut:
+                continue
+            all_plugins.append(
+                _BuiltinPlugin(
+                    name=build.rerun_shortcut,
+                    description=build.description,
+                    callback=create_build_callback(build),
+                )
+            )
+
+        #
+        def create_tool_callback(
+            tool: workflows_pb2.Tool,
+        ) -> Callable[[Sequence[str]], int]:
+            return lambda args: self._launch_analyzer([tool.name, *args])
+
+        for tool in self.config.tools:
+            if not tool.rerun_shortcut:
+                continue
+            all_plugins.append(
+                _BuiltinPlugin(
+                    name=tool.rerun_shortcut,
+                    description=f'(Analyzer) {tool.description}',
+                    callback=create_tool_callback(tool),
+                )
+            )
+
         return all_plugins
 
     def main(self) -> NoReturn:

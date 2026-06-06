@@ -15,7 +15,7 @@
 
 #include <cstddef>
 
-#include "pw_allocator/allocator.h"
+#include "pw_allocator/abstract_allocator.h"
 #include "pw_allocator/capability.h"
 #include "pw_bytes/span.h"
 
@@ -43,17 +43,14 @@ class Owned : public GenericOwned {
   void set_object(T* object) { object_ = object; }
 
  private:
-  void DoDestroy() override {
-    if (object_ != nullptr) {
-      std::destroy_at(object_);
-      object_ = nullptr;
-    }
-  }
+  void DoDestroy() override;
 
   T* object_ = nullptr;
 };
 
 }  // namespace internal
+
+/// @submodule{pw_allocator,concrete}
 
 /// Allocator that does not automatically delete.
 ///
@@ -73,12 +70,12 @@ class Owned : public GenericOwned {
 /// `MakeUnique` are NOT called. To have these destructors invoked, you can
 /// allocate "owned" objects using `NewOwned` and `MakeUniqueOwned`. This adds a
 /// small amount of overhead to the allocation.
-class BumpAllocator : public Allocator {
+class BumpAllocator : public AbstractAllocator {
  public:
   static constexpr Capabilities kCapabilities = kSkipsDestroy;
 
   /// Constructs a BumpAllocator without initializing it.
-  constexpr BumpAllocator() : Allocator(kCapabilities) {}
+  constexpr BumpAllocator() : AbstractAllocator(kCapabilities) {}
 
   /// Constructs a BumpAllocator and initializes it.
   explicit BumpAllocator(ByteSpan region) : BumpAllocator() { Init(region); }
@@ -97,18 +94,9 @@ class BumpAllocator : public Allocator {
   /// fail. Callers must check for this error before using the resulting
   /// pointer.
   ///
-  /// @param[in]  args...     Arguments passed to the object constructor.
+  /// @param[in]  args        Arguments passed to the object constructor.
   template <typename T, int&... kExplicitGuard, typename... Args>
-  T* NewOwned(Args&&... args) {
-    internal::Owned<T>* owned = New<internal::Owned<T>>();
-    T* ptr = owned != nullptr ? New<T>(std::forward<Args>(args)...) : nullptr;
-    if (ptr != nullptr) {
-      owned->set_object(ptr);
-      owned->set_next(owned_);
-      owned_ = owned;
-    }
-    return ptr;
-  }
+  T* NewOwned(Args&&... args);
 
   /// Constructs and object of type `T` from the given `args`, and wraps it in a
   /// `UniquePtr`
@@ -119,22 +107,21 @@ class BumpAllocator : public Allocator {
   /// The returned value may contain null if allocating memory for the object
   /// fails. Callers must check for null before using the `UniquePtr`.
   ///
-  /// @param[in]  args...     Arguments passed to the object constructor.
+  /// @param[in]  args        Arguments passed to the object constructor.
   template <typename T, int&... kExplicitGuard, typename... Args>
-  [[nodiscard]] UniquePtr<T> MakeUniqueOwned(Args&&... args) {
-    return UniquePtr<T>(NewOwned<T>(std::forward<Args>(args)...), *this);
-  }
+  [[nodiscard]] UniquePtr<T> MakeUniqueOwned(Args&&... args);
 
- private:
+ protected:
   /// @copydoc Allocator::Allocate
   void* DoAllocate(Layout layout) override;
 
-  /// @copydoc Allocator::Deallocate
-  void DoDeallocate(void*) override;
+  /// @copydoc Deallocator::Deallocate
+  void DoDeallocate(void* ptr) override;
 
   /// @copydoc Allocator::GetAllocated
   size_t DoGetAllocated() const override { return allocated_; }
 
+ private:
   /// Frees any owned objects and discards remaining memory.
   void Reset();
 
@@ -142,5 +129,38 @@ class BumpAllocator : public Allocator {
   ByteSpan remaining_;
   internal::GenericOwned* owned_ = nullptr;
 };
+
+/// @}
+
+// Template method implementations.
+
+namespace internal {
+
+template <typename T>
+void Owned<T>::DoDestroy() {
+  if (object_ != nullptr) {
+    std::destroy_at(object_);
+    object_ = nullptr;
+  }
+}
+
+}  // namespace internal
+
+template <typename T, int&... kExplicitGuard, typename... Args>
+T* BumpAllocator::NewOwned(Args&&... args) {
+  internal::Owned<T>* owned = New<internal::Owned<T>>();
+  T* ptr = owned != nullptr ? New<T>(std::forward<Args>(args)...) : nullptr;
+  if (ptr != nullptr) {
+    owned->set_object(ptr);
+    owned->set_next(owned_);
+    owned_ = owned;
+  }
+  return ptr;
+}
+
+template <typename T, int&... kExplicitGuard, typename... Args>
+UniquePtr<T> BumpAllocator::MakeUniqueOwned(Args&&... args) {
+  return UniquePtr<T>(NewOwned<T>(std::forward<Args>(args)...), *this);
+}
 
 }  // namespace pw::allocator

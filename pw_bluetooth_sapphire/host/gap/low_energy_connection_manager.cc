@@ -19,16 +19,15 @@
 #include <pw_preprocessor/compiler.h>
 
 #include <optional>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "pw_bluetooth_sapphire/internal/host/gap/gap.h"
-#include "pw_bluetooth_sapphire/internal/host/gap/generic_access_client.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/low_energy_connection.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/pairing_delegate.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/peer.h"
 #include "pw_bluetooth_sapphire/internal/host/gap/peer_cache.h"
-#include "pw_bluetooth_sapphire/internal/host/gatt/local_service_manager.h"
-#include "pw_bluetooth_sapphire/internal/host/hci-spec/constants.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/defaults.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/protocol.h"
 #include "pw_bluetooth_sapphire/internal/host/hci-spec/util.h"
@@ -38,7 +37,6 @@
 #include "pw_bluetooth_sapphire/internal/host/sm/security_manager.h"
 #include "pw_bluetooth_sapphire/internal/host/sm/smp.h"
 #include "pw_bluetooth_sapphire/internal/host/sm/types.h"
-#include "pw_bluetooth_sapphire/internal/host/sm/util.h"
 #include "pw_bluetooth_sapphire/internal/host/transport/transport.h"
 
 using bt::sm::BondableMode;
@@ -69,6 +67,14 @@ bool ShouldStopAlwaysAutoConnecting(pw::bluetooth::emboss::StatusCode err) {
   PW_MODIFY_DIAGNOSTICS_POP();
 }
 
+pw::bluetooth::emboss::LESleepClockAccuracyRange WorstCaseSca(
+    pw::bluetooth::emboss::LESleepClockAccuracyRange a,
+    pw::bluetooth::emboss::LESleepClockAccuracyRange b) {
+  using ScaType =
+      std::underlying_type_t<pw::bluetooth::emboss::LESleepClockAccuracyRange>;
+  return static_cast<ScaType>(a) < static_cast<ScaType>(b) ? a : b;
+}
+
 // During the initial connection to a peripheral we use the initial high
 // duty-cycle parameters to ensure that initiating procedures (bonding,
 // encryption setup, service discovery) are completed quickly. Once these
@@ -80,6 +86,20 @@ static const hci_spec::LEPreferredConnectionParameters
                                  kLEInitialConnIntervalMax,
                                  /*max_latency=*/0,
                                  hci_spec::defaults::kLESupervisionTimeout);
+
+const char* LowEnergyDisconnectReasonToString(
+    LowEnergyDisconnectReason reason) {
+  switch (reason) {
+    case LowEnergyDisconnectReason::kApiRequest:
+      return "api request";
+    case LowEnergyDisconnectReason::kError:
+      return "error";
+    case LowEnergyDisconnectReason::kZeroRef:
+      return "zero ref";
+    case LowEnergyDisconnectReason::kPeerDisconnection:
+      return "peer disconnection";
+  }
+}
 
 const char* kInspectRequestsNodeName = "pending_requests";
 const char* kInspectRequestNodeNamePrefix = "pending_request_";
@@ -104,6 +124,16 @@ const char* kInspectDisconnectLinkErrorNodeName = "disconnect_link_error_count";
 const char* kInspectDisconnectZeroRefNodeName = "disconnect_zero_ref_count";
 const char* kInspectDisconnectRemoteDisconnectionNodeName =
     "disconnect_remote_disconnection_count";
+const char* kInspectLastDisconnectedListName = "last_disconnected";
+const char* kInspectLastDisconnectedItemPeerIdPropertyName = "peer_id";
+const char* kInspectLastDisconnectedItemConnectedTimePropertyName =
+    "connected_@time";
+const char* kInspectLastDisconnectedItemTimePropertyName = "@time";
+const char* kInspectLastDisconnectedItemReasonPropertyName = "reason";
+const char* kInspectLastDisconnectedItemConnectionIntervalPropertyName =
+    "connection_interval_ms";
+const char* kInspectLastDisconnectedItemSupervisionTimeoutPropertyName =
+    "supervision_timeout_ms";
 
 }  // namespace
 
@@ -116,9 +146,12 @@ LowEnergyConnectionManager::LowEnergyConnectionManager(
     gatt::GATT::WeakPtr gatt,
     LowEnergyDiscoveryManager::WeakPtr discovery_manager,
     sm::SecurityManagerFactory sm_creator,
-    const AdapterState& adapter_state,
+    AdapterState adapter_state,
     pw::async::Dispatcher& dispatcher,
-    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider)
+    pw::bluetooth_sapphire::LeaseProvider& wake_lease_provider,
+    PeriodicAdvertisingSyncManager::TransferSyncFn&&
+        transfer_periodic_advertising_sync_fn,
+    iso::IsoGroupManager::CreateCigDependency create_cig_dependency)
     : dispatcher_(dispatcher),
       hci_(std::move(hci)),
       security_mode_(LESecurityMode::Mode1),
@@ -126,12 +159,14 @@ LowEnergyConnectionManager::LowEnergyConnectionManager(
       request_timeout_(kLECreateConnectionTimeout),
       peer_cache_(peer_cache),
       l2cap_(l2cap),
-      gatt_(gatt),
-      adapter_state_(adapter_state),
-      discovery_manager_(discovery_manager),
+      gatt_(std::move(gatt)),
+      adapter_state_(std::move(adapter_state)),
+      discovery_manager_(std::move(discovery_manager)),
       hci_connector_(connector),
       local_address_delegate_(addr_delegate),
       wake_lease_provider_(wake_lease_provider),
+      transfer_periodic_advertising_sync_fn_(
+          std::move(transfer_periodic_advertising_sync_fn)),
       weak_self_(this) {
   PW_DCHECK(peer_cache_);
   PW_DCHECK(l2cap_);
@@ -139,6 +174,18 @@ LowEnergyConnectionManager::LowEnergyConnectionManager(
   PW_DCHECK(hci_.is_alive());
   PW_DCHECK(hci_connector_);
   PW_DCHECK(local_address_delegate_);
+
+  if (adapter_state_.low_energy_state.IsFeatureSupported(
+          hci_spec::LESupportedFeature::kConnectedIsochronousStreamCentral)) {
+    central_iso_stream_manager_ = iso::IsoStreamManager::CreateCentral(
+        hci_, dispatcher_, wake_lease_provider_);
+
+    // Initialize the ISO group Manager.
+    iso_group_manager_ = std::make_unique<iso::IsoGroupManager>(
+        hci_,
+        central_iso_stream_manager_->GetWeakPtr(),
+        std::move(create_cig_dependency));
+  }
 }
 
 LowEnergyConnectionManager::~LowEnergyConnectionManager() {
@@ -158,7 +205,8 @@ LowEnergyConnectionManager::~LowEnergyConnectionManager() {
 
   // Clean up all connections.
   for (auto& iter : connections_) {
-    CleanUpConnection(std::move(iter.second));
+    CleanUpConnection(std::move(iter.second),
+                      LowEnergyDisconnectReason::kApiRequest);
   }
 
   connections_.clear();
@@ -292,7 +340,7 @@ bool LowEnergyConnectionManager::Disconnect(PeerId peer_id,
     inspect_properties_.disconnect_link_error_count_.Add(1);
   }
 
-  CleanUpConnection(std::move(conn));
+  CleanUpConnection(std::move(conn), reason);
   return true;
 }
 
@@ -381,6 +429,9 @@ void LowEnergyConnectionManager::AttachInspect(inspect::Node& parent,
       inspect_node_, kInspectDisconnectZeroRefNodeName);
   inspect_properties_.disconnect_remote_disconnection_count_.AttachInspect(
       inspect_node_, kInspectDisconnectRemoteDisconnectionNodeName);
+
+  last_disconnected_list_.AttachInspect(inspect_node_,
+                                        kInspectLastDisconnectedListName);
 }
 
 void LowEnergyConnectionManager::RegisterRemoteInitiatedLink(
@@ -445,11 +496,9 @@ void LowEnergyConnectionManager::RegisterRemoteInitiatedLink(
       peer_id, RequestAndConnector{std::move(request), std::move(connector)});
   // Wait until the connector is in the map to start in case the result callback
   // is called synchronously.
-  auto result_cb =
-      std::bind(&LowEnergyConnectionManager::OnRemoteInitiatedConnectResult,
-                this,
-                peer_id,
-                std::placeholders::_1);
+  auto result_cb = [this, peer_id](auto&& PH1) {
+    OnRemoteInitiatedConnectResult(peer_id, std::forward<decltype(PH1)>(PH1));
+  };
   conn_iter->second.connector->StartInbound(std::move(link),
                                             std::move(result_cb));
 }
@@ -467,6 +516,15 @@ void LowEnergyConnectionManager::SetPairingDelegate(
                                           ? delegate->io_capability()
                                           : sm::IOCapability::kNoInputNoOutput);
   }
+}
+
+std::unique_ptr<LowEnergyConnectionHandle>
+LowEnergyConnectionManager::AddConnectionRef(PeerId peer_id) {
+  auto iter = connections_.find(peer_id);
+  if (iter == connections_.end()) {
+    return nullptr;
+  }
+  return iter->second->AddRef();
 }
 
 void LowEnergyConnectionManager::OpenL2capChannel(
@@ -521,6 +579,42 @@ void LowEnergyConnectionManager::OpenL2capChannel(
       security_level, connection->bondable_mode(), std::move(pairing_cb));
 }
 
+void LowEnergyConnectionManager::CreateCig(
+    iso::CigParams cig_params,
+    std::vector<iso::CigCisParams> cis_params,
+    iso::IsoGroupManager::CreateCigCompleteCallback callback,
+    iso::IsoGroup::OnClosedCallback on_closed_callback,
+    std::vector<PeerId> expected_peers) {
+  if (!iso_group_manager_) {
+    callback(pw::unexpected(HostError::kNotSupported));
+    return;
+  }
+
+  if (!cig_params.worst_case_sca.has_value() && !expected_peers.empty()) {
+    bool all_peers_have_sca = true;
+    auto worst_sca =
+        pw::bluetooth::emboss::LESleepClockAccuracyRange::PPM_0_TO_20;
+    for (PeerId peer_id : expected_peers) {
+      Peer* peer = peer_cache_->FindById(peer_id);
+      if (!peer || !peer->le() ||
+          !peer->le()->sleep_clock_accuracy().has_value()) {
+        all_peers_have_sca = false;
+        break;
+      }
+      worst_sca =
+          WorstCaseSca(worst_sca, peer->le()->sleep_clock_accuracy().value());
+    }
+    if (all_peers_have_sca) {
+      cig_params.worst_case_sca = worst_sca;
+    }
+  }
+
+  iso_group_manager_->CreateCig(std::move(cig_params),
+                                std::move(cis_params),
+                                std::move(callback),
+                                std::move(on_closed_callback));
+}
+
 void LowEnergyConnectionManager::SetDisconnectCallbackForTesting(
     DisconnectCallback callback) {
   test_disconn_cb_ = std::move(callback);
@@ -547,7 +641,7 @@ void LowEnergyConnectionManager::ReleaseReference(
          bt_str(*conn->link()),
          bt_str(conn->peer_id()));
   inspect_properties_.disconnect_zero_ref_count_.Add(1);
-  CleanUpConnection(std::move(conn));
+  CleanUpConnection(std::move(conn), LowEnergyDisconnectReason::kZeroRef);
 }
 
 void LowEnergyConnectionManager::TryCreateNextConnection() {
@@ -731,10 +825,9 @@ bool LowEnergyConnectionManager::InitializeConnection(
       inspect_connections_node_,
       inspect_connections_node_.UniqueName(kInspectConnectionNodePrefix));
   connection->set_peer_disconnect_callback(
-      std::bind(&LowEnergyConnectionManager::OnPeerDisconnect,
-                this,
-                connection->link(),
-                std::placeholders::_1));
+      [this, capture0 = connection->link()](auto&& PH1) {
+        OnPeerDisconnect(capture0, std::forward<decltype(PH1)>(PH1));
+      });
   connection->set_error_callback([this, peer_id]() {
     Disconnect(peer_id, LowEnergyDisconnectReason::kError);
   });
@@ -756,14 +849,49 @@ bool LowEnergyConnectionManager::InitializeConnection(
          "notifying connection request callbacks (peer: %s)",
          bt_str(peer_id));
 
-  request.NotifyCallbacks(fit::ok(std::bind(
-      &internal::LowEnergyConnection::AddRef, conn_iter->second.get())));
+  request.NotifyCallbacks(fit::ok(
+      [capture0 = conn_iter->second.get()] { return capture0->AddRef(); }));
 
   return true;
 }
 
+void LowEnergyConnectionManager::RecordDisconnectInspect(
+    const internal::LowEnergyConnection& conn,
+    LowEnergyDisconnectReason reason) {
+  auto& inspect_item = last_disconnected_list_.CreateItem();
+  inspect_item.node.RecordString(kInspectLastDisconnectedItemPeerIdPropertyName,
+                                 conn.peer_id().ToString());
+  inspect_item.node.RecordInt(
+      kInspectLastDisconnectedItemConnectedTimePropertyName,
+      conn.create_time().time_since_epoch().count());
+  inspect_item.node.RecordInt(kInspectLastDisconnectedItemTimePropertyName,
+                              dispatcher_.now().time_since_epoch().count());
+  inspect_item.node.RecordString(kInspectLastDisconnectedItemReasonPropertyName,
+                                 LowEnergyDisconnectReasonToString(reason));
+
+  if (conn.link()) {
+    // The Controller accepts the connection interval n * 1.25. We store it the
+    // same way in memory. This multiplier converts it back to milliseconds.
+    static float kConnectionIntervalMultiplier = 1.25;
+    inspect_item.node.RecordUint(
+        kInspectLastDisconnectedItemConnectionIntervalPropertyName,
+        conn.link()->low_energy_parameters().interval() *
+            kConnectionIntervalMultiplier);
+
+    // The Controller accepts the supervision timeout as centiseconds. We store
+    // it the same way in memory. This multiplier converts it back to
+    // milliseconds.
+    static float kSupervisionTimeoutMultiplier = 10;
+    inspect_item.node.RecordUint(
+        kInspectLastDisconnectedItemSupervisionTimeoutPropertyName,
+        conn.link()->low_energy_parameters().supervision_timeout() *
+            kSupervisionTimeoutMultiplier);
+  }
+}
+
 void LowEnergyConnectionManager::CleanUpConnection(
-    std::unique_ptr<internal::LowEnergyConnection> conn) {
+    std::unique_ptr<internal::LowEnergyConnection> conn,
+    LowEnergyDisconnectReason reason) {
   PW_CHECK(conn);
 
   // Mark the peer peer as no longer connected.
@@ -771,6 +899,7 @@ void LowEnergyConnectionManager::CleanUpConnection(
   PW_CHECK(peer,
            "A connection was active for an unknown peer! (id: %s)",
            bt_str(conn->peer_id()));
+  RecordDisconnectInspect(*conn, reason);
   conn.reset();
 }
 
@@ -788,7 +917,8 @@ Peer* LowEnergyConnectionManager::UpdatePeerWithLink(
 }
 
 void LowEnergyConnectionManager::OnPeerDisconnect(
-    const hci::Connection* connection, pw::bluetooth::emboss::StatusCode) {
+    const hci::Connection* connection,
+    pw::bluetooth::emboss::StatusCode reason) {
   auto handle = connection->handle();
   if (test_disconn_cb_) {
     test_disconn_cb_(handle);
@@ -812,13 +942,14 @@ void LowEnergyConnectionManager::OnPeerDisconnect(
 
   bt_log(INFO,
          "gap-le",
-         "peer disconnected (peer: %s, handle: %#.4x)",
+         "peer disconnected (peer: %s, %s, reason: %s)",
          bt_str(conn->peer_id()),
-         handle);
+         bt_str(*connection),
+         hci_spec::StatusCodeToString(reason).c_str());
 
   inspect_properties_.disconnect_remote_disconnection_count_.Add(1);
-
-  CleanUpConnection(std::move(conn));
+  CleanUpConnection(std::move(conn),
+                    LowEnergyDisconnectReason::kPeerDisconnection);
 }
 
 LowEnergyConnectionManager::ConnectionMap::iterator

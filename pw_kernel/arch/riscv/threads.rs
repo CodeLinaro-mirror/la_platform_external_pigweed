@@ -17,14 +17,19 @@ use core::mem;
 use core::ptr::NonNull;
 
 use kernel::Arch;
+use kernel::interrupt_controller::InterruptController;
 use kernel::scheduler::thread::Stack;
 use kernel::scheduler::{self, SchedulerState, ThreadLocalState};
 use kernel::sync::spinlock::SpinLockGuard;
 use log_if::debug_if;
+#[cfg(feature = "user_space")]
 use pw_status::Result;
+use syscall_defs::ExitStatus;
 
 use crate::protection::MemoryConfig;
-use crate::regs::{MStatusVal, PrivilegeLevel};
+use crate::regs::MStatusVal;
+#[cfg(feature = "user_space")]
+use crate::regs::PrivilegeLevel;
 use crate::spinlock::BareSpinLock;
 
 const LOG_CONTEXT_SWITCH: bool = false;
@@ -53,13 +58,38 @@ struct ContextSwitchFrame {
 pub struct ArchThreadState {
     frame: *mut ContextSwitchFrame,
     #[cfg(feature = "user_space")]
-    memory_config: *const MemoryConfig,
+    pub(crate) memory_config: *const MemoryConfig,
     local: ThreadLocalState<crate::Arch>,
+}
+
+#[cfg(feature = "user_space")]
+extern "C" fn prepare_userspace_thread(memory_config: *const MemoryConfig) {
+    // Break the scheduler lock.
+    // Safety: This is called on thread start, which is one of the allowed
+    // scenarios for breaking the lock. The scheduler lock was held by the
+    // previous thread/scheduler and we need to release it so this thread
+    // can use it (or anything it calls).
+    unsafe {
+        kernel::scheduler::break_scheduler_lock(crate::Arch);
+    }
+
+    // Enable interrupts per contract in `ThreadState::initialize_user_frame`.
+    <crate::Arch as Arch>::InterruptController::enable_interrupts();
+
+    // If we need to reload the PMP to for exceptions, this also means we
+    // do not perform the PMP load in the context switch function.  We
+    // defer it instead to the trampoline function.  Stash the pointers
+    // we'll need to make the call in the trampoline.
+    if cfg!(feature = "exceptions_reload_pmp") {
+        unsafe {
+            (*memory_config).write();
+        }
+    }
 }
 
 impl ArchThreadState {
     #[inline(never)]
-    fn initialize_frame(
+    fn initialize(
         &mut self,
         kernel_stack: Stack,
         trampoline: extern "C" fn(),
@@ -67,6 +97,8 @@ impl ArchThreadState {
         initial_sp: usize,
         (s0, s1, s2, s3): (usize, usize, usize, usize),
     ) {
+        self.local = ThreadLocalState::new();
+
         let frame: *mut ContextSwitchFrame =
             Stack::aligned_stack_allocation_mut(unsafe { kernel_stack.end_mut() }, 8);
 
@@ -85,6 +117,16 @@ impl ArchThreadState {
             (*frame).s3 = s3;
             (*frame).s5 = initial_sp;
             (*frame).s6 = initial_mstatus.0;
+            #[cfg(feature = "user_space")]
+            {
+                (*frame).s7 = self.memory_config as usize;
+                (*frame).s8 = prepare_userspace_thread as *const () as usize;
+            }
+            #[cfg(not(feature = "user_space"))]
+            {
+                (*frame).s7 = 0;
+                (*frame).s8 = 0;
+            }
         }
 
         self.frame = frame
@@ -95,7 +137,17 @@ impl Arch for super::Arch {
     type ThreadState = ArchThreadState;
     type BareSpinLock = BareSpinLock;
     type Clock = super::timer::Clock;
+    #[cfg(not(feature = "disable_interrupts_atomic"))]
+    type AtomicBool = core::sync::atomic::AtomicBool;
+    #[cfg(not(feature = "disable_interrupts_atomic"))]
     type AtomicUsize = core::sync::atomic::AtomicUsize;
+    #[cfg(feature = "disable_interrupts_atomic")]
+    type AtomicBool = crate::disable_interrupts_atomic::AtomicBool;
+    #[cfg(feature = "disable_interrupts_atomic")]
+    type AtomicUsize = crate::disable_interrupts_atomic::AtomicUsize;
+    #[cfg(feature = "user_space")]
+    type SyscallArgs<'a> = crate::syscall::RiscVSyscallArgs<'a>;
+    type InterruptController = crate::InterruptController;
 
     #[inline(never)]
     unsafe fn context_switch<'a>(
@@ -103,7 +155,7 @@ impl Arch for super::Arch {
         sched_state: SpinLockGuard<'a, Self, SchedulerState<Self>>,
         old_thread_state: *mut ArchThreadState,
         new_thread_state: *mut ArchThreadState,
-    ) -> SpinLockGuard<'a, Self, SchedulerState<Self>> {
+    ) -> (SpinLockGuard<'a, Self, SchedulerState<Self>>, bool) {
         debug_if!(
             LOG_CONTEXT_SWITCH,
             "context switch from frame {:#08x} to frame {:#08x}",
@@ -117,7 +169,14 @@ impl Arch for super::Arch {
         //
         // Memory context switch overhead is avoided for threads in the same
         // memory config space.
-        #[cfg(feature = "user_space")]
+        //
+        // In the case where the target needs to reload the PMP upon exception
+        // handler entry and exit, we skip loading the PMP here and perform the
+        // load in the exception handler and the assembly trampoline, deferring
+        // the PMP load to very close to the return to userspace.  This keeps
+        // kernel memory mappings active until nearly the last moment before
+        // returning into userspace.
+        #[cfg(all(feature = "user_space", not(feature = "exceptions_reload_pmp")))]
         if unsafe { (*new_thread_state).memory_config }
             != unsafe { (*old_thread_state).memory_config }
         {
@@ -134,7 +193,7 @@ impl Arch for super::Arch {
         let new_thread_frame = unsafe { (*new_thread_state).frame };
         riscv_context_switch(old_thread_frame, new_thread_frame);
 
-        sched_state
+        (sched_state, true)
     }
 
     fn thread_local_state(self) -> &'static ThreadLocalState<Self> {
@@ -153,25 +212,9 @@ impl Arch for super::Arch {
         riscv::asm::wfi();
     }
 
-    fn enable_interrupts(self) {
-        unsafe {
-            riscv::register::mstatus::set_mie();
-        }
-    }
-
-    fn disable_interrupts(self) {
-        unsafe {
-            riscv::register::mstatus::clear_mie();
-        }
-    }
-
-    fn interrupts_enabled(self) -> bool {
-        riscv::register::mstatus::read().mie()
-    }
-
     fn early_init(self) {
         // Make sure interrupts are disabled
-        self.disable_interrupts();
+        <Self as Arch>::InterruptController::disable_interrupts();
 
         crate::exceptions::early_init();
 
@@ -201,15 +244,19 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
     };
 
     #[inline(never)]
-    fn initialize_kernel_frame(
+    #[allow(unused_variables)]
+    unsafe fn initialize_kernel_state(
         &mut self,
         kernel_stack: Stack,
         memory_config: *const MemoryConfig,
         initial_function: extern "C" fn(usize, usize, usize),
         args: (usize, usize, usize),
     ) {
-        self.memory_config = memory_config;
-        self.initialize_frame(
+        #[cfg(feature = "user_space")]
+        {
+            self.memory_config = memory_config;
+        }
+        self.initialize(
             kernel_stack,
             asm_trampoline,
             MStatusVal::default(),
@@ -219,7 +266,7 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
     }
 
     #[cfg(feature = "user_space")]
-    fn initialize_user_frame(
+    unsafe fn initialize_user_state(
         &mut self,
         kernel_stack: Stack,
         memory_config: *const MemoryConfig,
@@ -232,11 +279,11 @@ impl kernel::scheduler::thread::ThreadState for ArchThreadState {
             .with_mpie(true)
             .with_spie(true)
             .with_mpp(PrivilegeLevel::User);
-        self.initialize_frame(
+        self.initialize(
             kernel_stack,
             asm_user_trampoline,
             mstatus,
-            initial_sp as usize,
+            initial_sp,
             (initial_pc, args.0, args.1, args.2),
         );
 
@@ -298,7 +345,15 @@ extern "C" fn riscv_context_switch(
 extern "C" fn asm_user_trampoline() {
     naked_asm!(
         "
+                // If we have a stashed memory config pointer in s7,
+                // then perform the call memory_config_write(memory_config)
+                // via the stashed function address in s8.
+                beqz    s7, 1f
+                mv      a0, s7
+                jalr    ra, s8, 0
+
                 // Store the kernel stack pointer in mscratch.
+            1:
                 csrw    mscratch, sp
 
                 // Set initial SP as passed in by `initialize_frame()`.
@@ -349,17 +404,24 @@ extern "C" fn trampoline(
 ) {
     debug_if!(
         LOG_THREAD_CREATE,
-        "riscv trampoline: initial function {:#x} arg0 {:#x} arg1 {:#x} arg2 {:#}",
+        "riscv trampoline: initial function {:#x} arg0 {:#x} arg1 {:#x} arg2 {:#x}",
         initial_function as usize,
         arg0 as usize,
         arg1 as usize,
         arg2 as usize,
     );
 
-    // Enable interrupts
-    crate::Arch.enable_interrupts();
+    // Break the scheduler lock.
+    // Safety: This is called on thread start, which is one of the allowed
+    // scenarios for breaking the lock. The scheduler lock was held by the
+    // previous thread/scheduler and we need to release it so this thread
+    // can use it (or anything it calls).
+    unsafe {
+        kernel::scheduler::break_scheduler_lock(crate::Arch);
+    }
 
-    // TODO: figure out how to drop the scheduler lock here?
+    // Enable interrupts per contract in `ThreadState::initialize_kernel_frame`.
+    <crate::Arch as Arch>::InterruptController::enable_interrupts();
 
     // Call the actual initial function of the thread.
     initial_function(arg0, arg1, arg2);
@@ -367,7 +429,7 @@ extern "C" fn trampoline(
     // Get a pointer to the current thread and call exit.
     // Note: must let the scope of the lock guard close,
     // since exit_thread() does not return.
-    scheduler::exit_thread(crate::Arch);
+    scheduler::exit_thread(crate::Arch, ExitStatus::Success(0));
 
     // Does not reach.
 }
