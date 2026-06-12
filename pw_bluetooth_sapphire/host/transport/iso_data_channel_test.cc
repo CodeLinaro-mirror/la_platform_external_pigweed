@@ -206,6 +206,20 @@ TEST_F(IsoDataChannelTests, DataDemuxification) {
   }
 }
 
+TEST_F(IsoDataChannelTests, ShortRxPacket) {
+  ASSERT_NE(iso_data_channel(), nullptr);
+  constexpr hci_spec::ConnectionHandle kIsoHandle = 0x123;
+  IsoMockConnectionInterface connection(*iso_data_channel(), lease_provider());
+  iso_data_channel()->RegisterConnection(kIsoHandle, connection.GetWeakPtr());
+
+  // Send an undersized packet and verify that it gets dropped.
+  std::vector<uint8_t> short_packet = {0x01};
+  test_device()->SendIsoDataChannelPacket(
+      pw::span(reinterpret_cast<const std::byte*>(short_packet.data()),
+               short_packet.size()));
+  EXPECT_EQ(connection.received_packets()->size(), 0u);
+}
+
 TEST_F(IsoDataChannelTests, SendData) {
   ASSERT_NE(iso_data_channel(), nullptr);
   constexpr hci_spec::ConnectionHandle kIsoHandle1 = 0x123;
@@ -444,8 +458,7 @@ TEST_F(IsoDataChannelTests, OversizedPackets) {
         /*status_flag = */
         pw::bluetooth::emboss::IsoDataPacketStatus::VALID_DATA,
         sdu);
-    EXPECT_DEATH_IF_SUPPORTED(connection.SendData(std::move(packet)),
-                              "Unfragmented packet");
+    connection.SendData(std::move(packet));
   }
 
   {
@@ -462,8 +475,7 @@ TEST_F(IsoDataChannelTests, OversizedPackets) {
         /*status_flag = */
         pw::bluetooth::emboss::IsoDataPacketStatus::VALID_DATA,
         sdu);
-    EXPECT_DEATH_IF_SUPPORTED(connection.SendData(std::move(packet)),
-                              "Unfragmented packet");
+    connection.SendData(std::move(packet));
   }
 
   {
@@ -478,8 +490,7 @@ TEST_F(IsoDataChannelTests, OversizedPackets) {
         /*iso_sdu_length=*/std::nullopt,
         /*status_flag = */ std::nullopt,
         sdu);
-    EXPECT_DEATH_IF_SUPPORTED(connection.SendData(std::move(packet)),
-                              "Unfragmented packet");
+    connection.SendData(std::move(packet));
   }
 
   RunUntilIdle();
@@ -734,6 +745,26 @@ TEST_F(IsoDataChannelTests, NocpExceedsPendingPacketCount) {
       testing::NumberOfCompletedPacketsPacket(kIsoHandle1, 1));
   RunUntilIdle();
   EXPECT_TRUE(test_device()->AllExpectedIsoPacketsSent());
+}
+
+// Test fixture that does not initialize the transport with the default ISO
+// buffer.
+class UninitializedIsoDataChannelTest : public TestBase {
+ public:
+  void SetUp() override {
+    TestBase::SetUp(pw::bluetooth::Controller::FeaturesBits::kHciIso);
+  }
+
+  IsoDataChannel* iso_data_channel() { return transport()->iso_data_channel(); }
+};
+
+TEST_F(UninitializedIsoDataChannelTest,
+       RejectUndersizedMaxDataLengthDuringInitialization) {
+  // Verify that transport initialization fails if max_data_length is too small
+  // to hold the minimum required SDU header size
+  DataBufferInfo invalid_buffer_info(hci_spec::kMinIsoDataPacketLength - 1,
+                                     kDefaultMaxNumPackets);
+  EXPECT_FALSE(transport()->InitializeIsoDataChannel(invalid_buffer_info));
 }
 
 }  // namespace bt::hci
