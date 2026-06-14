@@ -11,30 +11,15 @@
 // WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 // License for the specific language governing permissions and limitations under
 // the License.
-#![no_std]
+#pragma once
 
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    pw_log::error!("Panic!");
-    loop {}
-}
+#include <string_view>
 
-#[no_mangle]
-pub extern "C" fn entry() {
-    pw_log::info!("Rust entry");
+#include "pw_tokenizer/detokenize.h"
 
-    let mut count: usize = 0;
-    loop {
-        pw_log::info!("Rust loop: {}", count as i32);
-        count += 1;
-        // Convert to spinning on SystemClock::now() once pw_time lands.
-        unsafe {
-            vTaskDelay(1000);
-        }
-    }
-}
+namespace pw::tokenizer::test {
 
-extern "C" {
-    fn vTaskDelay(x_ticks_to_delay: u32);
-}
+bool FormatIsSupported(const pw::tokenizer::Detokenizer& detok,
+                       std::string_view data);
+
+}  // namespace pw::tokenizer::test
