@@ -43,6 +43,7 @@ pub mod __private {
 
     pub use crate::varargs::{Arguments, VarArgs};
 
+    #[must_use]
     pub const fn log_level_tag(level: LogLevel) -> &'static str {
         match level {
             LogLevel::Debug => "DBG\0",
@@ -104,9 +105,13 @@ pub mod __private {
         };
     }
 
+    declare_simple_argument!(u8);
     declare_simple_argument!(i32);
     declare_simple_argument!(u32);
     declare_simple_argument!(char);
+    declare_simple_argument!(i64);
+    declare_simple_argument!(u64);
+    declare_simple_argument!(usize);
 
     // &str needs a more complex implementation of [`Argument<T>`] since it needs
     // to append two arguments.
