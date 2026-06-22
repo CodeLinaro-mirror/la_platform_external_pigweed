@@ -507,4 +507,143 @@ TEST(InMemoryKvs, Put_MaxValueSize) {
   EXPECT_EQ(Status::InvalidArgument(), kvs.Put("K", big_data));
 }
 
+TEST(InMemoryKvs, SectorWritableBytesUnderflow) {
+  // 1. Create a fake flash with 4096-byte sectors, and 4 sectors.
+  FakeFlashMemoryBuffer<4096, 4> test_flash(16);
+  FlashPartition test_partition(
+      &test_flash, 0, static_cast<uint32_t>(test_flash.sector_count()));
+
+  // 2. Erase the partition.
+  PW_TEST_ASSERT_OK(test_partition.Erase());
+
+  // 3. Define format.
+  constexpr EntryFormat format{.magic = 0x12345678, .checksum = nullptr};
+
+  // 4. Manually construct and write a spanning entry header in Sector 1.
+  // We will place the crafted entry at the beginning of Sector 1 (address
+  // 0x1000). Value size is 8000 bytes, so it spans way beyond Sector 1 (size
+  // 4096).
+  EntryHeader header;
+  header.magic = format.magic;
+  header.checksum = 0;
+  header.alignment_units = 0;   // 16-byte alignment
+  header.key_length_bytes = 1;  // key: "k"
+  header.value_size_bytes = 8000;
+  header.transaction_id = 1;
+
+  // Write the entry header at address 0x1000
+  PW_TEST_ASSERT_OK(test_partition.Write(0x1000, as_bytes(span(&header, 1))));
+  // Write the key "k" at address 0x1010, padded/aligned to 16 bytes
+  char key[16] = {'k'};
+  PW_TEST_ASSERT_OK(test_partition.Write(0x1010, as_bytes(span(key))));
+
+  // 5. Initialize KVS with manual error recovery.
+  Options options;
+  options.recovery = ErrorRecovery::kManual;
+  KeyValueStoreBuffer<kMaxEntries, kMaxUsableSectors> kvs(
+      &test_partition, format, options);
+  // Init() should now return Status::DataLoss() because corruption (spanning
+  // entry) is detected.
+  EXPECT_EQ(kvs.Init(), Status::DataLoss());
+  EXPECT_TRUE(kvs.error_detected());
+
+  // 6. Get storage stats and assert that NO underflow occurred.
+  // Sector 1 is marked as corrupt and has 0 writable bytes.
+  // Sector 0 is empty (4096), but excluded as the first empty sector.
+  // Sector 2 and Sector 3 are empty and have 4096 writable bytes each.
+  // Total writable bytes = 4096 + 4096 = 8192.
+  KeyValueStore::StorageStats stats = kvs.GetStorageStats();
+  EXPECT_EQ(stats.writable_bytes, 8192u);
+}
+
+TEST(InMemoryKvs, Get_PartialAndOffsetChecksumFailure) {
+  Flash flash;
+  ASSERT_EQ(OkStatus(), flash.partition.Erase());
+
+  KeyValueStoreBuffer<kMaxEntries, kMaxUsableSectors> kvs(&flash.partition,
+                                                          default_format);
+  ASSERT_EQ(OkStatus(), kvs.Init());
+
+  const char* key = "MyKey";
+  const char* value = "CorruptedData12345";  // 18 bytes
+  span<const std::byte> value_bytes = as_bytes(span(value, std::strlen(value)));
+
+  ASSERT_EQ(OkStatus(), kvs.Put(key, value_bytes));
+
+  span<std::byte> flash_buf = flash.memory.buffer();
+  bool found = false;
+  for (size_t i = 0; i <= flash_buf.size() - value_bytes.size(); ++i) {
+    if (std::memcmp(&flash_buf[i], value_bytes.data(), value_bytes.size()) ==
+        0) {
+      flash_buf[i] = std::byte{'X'};
+      found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(found);
+
+  // Test a partial read detects data loss
+  std::array<char, 5> small_buf = {};
+  StatusWithSize result = kvs.Get(key, as_writable_bytes(span(small_buf)));
+  EXPECT_EQ(Status::DataLoss(), result.status());
+  EXPECT_EQ(0u, result.size());
+  for (char c : small_buf) {
+    EXPECT_EQ(c, '\0');
+  }
+
+  // Test an offset read detects data loss
+  std::array<char, 13> offset_buf = {};
+  result = kvs.Get(key, as_writable_bytes(span(offset_buf)), 5);
+  EXPECT_EQ(Status::DataLoss(), result.status());
+  EXPECT_EQ(0u, result.size());
+  for (char c : offset_buf) {
+    EXPECT_EQ(c, '\0');
+  }
+
+  // Test offset read that is partial (ResourceExhausted)
+  std::array<char, 5> small_offset_buf = {};
+  result = kvs.Get(key, as_writable_bytes(span(small_offset_buf)), 5);
+  EXPECT_EQ(Status::DataLoss(), result.status());
+  EXPECT_EQ(0u, result.size());
+  for (char c : offset_buf) {
+    EXPECT_EQ(c, '\0');
+  }
+}
+
+TEST(InMemoryKvs, Get_PartialAndOffsetReadSuccess) {
+  Flash flash;
+  ASSERT_EQ(OkStatus(), flash.partition.Erase());
+
+  KeyValueStoreBuffer<kMaxEntries, kMaxUsableSectors> kvs(&flash.partition,
+                                                          default_format);
+  ASSERT_EQ(OkStatus(), kvs.Init());
+
+  const char* key = "MyKey";
+  const char* value = "UncorruptedData123";  // 18 bytes
+  span<const std::byte> value_bytes = as_bytes(span(value, std::strlen(value)));
+
+  ASSERT_EQ(OkStatus(), kvs.Put(key, value_bytes));
+
+  // Test partial read (ResourceExhausted)
+  std::array<char, 5> small_buf = {};
+  StatusWithSize result = kvs.Get(key, as_writable_bytes(span(small_buf)));
+  EXPECT_EQ(Status::ResourceExhausted(), result.status());
+  EXPECT_EQ(5u, result.size());
+  EXPECT_EQ(std::string_view(small_buf.data(), 5), "Uncor");
+
+  // Test offset read that fits entirely in buffer
+  std::array<char, 15> offset_buf = {};
+  result = kvs.Get(key, as_writable_bytes(span(offset_buf)), 5);
+  EXPECT_EQ(OkStatus(), result.status());
+  EXPECT_EQ(13u, result.size());
+  EXPECT_EQ(std::string_view(offset_buf.data(), 13), "ruptedData123");
+
+  // Test offset read that is partial (ResourceExhausted)
+  std::array<char, 5> small_offset_buf = {};
+  result = kvs.Get(key, as_writable_bytes(span(small_offset_buf)), 5);
+  EXPECT_EQ(Status::ResourceExhausted(), result.status());
+  EXPECT_EQ(5u, result.size());
+  EXPECT_EQ(std::string_view(small_offset_buf.data(), 5), "rupte");
+}
+
 }  // namespace pw::kvs

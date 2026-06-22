@@ -365,6 +365,15 @@ Status KeyValueStore::LoadEntry(Address entry_address,
   Entry entry;
   PW_TRY(Entry::Read(partition_, entry_address, formats_, &entry));
 
+  const size_t sector_size = partition_.sector_size_bytes();
+  if (entry.size() > (sector_size - (entry_address % sector_size))) {
+    PW_LOG_ERROR(
+        "Entry at address %u has size %u which exceeds sector boundary",
+        unsigned(entry_address),
+        unsigned(entry.size()));
+    return Status::DataLoss();
+  }
+
   // Read the key from flash & validate the entry (which reads the value).
   Entry::KeyBuffer key_buffer;
   PW_TRY_ASSIGN(size_t key_length, entry.ReadKey(key_buffer));
@@ -592,15 +601,19 @@ StatusWithSize KeyValueStore::Get(std::string_view key,
   PW_TRY_WITH_SIZE(ReadEntry(metadata, entry));
 
   StatusWithSize result = entry.ReadValue(value_buffer, offset_bytes);
-  if (result.ok() && options_.verify_on_read && offset_bytes == 0u) {
-    Status verify_result =
-        entry.VerifyChecksum(key, value_buffer.first(result.size()));
+  if (options_.verify_on_read) {
+    Status verify_result = OkStatus();
+    if (result.ok() && offset_bytes == 0u) {
+      verify_result =
+          entry.VerifyChecksum(key, value_buffer.first(result.size()));
+    } else if (result.ok() || result.status().IsResourceExhausted()) {
+      verify_result = entry.VerifyChecksumInFlash();
+    }
+
     if (!verify_result.ok()) {
       std::memset(value_buffer.data(), 0, result.size());
       return StatusWithSize(verify_result, 0);
     }
-
-    return StatusWithSize(verify_result, result.size());
   }
   return result;
 }
