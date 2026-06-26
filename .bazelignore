@@ -26,4 +26,4 @@ bazel-testlogs
 outbazel
 pw_web/node_modules
 pw_kernel/examples/adventure
-
+targets/pw_rp2350/zephyr
