@@ -12,7 +12,9 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-#![cfg(feature = "std")]
+use pw_status::Result;
+
+use crate::detokenize::database::Database;
 
 /// Parses a CSV string into a vector of rows, where each row is a vector of strings.
 ///
@@ -108,6 +110,41 @@ fn skip_to_newline(chars: &mut core::iter::Peekable<core::str::Chars>) {
             break;
         }
     }
+}
+
+pub fn parse_csv_database(csv: &str) -> Result<Database> {
+    let mut database = Database::new();
+
+    let parsed_csv = parse_csv(csv);
+
+    for row in parsed_csv {
+        if row.len() != 4 {
+            continue;
+        }
+
+        let token_str = row[0].trim();
+        let date_str = row[1].trim();
+        let domain = crate::detokenize::detokenizer::canonicalize_domain(&row[2]);
+        let format_string = &row[3];
+
+        let token = match u32::from_str_radix(token_str, 16) {
+            Ok(t) => t,
+            Err(_) => return Err(pw_status::Error::InvalidArgument),
+        };
+
+        if !crate::detokenize::detokenizer::is_valid_date(date_str) {
+            return Err(pw_status::Error::InvalidArgument);
+        }
+
+        database.add_entry(
+            &domain,
+            token,
+            format_string.to_string(),
+            date_str.to_string(),
+        );
+    }
+
+    Ok(database)
 }
 
 #[cfg(test)]
