@@ -11,27 +11,16 @@
 // WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 // License for the specific language governing permissions and limitations under
 // the License.
-#![no_std]
-#![no_main]
+#pragma once
 
-use boot as _;
-use pw_boot::entry;
+#include <lib/stdcompat/memory.h>
 
-#[entry]
-fn entry() -> ! {
-    pw_log::info!("Rust loop example");
+#include "pw_containers/internal/pod_deque_internal.h"
 
-    let mut count: usize = 0;
-    loop {
-        pw_log::info!("Loop: {}", count as i32);
-        count += 1;
-        // Convert to spinning on SystemClock::now() once pw_time lands.
-        unsafe {
-            vTaskDelay(1000);
-        }
-    }
-}
+namespace pw::containers {
 
-extern "C" {
-    fn vTaskDelay(x_ticks_to_delay: u32);
-}
+// Simpler stand-in for pw::Deque, pw::InlineDeque, pw::DynamicDeque
+template <typename ValueType, typename SizeType = size_t>
+using PodDeque = internal::PodDeque<ValueType, SizeType>;
+
+}  // namespace pw::containers

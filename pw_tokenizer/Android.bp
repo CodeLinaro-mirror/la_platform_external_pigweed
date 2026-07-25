@@ -127,6 +127,7 @@ cc_library_static {
         "pw_log",
     ],
     static_libs: [
+        "pw_bytes",
         "pw_log_tokenized",
         "pw_polyfill",
         "pw_preprocessor",
@@ -134,6 +135,7 @@ cc_library_static {
         "pw_varint",
     ],
     export_static_lib_headers: [
+        "pw_bytes",
         "pw_log_tokenized",
         "pw_polyfill",
         "pw_preprocessor",
@@ -233,4 +235,32 @@ rust_protobuf {
     exported_include_dirs: ["."],
     proto_flags: ["-I external/protobuf/src"],
     vendor_available: true,
+}
+
+rust_library {
+    name: "libpw_tokenizer_core",
+    crate_name: "pw_tokenizer_core",
+    srcs: ["rust/pw_tokenizer_core.rs"],
+    vendor_available: true,
+    host_supported: true,
+}
+
+rust_library {
+    name: "libpw_tokenizer",
+    crate_name: "pw_tokenizer",
+    srcs: ["rust/pw_tokenizer/lib.rs"],
+    cfgs: ["feature=\"std\""],
+    rustlibs: [
+        "libnom",
+        "libpw_base64",
+        "libpw_bytes",
+        "libpw_format",
+        "libpw_format_core",
+        "libpw_status",
+        "libpw_stream",
+        "libpw_tokenizer_core",
+        "libpw_varint",
+    ],
+    vendor_available: true,
+    host_supported: true,
 }

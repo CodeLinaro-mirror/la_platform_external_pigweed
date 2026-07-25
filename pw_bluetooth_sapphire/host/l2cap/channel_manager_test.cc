@@ -1258,18 +1258,21 @@ TEST_F(ChannelManagerMockAclChannelTest, ReceiveDataBeforeRegisteringLink) {
   EXPECT_EQ(kPacketCount, packet_count);
 }
 
-// Receive data after registering the link but before creating a fixed channel.
+// Receive data after registering the link but before activating a fixed
+// channel.
 TEST_F(ChannelManagerRealAclChannelTest,
-       ReceiveDataBeforeCreatingFixedChannel) {
+       ReceiveDataBeforeActivatingFixedChannel) {
   constexpr size_t kPacketCount = 10;
 
-  // Register an ACL connection because LE connections create fixed channels
-  // immediately.
-  QueueAclConnection(kTestHandle1,
-                     pw::bluetooth::emboss::ConnectionRole::CENTRAL);
+  std::optional<ChannelManager::BrEdrFixedChannels> fixed_channels;
+  QueueAclConnection(
+      kTestHandle1,
+      pw::bluetooth::emboss::ConnectionRole::CENTRAL,
+      [&](auto channels) { fixed_channels = std::move(channels); });
   RunUntilIdle();
-
-  StaticByteBuffer<255> buffer;
+  ASSERT_TRUE(fixed_channels.has_value());
+  auto chan = std::move(fixed_channels->smp);
+  ASSERT_TRUE(chan.is_alive());
 
   size_t packet_count = 0;
   auto rx_cb = [&packet_count](ByteBufferPtr) { packet_count++; };
@@ -1283,14 +1286,13 @@ TEST_F(ChannelManagerRealAclChannelTest,
         // L2CAP B-frame (empty)
         0x00,
         0x00,
-        LowerBits(kConnectionlessChannelId),
-        UpperBits(kConnectionlessChannelId)));
+        LowerBits(kSMPChannelId),
+        UpperBits(kSMPChannelId)));
   }
   // Run the loop so all packets are received.
   RunUntilIdle();
 
-  auto chan = ActivateNewFixedChannel(
-      kConnectionlessChannelId, kTestHandle1, DoNothing, std::move(rx_cb));
+  chan->Activate(std::move(rx_cb), DoNothing);
 
   RunUntilIdle();
   EXPECT_EQ(kPacketCount, packet_count);
@@ -3156,19 +3158,24 @@ TEST_F(ChannelManagerMockAclChannelTest, ConnParamUpdateRequestRejected) {
 
 TEST_F(ChannelManagerRealAclChannelTest,
        DestroyingChannelManagerReleasesLogicalLinkAndClosesChannels) {
-  QueueAclConnection(kTestHandle1);
+  std::optional<ChannelManager::BrEdrFixedChannels> fixed_channels;
+  QueueAclConnection(
+      kTestHandle1,
+      pw::bluetooth::emboss::ConnectionRole::CENTRAL,
+      [&](auto channels) { fixed_channels = std::move(channels); });
   RunUntilIdle();
   EXPECT_TRUE(test_device()->AllExpectedDataPacketsSent());
 
   auto link = chanmgr()->LogicalLinkForTesting(kTestHandle1);
   ASSERT_TRUE(link.is_alive());
+  ASSERT_TRUE(fixed_channels.has_value());
+  auto chan = std::move(fixed_channels->smp);
+  ASSERT_TRUE(chan.is_alive());
 
   bool closed = false;
   auto closed_cb = [&] { closed = true; };
 
-  auto chan = ActivateNewFixedChannel(
-      kConnectionlessChannelId, kTestHandle1, closed_cb);
-  ASSERT_TRUE(chan.is_alive());
+  chan->Activate(NopRxCallback, closed_cb);
   ASSERT_FALSE(closed);
 
   TearDown();  // Destroys channel manager
@@ -3698,15 +3705,17 @@ TEST_F(ChannelManagerMockAclChannelTest, InspectHierarchy) {
   auto suppress1 = link->SuppressAutosniff("test1");
   auto suppress2 = link->SuppressAutosniff("test2");
 
-  auto signaling_chan_matcher = NodeMatches(AllOf(
-      NameMatches("channel_0x2"),
-      PropertyList(UnorderedElementsAre(StringIs("local_id", "0x0001"),
-                                        StringIs("remote_id", "0x0001")))));
+  auto signaling_chan_matcher = NodeMatches(
+      AllOf(NameMatches("channel_0x2"),
+            PropertyList(UnorderedElementsAre(StringIs("local_id", "0x0001"),
+                                              StringIs("remote_id", "0x0001"),
+                                              UintIs("dropped_packets", 0)))));
   auto dyn_chan_matcher = NodeMatches(
       AllOf(NameMatches("channel_0x3"),
             PropertyList(UnorderedElementsAre(StringIs("local_id", "0x0040"),
                                               StringIs("remote_id", "0x9042"),
-                                              StringIs("psm", "SDP")))));
+                                              StringIs("psm", "SDP"),
+                                              UintIs("dropped_packets", 0)))));
   auto channels_matcher = AllOf(NodeMatches(NameMatches("channels")),
                                 ChildrenMatch(UnorderedElementsAre(
                                     signaling_chan_matcher, dyn_chan_matcher)));
@@ -4013,9 +4022,9 @@ TEST_F(ChannelManagerMockAclChannelTest, StartAndStopA2dpOffloadSuccess) {
   A2dpOffloadManager::Configuration config = BuildConfiguration();
   Channel::WeakPtr channel = SetUpOutboundChannel();
 
-  const auto command_complete =
-      CommandCompletePacket(android_hci::kA2dpOffloadCommand,
-                            pw::bluetooth::emboss::StatusCode::SUCCESS);
+  const auto command_complete = CommandCompletePacket(
+      pw::bluetooth::emboss::OpCode::ANDROID_A2DP_HARDWARE_OFFLOAD,
+      pw::bluetooth::emboss::StatusCode::SUCCESS);
   EXPECT_CMD_PACKET_OUT(test_device(),
                         StartA2dpOffloadRequest(config,
                                                 channel->link_handle(),
@@ -4077,9 +4086,9 @@ TEST_F(ChannelManagerMockAclChannelTest,
   A2dpOffloadManager::Configuration config = BuildConfiguration();
   Channel::WeakPtr channel = SetUpOutboundChannel();
 
-  const auto command_complete =
-      CommandCompletePacket(android_hci::kA2dpOffloadCommand,
-                            pw::bluetooth::emboss::StatusCode::SUCCESS);
+  const auto command_complete = CommandCompletePacket(
+      pw::bluetooth::emboss::OpCode::ANDROID_A2DP_HARDWARE_OFFLOAD,
+      pw::bluetooth::emboss::StatusCode::SUCCESS);
   EXPECT_CMD_PACKET_OUT(test_device(),
                         StartA2dpOffloadRequest(config,
                                                 channel->link_handle(),
@@ -4120,9 +4129,9 @@ TEST_F(ChannelManagerMockAclChannelTest,
   A2dpOffloadManager::Configuration config = BuildConfiguration();
   Channel::WeakPtr channel = SetUpOutboundChannel();
 
-  const auto command_complete =
-      CommandCompletePacket(android_hci::kA2dpOffloadCommand,
-                            pw::bluetooth::emboss::StatusCode::SUCCESS);
+  const auto command_complete = CommandCompletePacket(
+      pw::bluetooth::emboss::OpCode::ANDROID_A2DP_HARDWARE_OFFLOAD,
+      pw::bluetooth::emboss::StatusCode::SUCCESS);
   EXPECT_CMD_PACKET_OUT(test_device(),
                         StartA2dpOffloadRequest(config,
                                                 channel->link_handle(),
@@ -4909,14 +4918,14 @@ TEST_F(ChannelManagerMockAclChannelTest,
       .flush_timeout = std::nullopt,
   };
 
-  const auto req =
-      l2cap::testing::AclLeCreditBasedConnectionReq(1,
-                                                    kTestHandle1,
-                                                    kPsm,
-                                                    kFirstDynamicChannelId,
-                                                    kDefaultMTU,
-                                                    kMaxInboundPduPayloadSize,
-                                                    /*credits=*/0);
+  const auto req = l2cap::testing::AclLeCreditBasedConnectionReq(
+      1,
+      kTestHandle1,
+      kPsm,
+      kFirstDynamicChannelId,
+      kDefaultMTU,
+      kMaxInboundPduPayloadSize,
+      /*credits=*/kLocalRxCredits);
   EXPECT_ACL_PACKET_OUT_(req, kHighPriority);
 
   WeakPtr<Channel> channel;
@@ -4968,13 +4977,231 @@ TEST_F(ChannelManagerMockAclChannelTest,
 
   ReceiveAclDataPacket(
       testing::AclBFrame(kTestHandle1, channel->id(), segment_0));
-  // First segment should be queued.
-  EXPECT_GE(lease_provider().lease_count(), 1u);
+  // First segment is buffered in rx_engine_, but we do not acquire a wake lease
+  // while waiting for subsequent segments over the air to avoid a pinned wake
+  // lease DoS if transmission stops.
+  EXPECT_EQ(lease_provider().lease_count(), 0u);
 
   ReceiveAclDataPacket(
       testing::AclBFrame(kTestHandle1, channel->id(), segment_1));
   EXPECT_EQ(lease_provider().lease_count(), 0u);
 }
 
+// Verify that the ChannelImpl::Send() cap is not bypassed when the peer sends
+// an RNR S-frame.
+TEST_F(FakeDispatcherChannelManagerMockControllerTest,
+       RnrSFrameDoesNotBypassChannelImplSendCap) {
+  constexpr hci_spec::ConnectionHandle kTestHandle = 0x0001;
+  constexpr ChannelId kTestLocalId = 0x0040;
+  constexpr ChannelId kTestRemoteId = 0x9042;
+  constexpr size_t kAclSetupPktCnt = 2;
+  constexpr size_t kChanSetupPktCnt = 3;
+
+  l2cap::ChannelParameters chan_params;
+  chan_params.mode =
+      l2cap::RetransmissionAndFlowControlMode::kEnhancedRetransmission;
+  chan_params.max_rx_sdu_size = l2cap::kMinACLMTU;
+
+  QueueAclConnection(kTestHandle);
+  RunUntilIdle();
+  ASSERT_TRUE(test_device()->AllExpectedDataPacketsSent());
+
+  Channel::WeakPtr channel;
+  QueueOutboundL2capConnection(
+      kTestHandle,
+      l2cap::kAVDTP,
+      kTestLocalId,
+      kTestRemoteId,
+      [&](Channel::WeakPtr ch) { channel = std::move(ch); },
+      chan_params,
+      chan_params);
+  RunUntilIdle();
+  ASSERT_TRUE(test_device()->AllExpectedDataPacketsSent());
+  ASSERT_TRUE(channel.is_alive());
+  ASSERT_EQ(l2cap::RetransmissionAndFlowControlMode::kEnhancedRetransmission,
+            channel->mode());
+
+  auto channel_closed = std::make_shared<bool>(false);
+  ASSERT_TRUE(channel->Activate(
+      /*rx_callback=*/[](ByteBufferPtr) {},
+      /*closed_callback=*/[channel_closed] { *channel_closed = true; }));
+
+  test_device()->SendCommandChannelPacket(
+      bt::testing::NumberOfCompletedPacketsPacket(
+          kTestHandle, kAclSetupPktCnt + kChanSetupPktCnt));
+  RunUntilIdle();
+
+  test_device()->SendACLDataChannelPacket(
+      l2cap::testing::AclSFrameReceiverNotReady(kTestHandle,
+                                                kTestLocalId,
+                                                /*receive_seq_num=*/0,
+                                                /*is_poll_request=*/false,
+                                                /*is_poll_response=*/false));
+  RunUntilIdle();
+
+  constexpr uint16_t kCap = 8;
+  channel->set_max_tx_queued(kCap);
+  ASSERT_EQ(kCap, channel->max_tx_queued());
+
+  constexpr size_t kSends = 20000;
+  size_t accepted = 0;
+  for (size_t i = 0; i < kSends; ++i) {
+    if (channel->Send(
+            std::make_unique<DynamicByteBuffer>(StaticByteBuffer(0xAB)))) {
+      ++accepted;
+    }
+  }
+  RunUntilIdle();
+
+  EXPECT_FALSE(*channel_closed);
+  EXPECT_TRUE(channel.is_alive());
+  EXPECT_TRUE(test_device()->AllExpectedDataPacketsSent());
+  EXPECT_LE(
+      accepted,
+      2u * l2cap::kErtmMaxUnackedInboundFrames + channel->max_tx_queued() + 1u);
+}
+
+class NeverActivatedSmpChannelTest : public TestingBase {
+ public:
+  void SetUp() override {
+    TestingBase::SetUp();
+
+    acl_data_channel_.set_bredr_buffer_info(hci::DataBufferInfo(
+        hci_spec::kMaxACLPayloadSize, /*max_num_packets=*/1));
+    acl_data_channel_.set_le_buffer_info(hci::DataBufferInfo(
+        hci_spec::kMaxACLPayloadSize, /*max_num_packets=*/1));
+    // Swallow outbound packets (the host's INFORMATION_REQs etc.); we only
+    // care about the rx path here.
+    acl_data_channel_.set_send_packets_cb(
+        [](std::list<hci::ACLDataPacketPtr>) { return true; });
+
+    channel_manager_ = ChannelManager::Create(&acl_data_channel_,
+                                              transport()->command_channel(),
+                                              /*random_channel_ids=*/false,
+                                              dispatcher(),
+                                              lease_provider());
+  }
+
+  void TearDown() override {
+    channel_manager_ = nullptr;
+    TestingBase::TearDown();
+  }
+
+  ChannelManager* channel_manager() { return channel_manager_.get(); }
+
+  void ReceiveAclDataPacket(const ByteBuffer& packet) {
+    const size_t payload_size = packet.size() - sizeof(hci_spec::ACLDataHeader);
+    hci::ACLDataPacketPtr acl =
+        hci::ACLDataPacket::New(static_cast<uint16_t>(payload_size));
+    auto mutable_data = acl->mutable_view()->mutable_data();
+    packet.Copy(&mutable_data);
+    acl_data_channel_.ReceivePacket(std::move(acl));
+  }
+
+ private:
+  hci::testing::MockAclDataChannel acl_data_channel_;
+  std::unique_ptr<ChannelManager> channel_manager_;
+};
+
+// Builds an L2CAP B-frame addressed to the BR/EDR SMP fixed channel (CID
+// 0x0007).
+DynamicByteBuffer SmpBFrame() {
+  constexpr hci_spec::ConnectionHandle kTestHandle = 0x0001;
+  return DynamicByteBuffer(StaticByteBuffer(
+      // ACL data header (handle: 0x0001, PB=first-flushable, length: 8)
+      LowerBits(kTestHandle),
+      UpperBits(kTestHandle),
+      0x08,
+      0x00,
+      // L2CAP B-frame header (length: 4, channel-id: 0x0007)
+      0x04,
+      0x00,
+      LowerBits(kSMPChannelId),
+      UpperBits(kSMPChannelId),
+      // payload
+      0xDE,
+      0xAD,
+      0xBE,
+      0xEF));
+}
+
+// Tests that when a fixed channel is created but never activated, incoming
+// packets do not grow pending_rx_sdus_ unboundedly or permanently pin a wake
+// lease.
+TEST_F(NeverActivatedSmpChannelTest, BoundedPendingRxSdusAndNoPinnedWakeLease) {
+  constexpr hci_spec::ConnectionHandle kTestHandle = 0x0001;
+  constexpr size_t kFloodCount = 5000;
+  constexpr size_t kReasonableQueueCap = 64;
+
+  Channel::WeakPtr smp_witness;
+
+  CommandId extended_features_id = 1;
+  CommandId fixed_channels_id = 2;
+
+  channel_manager()->AddACLConnection(
+      kTestHandle,
+      pw::bluetooth::emboss::ConnectionRole::CENTRAL,
+      /*link_error_callback=*/[] {},
+      /*security_callback=*/
+      [](hci_spec::ConnectionHandle, sm::SecurityLevel, sm::ResultFunction<>) {
+      },
+      /*fixed_channels_callback=*/
+      [&smp_witness](BrEdrFixedChannels channels) {
+        // Save a witness so the test can later inspect the channel; the
+        // production GAP code keeps no such reference.
+        smp_witness = channels.smp;
+        // Model BrEdrConnection::SetSecurityManagerChannel() with a
+        // legacy-pairing peer: log-and-return without calling Activate().
+      });
+  RunUntilIdle();
+
+  // Send L2CAP_INFORMATION_RSP with the SMP bit set so that the SMP fixed
+  // channel is created.
+  ReceiveAclDataPacket(testing::AclExtFeaturesInfoRsp(
+      extended_features_id, kTestHandle, /*features=*/0));
+  ReceiveAclDataPacket(testing::AclFixedChannelsSupportedInfoRsp(
+      fixed_channels_id,
+      kTestHandle,
+      kFixedChannelsSupportedBitSignaling | kFixedChannelsSupportedBitSM));
+  RunUntilIdle();
+
+  ASSERT_TRUE(smp_witness.is_alive());
+
+  // After connection setup the lease count may briefly be nonzero from the
+  // signalling-channel traffic; settle and take a baseline.
+  RunUntilIdle();
+  const uint16_t baseline_leases = lease_provider().lease_count();
+
+  for (size_t i = 0; i < kFloodCount; ++i) {
+    ReceiveAclDataPacket(SmpBFrame());
+  }
+  RunUntilIdle();
+
+  // Fixed channels should not acquire a wake lease for unactivated RX SDUs.
+  const uint16_t leases_after_flood = lease_provider().lease_count();
+  EXPECT_LE(leases_after_flood, baseline_leases)
+      << "Regression: wake_lease_ held across " << kFloodCount
+      << " attacker frames on a never-Activate()d SMP fixed channel "
+         "(persistent power-management pin)";
+
+  ASSERT_TRUE(smp_witness.is_alive());
+
+  size_t drained = 0;
+  bool ok = smp_witness->Activate(
+      /*rx_callback=*/[&drained](ByteBufferPtr) { ++drained; },
+      /*closed_callback=*/[] {});
+  ASSERT_TRUE(ok);
+  RunUntilIdle();
+
+  // Verify that pre-activation buffering is capped.
+  EXPECT_LE(drained, kReasonableQueueCap)
+      << "Regression: pending_rx_sdus_ buffered " << drained << " of "
+      << kFloodCount
+      << " attacker SDUs with NO cap (unbounded heap growth on a "
+         "never-Activate()d fixed channel)";
+
+  // Verify that any lease is released once the queue is drained.
+  EXPECT_EQ(lease_provider().lease_count(), 0u);
+}
 }  // namespace
 }  // namespace bt::l2cap

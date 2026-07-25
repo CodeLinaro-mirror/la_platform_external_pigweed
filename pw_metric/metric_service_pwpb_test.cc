@@ -14,23 +14,27 @@
 
 #include "pw_metric/metric_service_pwpb.h"
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "pw_bytes/span.h"
-#include "pw_function/function.h"
+#include "pw_containers/vector.h"
+#include "pw_metric/config.h"
 #include "pw_metric/list.h"
+#include "pw_metric/metric.h"
 #include "pw_metric/pwpb_metric_writer.h"
 #include "pw_metric_proto/metric_service.pwpb.h"
 #include "pw_protobuf/decoder.h"
-#include "pw_protobuf/encoder.h"
 #include "pw_protobuf/serialized_size.h"
-#include "pw_rpc/pwpb/test_method_context.h"
 #include "pw_rpc/raw/test_method_context.h"
-#include "pw_rpc/test_helpers.h"
 #include "pw_span/span.h"
 #include "pw_stream/memory_stream.h"
+#include "pw_stream/stream.h"
 #include "pw_unit_test/framework.h"
 #include "pw_unit_test/status_macros.h"
 
@@ -60,7 +64,22 @@ size_t SumMetricInts(ConstByteSpan serialized_path) {
         uint32_t metric_value;
         PW_TEST_EXPECT_OK(decoder.ReadUint32(&metric_value));
         metrics_sum += metric_value;
+        break;
       }
+#if PW_METRIC_CONFIG_ENABLE_64BIT
+      case static_cast<uint32_t>(proto::pwpb::Metric::Fields::kAsUint64): {
+        uint64_t metric_value;
+        PW_TEST_EXPECT_OK(decoder.ReadUint64(&metric_value));
+        metrics_sum += metric_value;
+        break;
+      }
+      case static_cast<uint32_t>(proto::pwpb::Metric::Fields::kAsInt64): {
+        int64_t metric_value;
+        PW_TEST_EXPECT_OK(decoder.ReadInt64(&metric_value));
+        metrics_sum += static_cast<size_t>(metric_value);
+        break;
+      }
+#endif  // PW_METRIC_CONFIG_ENABLE_64BIT
     }
   }
   return metrics_sum;
@@ -148,6 +167,73 @@ TEST(MetricService, OneGroupFiveMetrics) {
   EXPECT_EQ(
       15u,
       GetMetricsSum(ctx.responses()[0]) + GetMetricsSum(ctx.responses()[1]));
+}
+
+#if PW_METRIC_CONFIG_ENABLE_64BIT
+TEST(MetricService, OneGroupOneUint64Metric) {
+  PW_METRIC_GROUP(root, "/");
+  PW_METRIC_TYPED(root, a, "a", uint64_t, 3ULL);
+
+  PW_RAW_TEST_METHOD_CONTEXT(MetricService, Get)
+  ctx{root.metrics(), root.children()};
+  ctx.call({});
+  EXPECT_TRUE(ctx.done());
+  PW_TEST_EXPECT_OK(ctx.status());
+
+  EXPECT_EQ(1u, ctx.responses().size());
+  EXPECT_EQ(3u, GetMetricsSum(ctx.responses()[0]));
+}
+
+TEST(MetricService, OneGroupOneInt64Metric) {
+  PW_METRIC_GROUP(root, "/");
+  PW_METRIC_TYPED(root, a, "a", int64_t, 3LL);
+
+  PW_RAW_TEST_METHOD_CONTEXT(MetricService, Get)
+  ctx{root.metrics(), root.children()};
+  ctx.call({});
+  EXPECT_TRUE(ctx.done());
+  PW_TEST_EXPECT_OK(ctx.status());
+
+  EXPECT_EQ(1u, ctx.responses().size());
+  EXPECT_EQ(3u, GetMetricsSum(ctx.responses()[0]));
+}
+
+TEST(MetricService, MixedMetricsWith64Bit) {
+  PW_METRIC_GROUP(root, "/");
+  PW_METRIC(root, a, "a", 1u);
+  PW_METRIC(root, b, "b", 2.0f);
+  PW_METRIC_TYPED(root, c, "c", uint64_t, 3ULL);
+  PW_METRIC_TYPED(root, d, "d", int64_t, 4LL);
+
+  PW_RAW_TEST_METHOD_CONTEXT(MetricService, Get)
+  ctx{root.metrics(), root.children()};
+  ctx.call({});
+  EXPECT_TRUE(ctx.done());
+  PW_TEST_EXPECT_OK(ctx.status());
+
+  EXPECT_EQ(2u, ctx.responses().size());
+  EXPECT_EQ(3u, CountEncodedMetrics(ctx.responses()[0]));
+  EXPECT_EQ(1u, CountEncodedMetrics(ctx.responses()[1]));
+  EXPECT_EQ(
+      8u,
+      GetMetricsSum(ctx.responses()[0]) + GetMetricsSum(ctx.responses()[1]));
+}
+#endif  // PW_METRIC_CONFIG_ENABLE_64BIT
+
+TEST(MetricService, MixedMetrics) {
+  PW_METRIC_GROUP(root, "/");
+  PW_METRIC(root, a, "a", 1u);
+  PW_METRIC(root, b, "b", 2.0f);
+
+  PW_RAW_TEST_METHOD_CONTEXT(MetricService, Get)
+  ctx{root.metrics(), root.children()};
+  ctx.call({});
+  EXPECT_TRUE(ctx.done());
+  PW_TEST_EXPECT_OK(ctx.status());
+
+  EXPECT_EQ(1u, ctx.responses().size());
+  EXPECT_EQ(2u, CountEncodedMetrics(ctx.responses()[0]));
+  EXPECT_EQ(1u, GetMetricsSum(ctx.responses()[0]));
 }
 
 TEST(MetricService, NestedGroupFiveMetrics) {
@@ -277,10 +363,18 @@ size_t GetEncodedMetricSize(const Metric& metric, const Vector<Token>& path) {
   if (metric.is_float()) {
     metric_payload_size +=
         protobuf::SizeOfFieldFloat(proto::pwpb::Metric::Fields::kAsFloat);
-  } else {
+  } else if (metric.is_uint32()) {
+    const auto& m = static_cast<const TypedMetric<uint32_t>&>(metric);
     metric_payload_size += protobuf::SizeOfFieldUint32(
-        proto::pwpb::Metric::Fields::kAsInt, metric.as_int());
+        proto::pwpb::Metric::Fields::kAsInt, m.value());
   }
+#if PW_METRIC_CONFIG_ENABLE_64BIT
+  else if (metric.is_uint64()) {
+    const auto& m = static_cast<const TypedMetric<uint64_t>&>(metric);
+    metric_payload_size += protobuf::SizeOfFieldUint64(
+        proto::pwpb::Metric::Fields::kAsUint64, m.value());
+  }
+#endif  // PW_METRIC_CONFIG_ENABLE_64BIT
 
   // 2) Calculate the size of the *entire* nested Metric message, including
   // its tag and length prefix, as a field in the parent WalkResponse.

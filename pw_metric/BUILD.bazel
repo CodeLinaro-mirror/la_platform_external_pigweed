@@ -15,7 +15,7 @@
 load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
 load("@com_google_protobuf//bazel:py_proto_library.bzl", "py_proto_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_python//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
+load("@sphinxdocs//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
 load("//pw_bloat:pw_size_diff.bzl", "pw_size_diff")
 load("//pw_bloat:pw_size_table.bzl", "pw_size_table")
 load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
@@ -38,8 +38,12 @@ licenses(["notice"])
 
 cc_library(
     name = "metric",
-    srcs = ["metric.cc"],
+    srcs = [
+        "metric.cc",
+        "metric_64bit.cc",
+    ],
     hdrs = [
+        "public/pw_metric/config.h",
         "public/pw_metric/global.h",
         "public/pw_metric/list.h",
         "public/pw_metric/metric.h",

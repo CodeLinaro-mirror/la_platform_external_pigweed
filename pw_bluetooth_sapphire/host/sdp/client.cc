@@ -118,6 +118,7 @@ Impl::Impl(l2cap::Channel::WeakPtr channel, pw::async::Dispatcher& dispatcher)
 Impl::~Impl() { CancelAll(HostError::kCanceled); }
 
 void Impl::CancelAll(HostError reason) {
+  pending_timeout_.reset();
   // Avoid using |this| in case callbacks destroy this object.
   auto pending = std::move(pending_);
   pending_.clear();
@@ -234,6 +235,7 @@ void Impl::Cancel(TransactionId id, HostError reason) {
   if (!node) {
     return;
   }
+  pending_timeout_.reset();
 
   auto self = weak_self_.GetWeakPtr();
   node.mapped().callback(ToResult(reason).take_error());
@@ -247,6 +249,13 @@ void Impl::Cancel(TransactionId id, HostError reason) {
 void Impl::OnRxFrame(ByteBufferPtr data) {
   TRACE_DURATION("bluetooth", "sdp::Client::Impl::OnRxFrame");
   // Each SDU in SDP is one request or one response. Core 5.0 Vol 3 Part B, 4.2
+  if (data->size() < sizeof(Header)) {
+    bt_log(INFO,
+           "sdp",
+           "PDU too short (%zu bytes) - incomplete header; dropping",
+           data->size());
+    return;
+  }
   PacketView<sdp::Header> packet(data.get());
   size_t pkt_params_len = data->size() - sizeof(Header);
   uint16_t params_len = pw::bytes::ConvertOrderFrom(

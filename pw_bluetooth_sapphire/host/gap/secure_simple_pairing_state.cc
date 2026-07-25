@@ -499,14 +499,20 @@ void SecureSimplePairingState::OnLinkKeyNotification(
     const UInt128& link_key,
     hci_spec::LinkKeyType key_type,
     bool local_secure_connections_supported) {
-  // TODO(fxbug.dev/42111880): We assume the controller is never in pairing
-  // debug mode because it's a security hazard to pair and bond using Debug
-  // Combination link keys.
-  PW_CHECK(key_type != hci_spec::LinkKeyType::kDebugCombination,
+  // Reject pairing if the controller is in pairing debug mode because it's a
+  // security hazard to pair and bond using Debug Combination link keys.
+  if (key_type == hci_spec::LinkKeyType::kDebugCombination) {
+    bt_log(WARN,
+           "gap-bredr",
            "Pairing on link %#.4x (id: %s) resulted in insecure Debug "
            "Combination link key",
            handle(),
            bt_str(peer_id()));
+    state_ = State::kFailed;
+    SignalStatus(ToResult(HostError::kInsufficientSecurity),
+                 "OnLinkKeyNotification used Debug Combination key");
+    return;
+  }
 
   // When not pairing, only connection link key changes are allowed.
   if (!is_pairing() && key_type == hci_spec::LinkKeyType::kChangedCombination) {
@@ -973,13 +979,10 @@ std::vector<fit::closure> SecureSimplePairingState::CompletePairingRequests(
     hci::Result<> status) {
   std::vector<fit::closure> callbacks_to_signal;
 
-  if (!is_pairing()) {
-    PW_CHECK(request_queue_.empty());
-    return callbacks_to_signal;
-  }
-
-  if (status.is_error()) {
-    // On pairing failure, signal all requests.
+  if (!is_pairing() || status.is_error()) {
+    // On pairing failure, or if request_queue_ is non-empty while not pairing
+    // (e.g. from kInitiatorWaitLEPairingComplete when an unexpected event
+    // occurred), signal and clear all queued requests.
     for (auto& request : request_queue_) {
       callbacks_to_signal.emplace_back(
           [handle = handle(),

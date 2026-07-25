@@ -216,6 +216,13 @@ void FakeController::SetDefaultResponseStatus(hci_spec::OpCode opcode,
   default_status_map_[opcode] = status;
 }
 
+void FakeController::SetDefaultResponseStatus(pwemb::OpCode opcode,
+                                              pwemb::StatusCode status) {
+  PW_DCHECK(status != pwemb::StatusCode::SUCCESS);
+  hci_spec::OpCode hci_opcode = static_cast<hci_spec::OpCode>(opcode);
+  default_status_map_[hci_opcode] = status;
+}
+
 void FakeController::ClearDefaultResponseStatus(hci_spec::OpCode opcode) {
   default_status_map_.erase(opcode);
 }
@@ -4150,22 +4157,26 @@ void FakeController::OnAndroidA2dpOffloadCommand(
     const PacketView<hci_spec::CommandHeader>& command_packet) {
   const auto& payload = command_packet.payload_data();
 
-  uint8_t subopcode = payload.To<uint8_t>();
+  uint8_t value = payload.To<uint8_t>();
+  auto subopcode = static_cast<android_emb::A2dpOffloadSubOpcode>(value);
   switch (subopcode) {
-    case android_hci::kStartA2dpOffloadCommandSubopcode: {
+    case android_emb::A2dpOffloadSubOpcode::START_LEGACY: {
       auto view = android_emb::MakeStartA2dpOffloadCommandView(
           command_packet.data().data(), command_packet.size());
       OnAndroidStartA2dpOffload(view);
       break;
     }
-    case android_hci::kStopA2dpOffloadCommandSubopcode:
+    case android_emb::A2dpOffloadSubOpcode::STOP_LEGACY: {
       OnAndroidStopA2dpOffload();
       break;
+    }
+    case android_emb::A2dpOffloadSubOpcode::START:
+    case android_emb::A2dpOffloadSubOpcode::STOP:
     default:
       bt_log(WARN,
              "fake-hci",
              "unhandled android A2DP offload command, subopcode: %#.4x",
-             subopcode);
+             value);
       RespondWithCommandComplete(pwemb::OpCode::ANDROID_A2DP_HARDWARE_OFFLOAD,
                                  pwemb::StatusCode::UNKNOWN_COMMAND);
       break;
@@ -6266,34 +6277,41 @@ void FakeController::OnAndroidLEBatchScanCommand(
 
 void FakeController::OnVendorCommand(
     const PacketView<hci_spec::CommandHeader>& command_packet) {
-  auto opcode = pw::bytes::ConvertOrderFrom(cpp20::endian::little,
-                                            command_packet.header().opcode);
+  auto value = pw::bytes::ConvertOrderFrom(cpp20::endian::little,
+                                           command_packet.header().opcode);
+  pwemb::OpCode opcode = static_cast<pwemb::OpCode>(value);
 
-  switch (opcode) {
-    case android_hci::kLEGetVendorCapabilities:
-      OnAndroidLEGetVendorCapabilities();
-      break;
-    case android_hci::kA2dpOffloadCommand:
-      OnAndroidA2dpOffloadCommand(command_packet);
-      break;
+  switch (value) {
     case android_hci::kLEMultiAdvt:
       OnAndroidLEMultiAdvt(command_packet);
-      break;
+      return;
     case android_hci::kLEApcf:
       OnAndroidLEApcfCommand(command_packet);
-      break;
+      return;
     case android_hci::kLEBatchScan:
       OnAndroidLEBatchScanCommand(command_packet);
+      return;
+  }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch"
+#pragma clang diagnostic ignored "-Wswitch-enum"
+  switch (opcode) {
+    case pwemb::OpCode::ANDROID_LE_GET_VENDOR_CAPABILITIES:
+      OnAndroidLEGetVendorCapabilities();
+      break;
+    case pwemb::OpCode::ANDROID_A2DP_HARDWARE_OFFLOAD:
+      OnAndroidA2dpOffloadCommand(command_packet);
       break;
     default:
       bt_log(WARN,
              "fake-hci",
              "received unhandled vendor command with opcode: %#.4x",
-             opcode);
-      RespondWithCommandComplete(static_cast<pwemb::OpCode>(opcode),
-                                 pwemb::StatusCode::UNKNOWN_COMMAND);
+             value);
+      RespondWithCommandComplete(opcode, pwemb::StatusCode::UNKNOWN_COMMAND);
       break;
   }
+#pragma clang diagnostic pop
 }
 
 void FakeController::OnACLDataPacketReceived(

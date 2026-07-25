@@ -14,8 +14,8 @@
 
 #include "pw_metric/global.h"
 
-#include "pw_log/log.h"
 #include "pw_metric/metric.h"
+#include "pw_tokenizer/tokenize.h"
 #include "pw_unit_test/framework.h"
 
 namespace pw {
@@ -52,7 +52,8 @@ TEST(Global, Groups) {
   static constexpr Token kStatXToken = PW_METRIC_TOKEN("stat_x");
   EXPECT_EQ(stat_x.name(), kStatXToken);
 
-  static constexpr Token kGyroToken = PW_METRIC_TOKEN("gyro");
+  static constexpr Token kGyroToken =
+      PW_TOKENIZE_STRING_DOMAIN("metrics", "gyro");
   EXPECT_EQ(gyro_metrics.name(), kGyroToken);
 
   EXPECT_EQ(gyro_metrics.metrics().size(), 1u);

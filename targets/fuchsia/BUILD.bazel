@@ -12,7 +12,7 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-load("@rules_python//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
+load("@sphinxdocs//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
 load("//pw_build:compatibility.bzl", "incompatible_with_mcu")
 
 # This is called "fuchsia_host" because the real fuchsia platform is the result
@@ -44,6 +44,9 @@ platform(
         "--copt=-DOPENSSL_NO_ASM",
         "--copt=-DOPENSSL_NO_SOCK",
         "--copt=-DNDEBUG",
+        # TODO: https://fxbug.dev/534361287 - This can be removed after the
+        # Fuchsia SDK is updated.
+        "--copt=-Wno-unused-template",
     ],
     parents = ["@bazel_tools//tools:host_platform"],
 )

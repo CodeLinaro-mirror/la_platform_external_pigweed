@@ -42,6 +42,11 @@ constexpr uint16_t kBrEdrDynamicChannelCount =
 constexpr pw::chrono::SystemClock::duration
     kNoResourcesResponseTimeoutDuration = std::chrono::seconds(2);
 
+constexpr pw::chrono::SystemClock::duration kConfigurationTimeout =
+    std::chrono::seconds(30);
+
+constexpr size_t kMaxPendingChannels = 16;
+
 const uint8_t kMaxNumBasicConfigRequests = 2;
 }  // namespace
 
@@ -128,6 +133,27 @@ void BrEdrDynamicChannelRegistry::OnRxConnReq(
     return;
   }
 
+  size_t pending_count = 0;
+  ForEach([&pending_count](DynamicChannel* chan) {
+    if (!chan->opened()) {
+      pending_count++;
+    }
+  });
+
+  if (pending_count >= kMaxPendingChannels) {
+    bt_log(WARN,
+           "l2cap-bredr",
+           "Too many pending channels (%zu >= %zu); rejecting connection for "
+           "PSM %#.4x from channel %#.4x",
+           pending_count,
+           kMaxPendingChannels,
+           psm,
+           remote_cid);
+    responder->Send(kInvalidChannelId,
+                    ConnectionResult::kNoResources,
+                    ConnectionStatus::kNoInfoAvailable);
+    return;
+  }
   ChannelId local_cid = FindAvailableChannelId();
   if (local_cid == kInvalidChannelId) {
     bt_log(DEBUG,
@@ -525,13 +551,15 @@ ChannelInfo BrEdrDynamicChannel::info() const {
       remote_config().retransmission_flow_control_option()->max_transmit();
   const auto max_tx_pdu_payload_size =
       remote_config().retransmission_flow_control_option()->mps();
-  const auto max_tx_sdu_size = std::min(peer_mtu, max_tx_pdu_payload_size);
-  if (max_tx_pdu_payload_size < peer_mtu) {
+  const auto max_tx_sdu_size =
+      std::min({peer_mtu, max_tx_pdu_payload_size, kMaxOutboundPduPayloadSize});
+  if (max_tx_pdu_payload_size < peer_mtu ||
+      kMaxOutboundPduPayloadSize < peer_mtu) {
     bt_log(DEBUG,
            "l2cap-bredr",
-           "Channel %#.4x: reporting MPS of %hu to service to avoid segmenting "
-           "outbound SDUs, "
-           "which would otherwise be %hu according to MTU",
+           "Channel %#.4x: reporting max TX SDU size of %hu to service to "
+           "avoid segmenting outbound SDUs, which would otherwise be %hu "
+           "according to MTU",
            local_cid(),
            max_tx_sdu_size,
            peer_mtu);
@@ -788,8 +816,6 @@ void BrEdrDynamicChannel::OnRxConfigReq(
     remote_config_.set_retransmission_flow_control_option(
         ChannelConfiguration::RetransmissionAndFlowControlOption::
             MakeBasicMode());
-    PassOpenResult();
-    return;
   }
 
   if (IsOpen()) {
@@ -843,6 +869,8 @@ void BrEdrDynamicChannel::CompleteInboundConnection(
          local_cid());
   state_ |= kConnResponded;
 
+  config_timer_.PostAfter(kConfigurationTimeout);
+
   UpdateLocalConfigForErtm();
   if (!IsWaitingForPeerErtmSupport()) {
     std::ignore = TrySendLocalConfig();
@@ -868,11 +896,24 @@ BrEdrDynamicChannel::BrEdrDynamicChannel(
   PW_DCHECK(signaling_channel_);
   PW_DCHECK(local_cid != kInvalidChannelId);
 
+  config_timer_.set_function(
+      [self = weak_self_.GetWeakPtr()](pw::async::Context& /*ctx*/,
+                                       pw::Status status) {
+        if (self.is_alive() && status.ok()) {
+          bt_log(WARN,
+                 "l2cap-bredr",
+                 "Channel %#.4x: Configuration timed out",
+                 self->local_cid());
+          self->PassOpenError();
+        }
+      });
+
   UpdateLocalConfigForErtm();
 }
 
 void BrEdrDynamicChannel::PassOpenResult() {
   if (open_result_cb_) {
+    config_timer_.Cancel();
     // Guard against use-after-free if this object's owner destroys it while
     // running |open_result_cb_|.
     auto cb = std::move(open_result_cb_);
@@ -1414,6 +1455,8 @@ BrEdrDynamicChannel::ResponseHandlerAction BrEdrDynamicChannel::OnRxConnRsp(
          local_cid(),
          rsp.remote_cid());
 
+  config_timer_.PostAfter(kConfigurationTimeout);
+
   UpdateLocalConfigForErtm();
   if (!IsWaitingForPeerErtmSupport()) {
     std::ignore = TrySendLocalConfig();
@@ -1516,8 +1559,6 @@ BrEdrDynamicChannel::ResponseHandlerAction BrEdrDynamicChannel::OnRxConfigRsp(
     remote_config_.set_retransmission_flow_control_option(
         ChannelConfiguration::RetransmissionAndFlowControlOption::
             MakeBasicMode());
-    PassOpenResult();
-    return ResponseHandlerAction::kCompleteOutboundTransaction;
   }
 
   if (IsOpen()) {

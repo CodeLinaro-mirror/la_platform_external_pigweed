@@ -1174,6 +1174,60 @@ TEST_F(RemoteServiceManagerTest,
   EXPECT_EQ(ToResult(HostError::kPacketMalformed), status);
 }
 
+// Test that if descriptor discovery fails for a sibling characteristic,
+// clearing characteristics_ while an ExtendedProperties ReadRequest is pending,
+// we do not crash when the read response callback attempts to access the
+// deleted characteristic.
+TEST_F(RemoteServiceManagerTest,
+       DiscoverDescriptorsSiblingErrorDeferredExtPropReadDoesNotCrash) {
+  ServiceData data(ServiceKind::PRIMARY, 1, 7, kTestServiceUuid1);
+  auto service = SetUpFakeService(data);
+
+  // ExtendedProperties is set on fake_char1. This will trigger a
+  // ReadRequest for its descriptor.
+  CharacteristicData fake_char1(
+      Property::kExtendedProperties, std::nullopt, 2, 3, kTestUuid3);
+  DescriptorData fake_desc1(4, types::kCharacteristicExtProperties);
+  CharacteristicData fake_char2(0, std::nullopt, 5, 6, kTestUuid3);
+  DescriptorData fake_desc2(7, kTestUuid4);
+  SetCharacteristicsAndDescriptors({fake_char1, fake_char2},
+                                   {fake_desc1, fake_desc2});
+
+  // The second request will fail, deleting both characteristics.
+  fake_client()->set_descriptor_discovery_status(
+      ToResult(att::ErrorCode::kUnlikelyError), 2);
+
+  std::optional<Client::ReadCallback> deferred_read_cb;
+  att::Handle read_handle = 0;
+  fake_client()->set_read_request_callback(
+      [&](att::Handle handle, Client::ReadCallback callback) {
+        read_handle = handle;
+        deferred_read_cb = std::move(callback);
+      });
+
+  att::Result<> discover_status = fit::ok();
+  bool discover_done = false;
+  service->DiscoverCharacteristics(
+      [&](att::Result<> status, const auto& chrcs) {
+        discover_status = status;
+        discover_done = true;
+        EXPECT_TRUE(chrcs.empty());
+      });
+
+  RunUntilIdle();
+
+  ASSERT_TRUE(deferred_read_cb.has_value());
+  EXPECT_EQ(4, read_handle);
+  ASSERT_TRUE(discover_done);
+  EXPECT_TRUE(discover_status.is_error());
+  EXPECT_FALSE(service->IsDiscovered());
+
+  // Deliver the deferred read response to the destroyed characteristic
+  // callback and expect it not to crash.
+  StaticByteBuffer ext_prop_value(0x01, 0x00);
+  (*deferred_read_cb)(fit::ok(), ext_prop_value, /*maybe_truncated=*/false);
+}
+
 constexpr CharacteristicHandle kDefaultCharacteristic(3);
 constexpr CharacteristicHandle kSecondCharacteristic(6);
 constexpr CharacteristicHandle kInvalidCharacteristic(1);
@@ -3552,6 +3606,64 @@ class RemoteServiceManagerServiceChangedTest : public RemoteServiceManagerTest {
   const att::Handle ccc_descriptor_handle_ = 4;
   const att::Handle gatt_svc_end_handle_ = 4;
 };
+
+// Tests that destroying RemoteServiceManager from within a RemoteService
+// removal handler during Service Changed processing is handled safely without
+// causing a use-after-free.
+TEST_F(RemoteServiceManagerServiceChangedTest,
+       RemovedHandlerDestroysManagerDoesntCauseUAF) {
+  const att::Handle kService1StartHandle(5);
+  const att::Handle kService1EndHandle(5);
+  const att::Handle kService2StartHandle(6);
+  const att::Handle kService2EndHandle(6);
+  ServiceData service1(ServiceKind::PRIMARY,
+                       kService1StartHandle,
+                       kService1EndHandle,
+                       kTestServiceUuid1);
+  ServiceData service2(ServiceKind::PRIMARY,
+                       kService2StartHandle,
+                       kService2EndHandle,
+                       kTestServiceUuid2);
+
+  fake_client()->set_services({gatt_service(), service1, service2});
+  auto service_changed_range_buffer =
+      StaticByteBuffer(LowerBits(kService1StartHandle),
+                       UpperBits(kService1StartHandle),
+                       LowerBits(kService2EndHandle),
+                       UpperBits(kService2EndHandle));
+  fake_client()->SendNotification(
+      /*indicate=*/true,
+      service_changed_characteristic().value_handle,
+      service_changed_range_buffer,
+      /*maybe_truncated=*/false);
+  RunUntilIdle();
+  ASSERT_EQ(1u, svc_watcher_data().size());
+  ASSERT_EQ(2u, svc_watcher_data()[0].added.size());
+
+  bool destroyed = false;
+  auto remove_handler = [this, &destroyed]() {
+    if (!destroyed) {
+      destroyed = true;
+      DestroyServiceManager();
+    }
+  };
+  svc_watcher_data()[0].added[0]->AddRemovedHandler(remove_handler);
+  svc_watcher_data()[0].added[1]->AddRemovedHandler(remove_handler);
+
+  // Clear the fixture's CCC-write expectation so that RemoteCharacteristic's
+  // CCC-disable write during teardown does not produce a spurious failure.
+  fake_client()->set_write_request_callback({});
+
+  fake_client()->set_services({gatt_service()});
+  fake_client()->SendNotification(
+      /*indicate=*/true,
+      service_changed_characteristic().value_handle,
+      service_changed_range_buffer,
+      /*maybe_truncated=*/false);
+  RunUntilIdle();
+
+  EXPECT_TRUE(destroyed);
+}
 
 TEST_F(RemoteServiceManagerServiceChangedTest,
        ServiceChangedNotificationWrongSizeBuffer) {
