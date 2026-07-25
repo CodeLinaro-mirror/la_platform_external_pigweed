@@ -38,7 +38,7 @@ bazel_dep(name = "grpc-java", version = "1.69.0")
 bazel_dep(name = "nanopb", version = "0.4.9.1.bcr.3")
 bazel_dep(name = "mbedtls", version = "3.6.5")
 bazel_dep(name = "pico-sdk", version = "2.2.2-develop.bcr.20260420-79b38e95")
-bazel_dep(name = "picotool", version = "2.2.1-develop.bcr.20260407-d1a8d35")
+bazel_dep(name = "picotool", version = "2.2.1-develop.bcr.20260623-7ac0c2a")
 bazel_dep(name = "platforms", version = "1.0.0")
 
 # LINT.IfChange(protobuf)
@@ -60,8 +60,10 @@ bazel_dep(name = "rules_platform", version = "0.1.0")
 bazel_dep(name = "rules_probe_rs", version = "0.0.6")
 bazel_dep(name = "rules_python", version = "1.8.5")
 bazel_dep(name = "rules_rust", version = "0.70.0")
+bazel_dep(name = "rules_rust_bindgen", version = "0.70.0")
 bazel_dep(name = "rules_rust_prost", version = "0.68.1")
 bazel_dep(name = "rules_shell", version = "0.6.1")
+bazel_dep(name = "sphinxdocs", version = "2.2.0")
 
 bazel_dep(name = "rules_doxygen", version = "2.4.2", dev_dependency = True)
 bazel_dep(name = "rules_mypy", version = "0.41.0", dev_dependency = True)
@@ -228,18 +230,34 @@ RUST_VERSION = "git_revisions:d32e620a107b5b3dccd9ddb53fa124956a92b589,a3f244e2d
 
 # TODO(b/488384121): Setup a roller
 # ROLL: Warning: this variable is automatically updated.
-# ROLL: Last updated 2026-06-27.
-# ROLL: By https://cr-buildbucket.appspot.com/build/8677809863722677841.
-RUST_ANALYZER_VERSION = "git_revision:a77548188dbecc332bdc292b01a5077ec770cd98"
+# ROLL: Last updated 2026-07-11.
+# ROLL: By https://cr-buildbucket.appspot.com/build/8676541510916325537.
+RUST_ANALYZER_VERSION = "git_revision:29677075a141e121789e3b25ff3e40e79207b442"
+
+RUST_BINDGEN_VERSION = "git_revisions:93726885850c20847ac445664bc7bb2b827d9642,deb6854eec93529b2bd30178d400ad2ee7665cd4"
 
 pw_rust.toolchain(
     cipd_tag = RUST_VERSION,
     rust_analyzer_cipd_tag = RUST_ANALYZER_VERSION,
+    rust_bindgen_cipd_tag = RUST_BINDGEN_VERSION,
 )
-use_repo(pw_rust, "pw_rust_toolchains")
+use_repo(
+    pw_rust,
+    "pw_rust_toolchains",
+    "rust_bindgen_linux_aarch64",
+    "rust_bindgen_linux_x86_64",
+    "rust_bindgen_macos_aarch64",
+)
 
 register_toolchains(
     "@pw_rust_toolchains//:all",
+    dev_dependency = True,
+)
+
+register_toolchains(
+    "//pw_toolchain/rust:prebuilt_bindgen_toolchain_linux_aarch64",
+    "//pw_toolchain/rust:prebuilt_bindgen_toolchain_linux_x86_64",
+    "//pw_toolchain/rust:prebuilt_bindgen_toolchain_macos_aarch64",
     dev_dependency = True,
 )
 
@@ -672,7 +690,7 @@ git_override(
     module_name = "fuchsia_infra",
     # ROLL: Warning: this entry is automatically updated by
     # ROLL: https://cr-buildbucket.appspot.com/builder/pigweed/tools.roll/fuchsia-infra-bazel-rules-roller
-    commit = "bd2fc2575bc9288e8b25d47dad4acc3e809e06c7",
+    commit = "70f524749fa4048da218479903ffb1e9ca123ae4",
     remote = "https://fuchsia.googlesource.com/fuchsia-infra-bazel-rules",
 )
 

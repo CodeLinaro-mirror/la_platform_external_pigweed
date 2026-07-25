@@ -44,6 +44,18 @@ pw_add_library(pw_bluetooth_proxy.config INTERFACE
     ${pw_bluetooth_proxy_CONFIG}
 )
 
+pw_add_library(pw_bluetooth_proxy.snapshot INTERFACE
+# LINT.IfChange
+  HEADERS
+    public/pw_bluetooth_proxy/snapshot.h
+  PUBLIC_INCLUDES
+    public
+  PUBLIC_DEPS
+    pw_bluetooth_proxy.config
+    pw_function
+# LINT.ThenChange(Android.bp, BUILD.bazel, BUILD.gn)
+)
+
 pw_add_library(pw_bluetooth_proxy.system_clock_backend INTERFACE
   HEADERS
     public_overrides/system_clock_backend/pw_bluetooth_proxy_backend/clock.h
@@ -127,6 +139,7 @@ set(PW_BLUETOOTH_PROXY_PUBLIC_DEPS
   pw_bluetooth.emboss_hci_h4
   pw_bluetooth.emboss_l2cap_frames
   pw_bluetooth_proxy.config
+  pw_bluetooth_proxy.snapshot
   pw_bytes
   pw_containers.dynamic_map
   pw_containers.dynamic_queue
@@ -237,9 +250,58 @@ pw_add_library(pw_bluetooth_proxy._async STATIC
 target_compile_definitions(pw_bluetooth_proxy._async PUBLIC
   PW_BLUETOOTH_PROXY_ASYNC=1
 )
+
+# Test utils (required by tests in bluetooth_proxy, gatt, and rfcomm)
+set(PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_DEPS
+  pw_allocator.libc_allocator
+  pw_allocator.null_allocator
+  pw_allocator.testing
+  pw_assert.check
+  pw_async2.notified_dispatcher
+  pw_bluetooth.emboss_util
+  pw_thread.test_thread_context
+  pw_thread.thread
+)
+
+set(PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_SRCS
+  test_utils.cc
+  test_utils_async.cc
+  test_utils_sync.cc
+)
+
+pw_add_library(pw_bluetooth_proxy._test_utils_sync STATIC
+  HEADERS
+    private/pw_bluetooth_proxy_private/test_utils.h
+  PUBLIC_INCLUDES
+    private
+  PUBLIC_DEPS
+    ${PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_DEPS}
+    pw_bluetooth_proxy._sync
+  SOURCES
+    ${PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_SRCS}
+)
+target_compile_definitions(pw_bluetooth_proxy._test_utils_sync PUBLIC
+  PW_BLUETOOTH_PROXY_ASYNC=0
+)
+
+pw_add_library(pw_bluetooth_proxy._test_utils_async STATIC
+  HEADERS
+    private/pw_bluetooth_proxy_private/test_utils.h
+  PUBLIC_INCLUDES
+    private
+  PUBLIC_DEPS
+    ${PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_DEPS}
+    pw_bluetooth_proxy._async
+  SOURCES
+    ${PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_SRCS}
+)
+target_compile_definitions(pw_bluetooth_proxy._test_utils_async PUBLIC
+  PW_BLUETOOTH_PROXY_ASYNC=1
+)
+
 # LINT.ThenChange(bt-proxy.bzl, BUILD.gn)
 
-# GATT depends on the above targets, so add_subdirectory() must be called last.
+# Subdirectories (gatt, rfcomm) depend on above targets
 add_subdirectory(gatt)
 add_subdirectory(rfcomm)
 
@@ -301,53 +363,6 @@ pw_add_test(pw_bluetooth_proxy.pw_bluetooth_proxy_async_test
     ${PW_BLUETOOTH_PROXY_TEST_SOURCES}
   GROUPS
     modules
-)
-
-set(PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_DEPS
-  pw_allocator.libc_allocator
-  pw_allocator.null_allocator
-  pw_allocator.testing
-  pw_assert.check
-  pw_async2.notified_dispatcher
-  pw_bluetooth.emboss_util
-  pw_thread.test_thread_context
-  pw_thread.thread
-)
-
-set(PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_SRCS
-  test_utils.cc
-  test_utils_async.cc
-  test_utils_sync.cc
-)
-
-pw_add_library(pw_bluetooth_proxy._test_utils_sync STATIC
-  HEADERS
-    private/pw_bluetooth_proxy_private/test_utils.h
-  PUBLIC_INCLUDES
-    private
-  PUBLIC_DEPS
-    ${PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_DEPS}
-    pw_bluetooth_proxy._sync
-  SOURCES
-    ${PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_SRCS}
-)
-target_compile_definitions(pw_bluetooth_proxy._test_utils_sync PUBLIC
-  PW_BLUETOOTH_PROXY_ASYNC=0
-)
-
-pw_add_library(pw_bluetooth_proxy._test_utils_async STATIC
-  HEADERS
-    private/pw_bluetooth_proxy_private/test_utils.h
-  PUBLIC_INCLUDES
-    private
-  PUBLIC_DEPS
-    ${PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_DEPS}
-    pw_bluetooth_proxy._async
-  SOURCES
-    ${PW_BLUETOOTH_PROXY_TEST_UTILS_PRIVATE_SRCS}
-)
-target_compile_definitions(pw_bluetooth_proxy._test_utils_async PUBLIC
-  PW_BLUETOOTH_PROXY_ASYNC=1
 )
 
 # LINT.ThenChange(bt-proxy.bzl, BUILD.gn)

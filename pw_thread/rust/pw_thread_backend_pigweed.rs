@@ -1,4 +1,4 @@
-// Copyright 2025 The Pigweed Authors
+// Copyright 2026 The Pigweed Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not
 // use this file except in compliance with the License. You may obtain a copy of
@@ -11,18 +11,21 @@
 // WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 // License for the specific language governing permissions and limitations under
 // the License.
-#pragma once
+#![no_std]
 
-#include "pw_thread_backend/context.h"
-#include "pw_thread_zephyr/options.h"
+use pw_time::{Clock, Duration, Instant, SystemClock};
+use target_arch::Arch;
 
-namespace pw::thread::backend {
-
-using NativeOptions = ::pw::thread::zephyr::Options;
-
-constexpr NativeOptions GetNativeOptions(NativeContext& context,
-                                         const ThreadAttrs& attributes) {
-  return ::pw::thread::zephyr::GetOptions(context, attributes);
+pub fn sleep(sleep_duration: Duration<SystemClock>) {
+    let wakeup_time = SystemClock::now() + sleep_duration;
+    sleep_until(wakeup_time);
 }
 
-}  // namespace pw::thread::backend
+pub fn sleep_until(wakeup_time: Instant<SystemClock>) {
+    let deadline = kernel::Instant::from_ticks(wakeup_time.ticks());
+    let _ = kernel::sleep_until(Arch, deadline);
+}
+
+pub fn yield_now() {
+    kernel::yield_timeslice(Arch);
+}

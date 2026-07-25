@@ -12,21 +12,9 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-#include <zephyr/kernel.h>
-
-#include <cstdint>
-
 #include "pw_log/log.h"
 
 extern "C" void pw_boot_rust_entry(void*);
-
-// A temporary wrapper to allow a re-usable application function.
-// Remove once we have the OSAL.
-extern "C" void vTaskDelay(uint32_t ticks) {
-  // loop_example uses FreeRTOS ticks. For Pico ports, configTICK_RATE_HZ is
-  // typically 1000, which means 1 tick = 1 ms.
-  k_msleep(ticks);
-}
 
 int main() {
   PW_LOG_INFO("Pigweed RP2350 Target Board booting Zephyr");

@@ -38,18 +38,13 @@ constexpr size_t kMinAttributeIDListBytes = 5;
 // Spec v5.0, Vol 3, Part B, Sec 4.5.1
 constexpr size_t kMaxServiceSearchSize = 12;
 
-// The maximum amount of Attribute list data we will store when parsing a
-// response to ServiceAttribute or ServiceSearchAttribute responses. 640kb ought
-// to be enough for anybody.
-constexpr size_t kMaxSupportedAttributeListBytes = 655360;
-
 // Validates continuation state in |buf|, which should be the configuration
 // state bytes of a PDU.
 // Returns true if the continuation state is valid here, false otherwise.
 // Sets |out| to point to it if present and valid.
 bool ValidContinuationState(const ByteBuffer& buf, BufferView* out) {
   PW_DCHECK(out);
-  if (buf.size() == 0) {
+  if (buf.empty()) {
     return false;
   }
   uint8_t len = buf[0];
@@ -95,7 +90,8 @@ size_t ReadAttributeIDList(const ByteBuffer& buf,
                            std::list<AttributeRange>* attribute_ranges,
                            size_t max_elements) {
   DataElement attribute_list_elem;
-  size_t elem_size = DataElement::Read(&attribute_list_elem, buf);
+  // Only one sequence level here.
+  size_t elem_size = DataElement::Read(&attribute_list_elem, buf, 1);
   if ((elem_size == 0) ||
       (attribute_list_elem.type() != DataElement::Type::kSequence)) {
     bt_log(TRACE, "sdp", "failed to parse attribute ranges, or not a sequence");
@@ -247,7 +243,8 @@ ServiceSearchRequest::ServiceSearchRequest()
 ServiceSearchRequest::ServiceSearchRequest(const ByteBuffer& params)
     : ServiceSearchRequest() {
   DataElement search_pattern;
-  size_t read_size = DataElement::Read(&search_pattern, params);
+  // This can only include a sequence which has UUIDs in it.
+  size_t read_size = DataElement::Read(&search_pattern, params, 1);
   if ((read_size == 0) ||
       (search_pattern.type() != DataElement::Type::kSequence)) {
     bt_log(TRACE, "sdp", "Failed to read search pattern");
@@ -291,7 +288,7 @@ ServiceSearchRequest::ServiceSearchRequest(const ByteBuffer& params)
 }
 
 bool ServiceSearchRequest::valid() const {
-  return max_service_record_count_ > 0 && service_search_pattern_.size() > 0 &&
+  return max_service_record_count_ > 0 && !service_search_pattern_.empty() &&
          service_search_pattern_.size() <= kMaxServiceSearchSize;
 }
 
@@ -335,11 +332,11 @@ ByteBufferPtr ServiceSearchRequest::GetPDU(TransactionId tid) const {
   return buf;
 }
 
-ServiceSearchResponse::ServiceSearchResponse()
-    : total_service_record_count_(0) {}
-
 bool ServiceSearchResponse::complete() const {
-  return total_service_record_count_ == service_record_handle_list_.size();
+  if (!total_service_record_count_.has_value()) {
+    return service_record_handle_list_.empty();
+  }
+  return *total_service_record_count_ == service_record_handle_list_.size();
 }
 
 const BufferView ServiceSearchResponse::ContinuationState() const {
@@ -350,11 +347,12 @@ const BufferView ServiceSearchResponse::ContinuationState() const {
 }
 
 fit::result<Error<>> ServiceSearchResponse::Parse(const ByteBuffer& buf) {
-  if (complete() && total_service_record_count_ != 0) {
-    // This response was previously complete and non-empty.
+  if (total_service_record_count_.has_value() && complete()) {
+    // This response was previously complete.
     bt_log(TRACE, "sdp", "Can't parse into a complete response");
     return ToResult(HostError::kNotReady);
   }
+
   if (buf.size() < (2 * sizeof(uint16_t))) {
     bt_log(TRACE, "sdp", "Packet too small to parse");
     return ToResult(HostError::kPacketMalformed);
@@ -363,8 +361,8 @@ fit::result<Error<>> ServiceSearchResponse::Parse(const ByteBuffer& buf) {
   uint16_t total_service_record_count =
       pw::bytes::ConvertOrderFrom(cpp20::endian::big, buf.To<uint16_t>());
   size_t read_size = sizeof(uint16_t);
-  if (total_service_record_count_ != 0 &&
-      total_service_record_count_ != total_service_record_count) {
+  if (total_service_record_count_.has_value() &&
+      *total_service_record_count_ != total_service_record_count) {
     bt_log(TRACE, "sdp", "Continuing packet has different record count");
     return ToResult(HostError::kPacketMalformed);
   }
@@ -382,10 +380,21 @@ fit::result<Error<>> ServiceSearchResponse::Parse(const ByteBuffer& buf) {
            buf.size());
     return ToResult(HostError::kPacketMalformed);
   }
+
   BufferView cont_state_view;
   if (!ValidContinuationState(buf.view(read_size + expected_record_bytes),
                               &cont_state_view)) {
     bt_log(TRACE, "sdp", "Failed to find continuation state");
+    return ToResult(HostError::kPacketMalformed);
+  }
+  if (service_record_handle_list_.size() + record_count >
+      *total_service_record_count_) {
+    bt_log(WARN,
+           "sdp",
+           "ServiceSearchResponse exceeds advertised total record count "
+           "(actual: %zu, max: %u)",
+           service_record_handle_list_.size() + record_count,
+           *total_service_record_count_);
     return ToResult(HostError::kPacketMalformed);
   }
   size_t expected_size = read_size + expected_record_bytes +
@@ -404,13 +413,15 @@ fit::result<Error<>> ServiceSearchResponse::Parse(const ByteBuffer& buf) {
     service_record_handle_list_.emplace_back(
         pw::bytes::ConvertOrderFrom(cpp20::endian::big, view.To<uint32_t>()));
   }
-  if (cont_state_view.size() == 0) {
+
+  if (cont_state_view.empty()) {
     continuation_state_ = nullptr;
   } else {
     continuation_state_ = NewBuffer(cont_state_view.size());
     continuation_state_->Write(cont_state_view);
     return ToResult(HostError::kInProgress);
   }
+
   return fit::ok();
 }
 
@@ -427,12 +438,12 @@ MutableByteBufferPtr ServiceSearchResponse::GetPDU(
   if (cont_state.size() == sizeof(uint16_t)) {
     start_idx = pw::bytes::ConvertOrderFrom(cpp20::endian::big,
                                             cont_state.To<uint16_t>());
-  } else if (cont_state.size() != 0) {
+  } else if (!cont_state.empty()) {
     // We don't generate continuation state of any other length.
     return nullptr;
   }
 
-  uint16_t response_record_count = total_service_record_count_;
+  uint16_t response_record_count = total_service_record_count_.value_or(0);
   if (req_max < response_record_count) {
     bt_log(TRACE,
            "sdp",
@@ -442,7 +453,7 @@ MutableByteBufferPtr ServiceSearchResponse::GetPDU(
     response_record_count = req_max;
   }
 
-  if (cont_state.size() > 0 && response_record_count <= start_idx) {
+  if (!cont_state.empty() && response_record_count <= start_idx) {
     // Invalid continuation state, out of range.
     return nullptr;
   }
@@ -455,7 +466,7 @@ MutableByteBufferPtr ServiceSearchResponse::GetPDU(
   constexpr uint16_t min_size =
       sizeof(Header) + (2 * sizeof(uint16_t)) + sizeof(uint8_t);
 
-  if (max_size < min_size) {
+  if (max_size < min_size + sizeof(uint16_t)) {
     // Can't generate a PDU, it's too small to hold even no records.
     return nullptr;
   }
@@ -548,7 +559,7 @@ ServiceAttributeRequest::ServiceAttributeRequest(const ByteBuffer& params) {
 
   size_t elem_size = ReadAttributeIDList(
       params.view(read_size), &attribute_ranges_, kMaxAttributeRangesInRequest);
-  if (attribute_ranges_.size() == 0) {
+  if (attribute_ranges_.empty()) {
     max_attribute_byte_count_ = 0;
     return;
   }
@@ -563,7 +574,7 @@ ServiceAttributeRequest::ServiceAttributeRequest(const ByteBuffer& params) {
 
 bool ServiceAttributeRequest::valid() const {
   return (max_attribute_byte_count_ >= kMinMaximumAttributeByteCount) &&
-         (attribute_ranges_.size() > 0) &&
+         (!attribute_ranges_.empty()) &&
          (attribute_ranges_.size() <= kMaxAttributeRangesInRequest);
 }
 
@@ -639,7 +650,7 @@ const BufferView ServiceAttributeResponse::ContinuationState() const {
 bool ServiceAttributeResponse::complete() const { return !continuation_state_; }
 
 fit::result<Error<>> ServiceAttributeResponse::Parse(const ByteBuffer& buf) {
-  if (complete() && attributes_.size() != 0) {
+  if (complete() && !attributes_.empty()) {
     // This response was previously complete and non-empty
     bt_log(TRACE, "sdp", "Can't parse into a complete response");
     // partial_response_ is already empty
@@ -666,7 +677,7 @@ fit::result<Error<>> ServiceAttributeResponse::Parse(const ByteBuffer& buf) {
     return ToResult(HostError::kPacketMalformed);
   }
 
-  if (cont_state_view.size() == 0) {
+  if (cont_state_view.empty()) {
     continuation_state_ = nullptr;
   } else {
     continuation_state_ = NewBuffer(cont_state_view.size());
@@ -685,7 +696,7 @@ fit::result<Error<>> ServiceAttributeResponse::Parse(const ByteBuffer& buf) {
   }
 
   auto attribute_list_bytes = buf.view(read_size, attribute_list_byte_count);
-  if (partial_response_ || ContinuationState().size()) {
+  if (partial_response_ || !ContinuationState().empty()) {
     // Append to the incomplete buffer.
     size_t new_partial_size = attribute_list_byte_count;
     if (partial_response_) {
@@ -765,7 +776,7 @@ MutableByteBufferPtr ServiceAttributeResponse::GetPDU(
   if (cont_state.size() == sizeof(uint32_t)) {
     bytes_skipped = pw::bytes::ConvertOrderFrom(cpp20::endian::big,
                                                 cont_state.To<uint32_t>());
-  } else if (cont_state.size() != 0) {
+  } else if (!cont_state.empty()) {
     // We don't generate continuation states of any other length.
     return nullptr;
   }
@@ -866,7 +877,8 @@ ServiceSearchAttributeRequest::ServiceSearchAttributeRequest()
 ServiceSearchAttributeRequest::ServiceSearchAttributeRequest(
     const ByteBuffer& params) {
   DataElement search_pattern;
-  size_t read_size = DataElement::Read(&search_pattern, params);
+  // This only includes UUIDs in one sequence.
+  size_t read_size = DataElement::Read(&search_pattern, params, 1);
   if ((read_size == 0) ||
       (search_pattern.type() != DataElement::Type::kSequence)) {
     bt_log(TRACE, "sdp", "failed to read search pattern");
@@ -914,7 +926,7 @@ ServiceSearchAttributeRequest::ServiceSearchAttributeRequest(
 
   size_t elem_size = ReadAttributeIDList(
       params.view(read_size), &attribute_ranges_, kMaxAttributeRangesInRequest);
-  if (attribute_ranges_.size() == 0) {
+  if (attribute_ranges_.empty()) {
     max_attribute_byte_count_ = 0;
     return;
   }
@@ -937,9 +949,9 @@ ServiceSearchAttributeRequest::ServiceSearchAttributeRequest(
 
 bool ServiceSearchAttributeRequest::valid() const {
   return (max_attribute_byte_count_ >= kMinMaximumAttributeByteCount) &&
-         (service_search_pattern_.size() > 0) &&
+         (!service_search_pattern_.empty()) &&
          (service_search_pattern_.size() <= kMaxServiceSearchSize) &&
-         (attribute_ranges_.size() > 0) &&
+         (!attribute_ranges_.empty()) &&
          (attribute_ranges_.size() <= kMaxAttributeRangesInRequest);
 }
 
@@ -1023,7 +1035,7 @@ bool ServiceSearchAttributeResponse::complete() const {
 
 fit::result<Error<>> ServiceSearchAttributeResponse::Parse(
     const ByteBuffer& buf) {
-  if (complete() && attribute_lists_.size() != 0) {
+  if (complete() && !attribute_lists_.empty()) {
     // This response was previously complete and non-empty
     bt_log(TRACE, "sdp", "can't parse into a complete response");
     PW_DCHECK(!partial_response_);
@@ -1053,7 +1065,7 @@ fit::result<Error<>> ServiceSearchAttributeResponse::Parse(
     return ToResult(HostError::kPacketMalformed);
   }
 
-  if (cont_state_view.size() == 0) {
+  if (cont_state_view.empty()) {
     continuation_state_ = nullptr;
   } else {
     continuation_state_ = NewBuffer(cont_state_view.size());
@@ -1061,7 +1073,7 @@ fit::result<Error<>> ServiceSearchAttributeResponse::Parse(
   }
 
   auto attribute_lists_bytes = buf.view(read_size, attribute_lists_byte_count);
-  if (partial_response_ || ContinuationState().size()) {
+  if (partial_response_ || !ContinuationState().empty()) {
     // Append to the incomplete buffer.
     size_t new_partial_size = attribute_lists_byte_count;
     if (partial_response_) {
@@ -1176,7 +1188,7 @@ MutableByteBufferPtr ServiceSearchAttributeResponse::GetPDU(
   if (cont_state.size() == sizeof(uint32_t)) {
     bytes_skipped = pw::bytes::ConvertOrderFrom(cpp20::endian::big,
                                                 cont_state.To<uint32_t>());
-  } else if (cont_state.size() != 0) {
+  } else if (!cont_state.empty()) {
     // We don't generate continuation states of any other length.
     return nullptr;
   }

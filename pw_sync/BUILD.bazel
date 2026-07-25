@@ -13,7 +13,7 @@
 # the License.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_python//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
+load("@sphinxdocs//sphinxdocs:sphinx_docs_library.bzl", "sphinx_docs_library")
 load(
     "//pw_build:compatibility.bzl",
     "host_backend_alias",
@@ -343,7 +343,6 @@ cc_library(
         "public_overrides",
     ],
     tags = ["noclangtidy"],
-    target_compatible_with = incompatible_with_mcu(),
     deps = [
         ":binary_semaphore",
         ":thread_notification.facade",
@@ -361,7 +360,6 @@ cc_library(
         "public_overrides",
     ],
     tags = ["noclangtidy"],
-    target_compatible_with = incompatible_with_mcu(),
     deps = [
         ":binary_semaphore_thread_notification_backend",
         ":timed_thread_notification.facade",

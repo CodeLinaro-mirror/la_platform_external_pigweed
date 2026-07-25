@@ -109,7 +109,7 @@ infrastructure.
 
 * **Versioned format macro**: ``pw_enum`` generates a macro to use in the format
   string for the enum. The macro is named for the namespace and enum name
-  (e.g. ``MY_NESTED_PKG_MY_ENUM``). The macro evaluates to a string literal
+  (e.g. ``MY_NESTED_PKG_MY_ENUM_FMT``). The macro evaluates to a string literal
   that can be concatenated into a format string.
 
   The macro is versioned based on the enum's contents. The version changes
@@ -145,8 +145,8 @@ unique domain and its value are logged together to prevent collisions and suppor
 reliable detokenization), you can use the versioned logging macro:
 
 * **Versioned argument macro**: Include :cs:`pw_log/tokenized_args.h` and use
-  :cc:`PW_LOG_ENUM_VERSIONED(value)` as the argument to the log statement,
-  paired with the format specifier :cc:`PW_LOG_ENUM_VERSIONED_FMT()`.
+  :cc:`PW_LOG_ENUM_VERSIONED` as the argument to the log statement,
+  paired with the format specifier :cc:`PW_LOG_ENUM_VERSIONED_FMT`.
 
 When using a tokenizing logging backend, the format macro evaluates to a nested
 token format specifier (e.g. ``"${$#%08" PRIx32 "}#%08" PRIx32``), and

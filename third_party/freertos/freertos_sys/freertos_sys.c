@@ -12,14 +12,19 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-#include <cstdint>
-#include <type_traits>
-
 #include "FreeRTOS.h"
+#include "task.h"
 
-static_assert(configTICK_RATE_HZ == 1000,
-              "FreeRTOS configTICK_RATE_HZ must be 1000 to match "
-              "pw_time's TICKS_PER_SEC");
+UBaseType_t freertos_sys_taskENTER_CRITICAL_FROM_ISR(void) {
+  return taskENTER_CRITICAL_FROM_ISR();
+}
 
-static_assert(std::is_same<TickType_t, uint32_t>::value,
-              "FreeRTOS TickType_t must be uint32_t");
+void freertos_sys_taskEXIT_CRITICAL_FROM_ISR(UBaseType_t mask) {
+  taskEXIT_CRITICAL_FROM_ISR(mask);
+}
+
+void freertos_sys_taskENTER_CRITICAL(void) { taskENTER_CRITICAL(); }
+
+void freertos_sys_taskEXIT_CRITICAL(void) { taskEXIT_CRITICAL(); }
+
+void freertos_sys_taskYIELD(void) { taskYIELD(); }

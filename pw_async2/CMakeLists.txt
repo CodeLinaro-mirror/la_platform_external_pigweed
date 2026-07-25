@@ -397,6 +397,7 @@ if("cxx_std_20" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
       coro_task.cc
     PRIVATE_DEPS
       pw_assert.check
+      pw_bytes.alignment
       pw_log
     PUBLIC_DEPS
       pw_allocator

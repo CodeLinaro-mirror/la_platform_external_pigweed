@@ -59,6 +59,7 @@ static constexpr auto kSignalingChannelExtendedResponseTimeout = std::chrono::se
 static_assert(kSignalingChannelExtendedResponseTimeout >= std::chrono::seconds(60));
 static_assert(kSignalingChannelExtendedResponseTimeout <= std::chrono::seconds(300));
 static constexpr pw::chrono::SystemClock::duration kPwSignalingChannelExtendedResponseTimeout = std::chrono::seconds(60);
+static constexpr pw::chrono::SystemClock::duration kPwMaxSignalingChannelExtendedResponseTimeout = std::chrono::seconds(300);
 
 // L2CAP channel identifier uniquely identifies fixed and connection-oriented
 // channels over a logical link.
@@ -106,12 +107,17 @@ struct FrameCheckSequence {
 inline constexpr FrameCheckSequence kInitialFcsValue = {0};
 
 // The L2CAP MTU defines the maximum SDU size and is asymmetric. The following are the minimum and
-// default MTU sizes that a L2CAP implementation must support (see Core Spec v5.0, Vol 3, Part A,
-// Section 5.1).
+// default MTU sizes that a L2CAP implementation must support (see Core Spec v6.3, Vol 3, Part A,
+// 5.1).
 inline constexpr uint16_t kDefaultMTU = 672;
 inline constexpr uint16_t kMinACLMTU = 48;
 inline constexpr uint16_t kMinLEMTU = 23;
 inline constexpr uint16_t kMaxMTU = 0xFFFF;
+
+// The L2CAP MPS defines the maximum PDU payload size. The following are the minimum and maximum
+// MPS sizes for LE Credit Based Flow Control modes (see Core Spec v6.3, Vol 3, Part A, 4.22).
+inline constexpr uint16_t kMinLEMPS = 23;
+inline constexpr uint16_t kMaxLEMPS = 65533;
 
 // The maximum length of a L2CAP B-frame information payload.
 inline constexpr uint16_t kMaxBasicFramePayloadSize = 65535;
@@ -136,6 +142,18 @@ static constexpr uint8_t kErtmMaxInboundRetransmissions = 0;  // Infinite retran
 static constexpr uint16_t kMaxInboundPduPayloadSize = std::numeric_limits<uint16_t>::max() -
                                                       sizeof(internal::EnhancedControlField) -
                                                       sizeof(FrameCheckSequence);
+
+// See Core Spec v6.3, Volume 3, Part A, Sec 8.6.2.1. We can send as large of a PDU as the peer can
+// decode and receive. Like kMaxInboundPduPayloadSize, this value is for the information payload
+// field of an I-Frame, which is bounded by the 16-bit length field together with frame header and
+// footer overhead. We limit our outbound PDU payload size to this value to avoid segmentation of
+// outbound SDUs across multiple I-Frames.
+static constexpr uint16_t kMaxOutboundPduPayloadSize = std::numeric_limits<uint16_t>::max() -
+                                                       sizeof(internal::EnhancedControlField) -
+                                                       sizeof(FrameCheckSequence);
+
+// Number of credits given to the peer for peer-to-local L2CAP LE CoC transmission.
+inline constexpr uint16_t kLocalRxCredits = 64;
 
 // Channel configuration option type field (Core Spec v5.1, Vol 3, Part A, Section 5):
 enum class OptionType : uint8_t {
@@ -531,4 +549,3 @@ struct LEFlowControlCreditParams {
 } __attribute__((packed));
 
 }  // namespace bt::l2cap
-

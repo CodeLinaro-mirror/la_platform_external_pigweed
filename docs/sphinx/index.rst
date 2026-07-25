@@ -62,11 +62,11 @@ Get started
 ----------------------
 What's new in Pigweed?
 ----------------------
-.. include:: changelog/2026/05.rst
+.. include:: changelog/2026/06.rst
    :start-after: .. changelog_highlights_start
    :end-before: .. changelog_highlights_end
 
-And more! See :doc:`changelog/2026/05`.
+And more! See :doc:`changelog/2026/06`.
 
 ----------------
 What is Pigweed?
@@ -189,5 +189,6 @@ Talk to us
    third_party_support
    showcases/index
    community/index
+   security/index
    Blog <blog/index>
    api/index

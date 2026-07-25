@@ -40,3 +40,13 @@ cc_library_static {
         "pw_string",
     ],
 }
+
+rust_library {
+    name: "libpw_base64",
+    crate_name: "pw_base64",
+    srcs: ["rust/pw_base64/lib.rs"],
+    cfgs: ["feature=\"std\""],
+    rustlibs: ["libpw_status", "libpw_stream"],
+    vendor_available: true,
+    host_supported: true,
+}

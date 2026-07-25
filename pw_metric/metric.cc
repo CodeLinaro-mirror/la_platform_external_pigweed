@@ -14,13 +14,15 @@
 
 #include "pw_metric/metric.h"
 
+#include <algorithm>
 #include <array>
-#include <atomic>
-#include <limits>
+#include <cstddef>
+#include <cstdint>
 
 #include "pw_assert/check.h"
 #include "pw_log/log.h"
-#include "pw_numeric/checked_arithmetic.h"
+#include "pw_metric/config.h"
+#include "pw_metric/list.h"
 #include "pw_span/span.h"
 #include "pw_tokenizer/base64.h"
 
@@ -53,104 +55,98 @@ const char* Indent(int level) {
 
 }  // namespace
 
-// Enable easier registration when used as a member.
-Metric::Metric(Token name, float value, MetricList& metrics)
-    : Metric(name, value) {
-  metrics.list().push_front(*this);
-}
-Metric::Metric(Token name, uint32_t value, MetricList& metrics)
-    : Metric(name, value) {
+UntypedMetric::UntypedMetric(Token name, Type type, MetricList& metrics)
+    : UntypedMetric(name, type) {
   metrics.list().push_front(*this);
 }
 
-Metric::~Metric() {
+UntypedMetric::~UntypedMetric() {
   if (!unlisted()) {
     unlist();
   }
 }
 
-float Metric::as_float() const {
-  PW_DCHECK(is_float());
-  return float_.load(std::memory_order_relaxed);
-}
-
-uint32_t Metric::as_int() const {
-  PW_DCHECK(is_int());
-  return uint_.load(std::memory_order_relaxed);
-}
-
-void Metric::Increment(uint32_t amount) {
-  PW_DCHECK(is_int());
-
-  uint32_t value = uint_.load();
-  uint32_t updated;
-
-  if (value == std::numeric_limits<uint32_t>::max()) {
-    return;
-  }
-
-  do {
-    if (!CheckedAdd(value, amount, updated)) {
-      updated = std::numeric_limits<uint32_t>::max();
-    }
-  } while (!uint_.compare_exchange_weak(value, updated));
-}
-
-void Metric::Decrement(uint32_t amount) {
-  PW_DCHECK(is_int());
-
-  uint32_t value = uint_.load();
-  uint32_t updated;
-
-  do {
-    if (value == 0) {
-      return;
-    }
-
-    if (!CheckedSub(value, amount, updated)) {
-      updated = 0;
-    }
-  } while (!uint_.compare_exchange_weak(value, updated));
-}
-
-void Metric::SetInt(uint32_t value) {
-  PW_DCHECK(is_int());
-  uint_.store(value, std::memory_order_relaxed);
-}
-
-void Metric::SetFloat(float value) {
-  PW_DCHECK(is_float());
-  float_.store(value, std::memory_order_relaxed);
-}
-
-void Metric::Dump(int level, bool last) const {
+void UntypedMetric::Dump(int level, bool last) const {
   Base64EncodedToken encoded_name(name());
   const char* indent = Indent(level);
   const char* comma = last ? "" : ",";
-  if (is_float()) {
-    // Variadic macros promote float to double. Explicitly cast here to
-    // acknowledge this and allow projects to use -Wdouble-promotion.
-    PW_LOG_INFO("%s \"%s\": %f%s",
-                indent,
-                encoded_name.value(),
-                static_cast<double>(as_float()),
-                comma);
-  } else {
-    PW_LOG_INFO("%s \"%s\": %u%s",
-                indent,
-                encoded_name.value(),
-                static_cast<unsigned int>(as_int()),
-                comma);
+  switch (type()) {
+    case kTypeFloat: {
+      const auto& m = static_cast<const TypedMetric<float>&>(*this);
+      // Variadic macros promote float to double. Explicitly cast here to
+      // acknowledge this and allow projects to use -Wdouble-promotion.
+      PW_LOG_INFO("%s \"%s\": %f%s",
+                  indent,
+                  encoded_name.value(),
+                  static_cast<double>(m.value()),
+                  comma);
+      break;
+    }
+    case kTypeUint32: {
+      const auto& m = static_cast<const TypedMetric<uint32_t>&>(*this);
+      PW_LOG_INFO("%s \"%s\": %u%s",
+                  indent,
+                  encoded_name.value(),
+                  static_cast<unsigned int>(m.value()),
+                  comma);
+      break;
+    }
+#if PW_METRIC_CONFIG_ENABLE_64BIT
+    case kTypeUint64: {
+      const auto& m = static_cast<const TypedMetric<uint64_t>&>(*this);
+      PW_LOG_INFO("%s \"%s\": %llu%s",
+                  indent,
+                  encoded_name.value(),
+                  static_cast<unsigned long long>(m.value()),
+                  comma);
+      break;
+    }
+    case kTypeInt64: {
+      const auto& m = static_cast<const TypedMetric<int64_t>&>(*this);
+      PW_LOG_INFO("%s \"%s\": %lld%s",
+                  indent,
+                  encoded_name.value(),
+                  static_cast<long long>(m.value()),
+                  comma);
+      break;
+    }
+#endif  // PW_METRIC_CONFIG_ENABLE_64BIT
   }
 }
 
-void Metric::Dump(const MetricList& metrics, int level) {
+float UntypedMetric::as_float() const {
+  PW_DCHECK(is_float());
+  if (is_float()) {
+    return static_cast<const TypedMetric<float>*>(this)->value();
+  }
+  return 0.0f;
+}
+
+uint32_t UntypedMetric::as_int() const {
+  PW_DCHECK(is_uint32());
+  if (is_uint32()) {
+    return static_cast<const TypedMetric<uint32_t>*>(this)->value();
+  }
+  return 0;
+}
+
+void UntypedMetric::Dump(const MetricList& metrics, int level) {
   const auto& list = metrics.list();
   auto iter = list.begin();
   while (iter != list.end()) {
-    const Metric& m = *iter++;
+    const UntypedMetric& m = *iter++;
     m.Dump(level, iter == list.end());
   }
+}
+
+void TypedMetric<uint32_t>::Increment(uint32_t amount) {
+  PW_DCHECK(is_uint32());
+  internal::SaturatedIncrement(value_, amount);
+}
+
+void TypedMetric<uint32_t>::Decrement(uint32_t amount) {
+  PW_DCHECK(is_uint32());
+  internal::SaturatedDecrement(value_, amount);
 }
 
 Group::Group(Token name, GroupList& groups) : name_(name) {
@@ -177,7 +173,7 @@ void Group::Dump(int level, bool last) const {
   const char* comma = last ? "" : ",";
   PW_LOG_INFO("%s\"%s\": {", indent, encoded_name.value());
   Group::Dump(children(), level + 1);
-  Metric::Dump(metrics(), level + 1);
+  UntypedMetric::Dump(metrics(), level + 1);
   PW_LOG_INFO("%s}%s", indent, comma);
 }
 
