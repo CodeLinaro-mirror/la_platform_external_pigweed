@@ -19,18 +19,18 @@ module(
 )
 
 bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
-bazel_dep(name = "aspect_rules_js", version = "2.3.8")
+bazel_dep(name = "aspect_rules_js", version = "2.9.2")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
-bazel_dep(name = "boringssl", version = "0.20241024.0")
+bazel_dep(name = "boringssl", version = "0.20260730.0")
 
 # TODO: https://github.com/google/emboss/issues/164 - Wire up the emboss repo to
 # LINT.IfChange(emboss)
 bazel_dep(name = "emboss", version = "2025.1003.000719", repo_name = "com_google_emboss")
 
 # LINT.ThenChange(/pw_package/py/pw_package/packages/emboss.py:emboss)
-bazel_dep(name = "freertos", version = "10.5.1.bcr.4")
+bazel_dep(name = "freertos", version = "11.1.0.bcr.3")
 bazel_dep(name = "fuzztest", version = "20260219.0")
-bazel_dep(name = "gazelle", version = "0.48.0", repo_name = "bazel_gazelle")
+bazel_dep(name = "gazelle", version = "0.52.2", repo_name = "bazel_gazelle")
 
 # When this version is bumped, remove the patch referenced below if included
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google_googletest")
@@ -39,7 +39,7 @@ bazel_dep(name = "nanopb", version = "0.4.9.1.bcr.3")
 bazel_dep(name = "mbedtls", version = "3.6.5")
 bazel_dep(name = "pico-sdk", version = "2.2.2-develop.bcr.20260420-79b38e95")
 bazel_dep(name = "picotool", version = "2.2.1-develop.bcr.20260623-7ac0c2a")
-bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "platforms", version = "1.1.0")
 
 # LINT.IfChange(protobuf)
 bazel_dep(name = "protobuf", version = "33.5", repo_name = "com_google_protobuf")
@@ -47,15 +47,15 @@ bazel_dep(name = "protobuf", version = "33.5", repo_name = "com_google_protobuf"
 
 bazel_dep(name = "re2", version = "2025-11-05.bcr.1")
 bazel_dep(name = "rules_android", version = "0.7.2")
-bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "rules_cc", version = "0.2.22")
 bazel_dep(name = "rules_fuzzing", version = "0.6.0")
-bazel_dep(name = "rules_go", version = "0.60.0", repo_name = "io_bazel_rules_go")
-bazel_dep(name = "rules_java", version = "9.3.0")
+bazel_dep(name = "rules_go", version = "0.62.0", repo_name = "io_bazel_rules_go")
+bazel_dep(name = "rules_java", version = "9.7.0")
 bazel_dep(name = "rules_jni", version = "0.11.1")
-bazel_dep(name = "rules_jvm_external", version = "6.9")
+bazel_dep(name = "rules_jvm_external", version = "7.1")
 bazel_dep(name = "rules_libusb", version = "0.1.0-rc2.bcr.1")
 bazel_dep(name = "rules_license", version = "1.0.0")
-bazel_dep(name = "rules_nodejs", version = "6.7.4")
+bazel_dep(name = "rules_nodejs", version = "6.7.5")
 bazel_dep(name = "rules_platform", version = "0.1.0")
 bazel_dep(name = "rules_probe_rs", version = "0.0.6")
 bazel_dep(name = "rules_python", version = "1.8.5")
@@ -78,7 +78,7 @@ bazel_dep(name = "rules_mypy", version = "0.41.0", dev_dependency = True)
 # Require rules_foreign_cc to be at least 0.13.0, to resolve a `rule() got
 # unexpected keyword argument 'incompatible_use_toolchain_transition'` error.
 # rules_foreign_cc@0.13.0 removes that keyword argument.
-bazel_dep(name = "rules_foreign_cc", version = "0.13.0")
+bazel_dep(name = "rules_foreign_cc", version = "0.15.1")
 
 # Require aspect_rules_esbuild to be at least 0.25.1, to resolve a `rule() got
 # unexpected keyword argument 'incompatible_use_toolchain_transition'` error.
@@ -229,10 +229,9 @@ pw_rust = use_extension("//pw_toolchain/rust:extensions.bzl", "pw_rust")
 RUST_VERSION = "git_revisions:d32e620a107b5b3dccd9ddb53fa124956a92b589,a3f244e2d5550e110daee562b88bee247b75d66c"
 
 # TODO(b/488384121): Setup a roller
-# ROLL: Warning: this variable is automatically updated.
-# ROLL: Last updated 2026-07-11.
-# ROLL: By https://cr-buildbucket.appspot.com/build/8676541510916325537.
-RUST_ANALYZER_VERSION = "git_revision:29677075a141e121789e3b25ff3e40e79207b442"
+# ROLL: Warning: this is automatically updated by
+# ROLL: https://cr-buildbucket.appspot.com/build/8674638973472363457
+RUST_ANALYZER_VERSION = "git_revision:61504e12b88ba8b251aabca786a94973e4010a12"
 
 RUST_BINDGEN_VERSION = "git_revisions:93726885850c20847ac445664bc7bb2b827d9642,deb6854eec93529b2bd30178d400ad2ee7665cd4"
 
@@ -543,7 +542,7 @@ use_repo(cipd_ext, bloaty = "pigweed.bloaty")
 cipd_ext.require(
     name = "pigweed.buildifier",
     packages = {
-        "infra/3pp/tools/buildifier/${platform}": "version:3@v8.2.1",
+        "infra/3pp/tools/buildifier/${platform}": "version:3@v8.5.1",
     },
 )
 use_repo(cipd_ext, buildifier = "pigweed.buildifier")
@@ -552,7 +551,7 @@ use_repo(cipd_ext, buildifier = "pigweed.buildifier")
 cipd_ext.require(
     name = "pigweed.gn",
     packages = {
-        "gn/gn/${platform}": "git_revision:97b68a0bb62b7528bc3491c7949d6804223c2b82",
+        "gn/gn/${platform}": "git_revision:4a060c55dcc5380837a8684949b74400e929b85e",
     },
 )
 use_repo(cipd_ext, gn = "pigweed.gn")
@@ -561,7 +560,7 @@ use_repo(cipd_ext, gn = "pigweed.gn")
 cipd_ext.require(
     name = "pigweed.go",
     packages = {
-        "infra/3pp/tools/go/${platform}": "version:3@1.24.12",
+        "infra/3pp/tools/go/${platform}": "version:3@1.26.5",
     },
 )
 use_repo(cipd_ext, go = "pigweed.go")
@@ -661,7 +660,7 @@ use_repo(doxygen_extension, "doxygen")
 # ==============================
 
 node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node", dev_dependency = True)
-node.toolchain(node_version = "20.12.1")
+node.toolchain(node_version = "26.5.0")
 
 npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm", dev_dependency = True)
 npm.npm_translate_lock(
@@ -689,8 +688,8 @@ bazel_dep(name = "fuchsia_infra", dev_dependency = True)
 git_override(
     module_name = "fuchsia_infra",
     # ROLL: Warning: this is automatically updated by
-    # ROLL: https://cr-buildbucket.appspot.com/build/8675251823933831217
-    commit = "07bb99a86961d200a29c35f051139ddbbdce6024",
+    # ROLL: https://cr-buildbucket.appspot.com/build/8674617646015328289
+    commit = "d3c671298961c394ac3587702925eead33a975cf",
     remote = "https://fuchsia.googlesource.com/fuchsia-infra-bazel-rules",
 )
 

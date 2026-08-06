@@ -30,7 +30,7 @@ Key features of ``pw_metric``:
   ``pw_metric`` supports automatic aggregation of metrics. This is optional but
   convenient in many cases.
 
-- **Simple design** - There are only two core data structures: ``Metric`` and
+- **Simple design** - There are only two core data structures: ``UntypedMetric`` (and its derived class ``TypedMetric``) and
   ``Group``, which are both simple to understand and use. The supported metric
   types are ``uint32_t``, ``float``, and ``uint64_t``. This module does not
   support complicated aggregations like running average or min/max.
@@ -156,7 +156,7 @@ Metrics API reference
 
 The metrics API consists of just a few components:
 
-- The core data structures ``pw::metric::Metric`` and ``pw::metric::Group``
+- The core data structures ``pw::metric::UntypedMetric`` / ``pw::metric::TypedMetric`` and ``pw::metric::Group``
 - The macros for scoped metrics and groups ``PW_METRIC`` and
   ``PW_METRIC_GROUP``
 - The macros for globally registered metrics and groups
@@ -248,9 +248,10 @@ This 4-bit discriminator allows up to 16 types, currently supporting:
 - ``kTypeFloat`` (``0x10000000``)
 - ``kTypeUint64`` (``0x20000000``) (only when 64-bit is enabled)
 - ``kTypeInt64`` (``0x30000000``) (only when 64-bit is enabled)
-
-The remaining slots are reserved for future types (e.g., ``int32_t``,
-``double``).
+- ``kTypeBool`` (``0x40000000``)
+- ``kTypeInt32`` (``0x50000000``)
+- ``kTypeDouble`` (``0x60000000``) (only when 64-bit is enabled)
+- ``kTypeToken`` (``0x70000000``)
 
 Using a 28-bit token still provides a very large token space (over 268 million
 possible values), keeping the probability of a name collision extremely low
@@ -337,6 +338,63 @@ The primary way to interact with metrics is through the
       operations, as floating-point addition is prone to precision loss when
       accumulating small values.
 
+.. cpp:class:: template<> pw::metric::TypedMetric<bool> : public pw::metric::UntypedMetric
+
+   .. cpp:function:: void Set(bool value)
+
+      Atomically set the metric to the given value.
+
+   .. cpp:function:: bool value() const
+
+      Return the current value of the metric.
+
+.. cpp:class:: template<> pw::metric::TypedMetric<int32_t> : public pw::metric::UntypedMetric
+
+   .. cpp:function:: void Increment(int32_t amount = 1)
+
+      Atomically increment the metric by the given amount (saturating to max).
+
+   .. cpp:function:: void Decrement(int32_t amount = 1)
+
+      Atomically decrement the metric by the given amount (saturating to min).
+
+   .. cpp:function:: void Set(int32_t value)
+
+      Atomically set the metric to the given value.
+
+   .. cpp:function:: int32_t value() const
+
+      Return the current value of the metric.
+
+.. cpp:class:: template<> pw::metric::TypedMetric<double> : public pw::metric::UntypedMetric
+
+   .. cpp:function:: void Set(double value)
+
+      Atomically set the metric to the given value.
+
+   .. cpp:function:: double value() const
+
+      Return the current value of the metric.
+
+   .. note::
+      ``TypedMetric<double>`` does not offer ``Increment()`` or ``Decrement()``
+      operations for the same reason as ``TypedMetric<float>``.
+
+.. cpp:struct:: pw::metric::TokenValue
+
+   A wrapper type representing a 32-bit tokenized string value. Used to
+   specialize ``TypedMetric<TokenValue>``.
+
+.. cpp:class:: template<> pw::metric::TypedMetric<TokenValue> : public pw::metric::UntypedMetric
+
+   .. cpp:function:: void Set(TokenValue value)
+
+      Atomically set the metric to the given token value.
+
+   .. cpp:function:: TokenValue value() const
+
+      Return the current token value of the metric.
+
 .. _module-pw_metric-group:
 
 Group
@@ -413,7 +471,7 @@ tokenizing the metric and group names.
      added to the given group.
 
    The macro declares a variable or member named "name" with type
-   ``pw::metric::Metric``, and works in three contexts: global, local, and
+   ``pw::metric::TypedMetric<T>``, and works in three contexts: global, local, and
    member.
 
    If the ``_STATIC`` variant is used, the macro declares a variable with static
@@ -504,7 +562,7 @@ tokenizing the metric and group names.
 
 .. cpp:function:: PW_METRIC_GLOBAL(identifier, name, value)
 
-   Declare a ``pw::metric::Metric`` with name name, and register it in the
+   Declare a ``pw::metric::TypedMetric<T>`` with name name, and register it in the
    global metrics list ``pw::metric::global_metrics``.
 
    Example:
@@ -756,8 +814,8 @@ constructing the metric tree, or do the metric construction in a single thread
 (e.g. a boot/init thread). The same applies for destruction, though we do not
 advise destructing metrics or groups.
 
-Individual metrics have atomic ``Increment()``, ``Set()``, and the value
-accessors ``as_float()`` and ``as_int()`` which don't require separate
+Individual metrics (``TypedMetric`` instances) have atomic ``Increment()``,
+``Set()``, and the value accessor ``value()`` which don't require separate
 synchronization, and can be used from ISRs.
 
 .. attention::
@@ -999,6 +1057,53 @@ chosen some points on the tradeoff curve:
   cases for both e.g. ``PW_METRIC`` and ``PW_METRIC_GLOBAL``. We'd prefer to
   have a well-tested upstream solution for these use cases rather than have
   customers re-implement one of these.
+
+----------------
+Migration Guide
+----------------
+With the addition of strongly-typed metrics (including 64-bit integers, doubles,
+booleans, and tokens), the legacy ``pw::metric::Metric`` class and untyped value
+accessors ``as_int()`` and ``as_float()`` are deprecated and removed in favor of
+type-safe metric representations.
+
+Migrating legacy ``pw::metric::Metric``
+---------------------------------------
+Existing code using ``pw::metric::Metric`` should migrate to
+``pw::metric::TypedMetric<T>`` or ``pw::metric::UntypedMetric``:
+
+* When defining metrics, prefer ``PW_METRIC`` or ``PW_METRIC_TYPED`` macros,
+  which declare type-safe ``TypedMetric<T>`` instances automatically:
+
+  .. code-block:: cpp
+
+     // Before (legacy):
+     pw::metric::Metric my_metric("my_metric", 42u);
+
+     // After:
+     PW_METRIC(my_metric, "my_metric", 42u);
+     // or explicitly:
+     pw::metric::TypedMetric<uint32_t> my_metric("my_metric", 42u);
+
+* Functions that process metric trees generically should take
+  ``const pw::metric::UntypedMetric&`` instead of ``const pw::metric::Metric&``.
+
+Migrating accessors ``as_int()`` and ``as_float()``
+---------------------------------------------------
+The ``as_int()`` and ``as_float()`` methods on metric objects have been
+replaced with typed accessors:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Legacy Accessor
+     - Replacement Accessor
+     - Description
+   * - ``as_int()``
+     - ``as_int32()`` / ``as_uint32()`` / ``value()``
+     - Use ``value()`` on a ``TypedMetric<uint32_t>``, or type-checked ``as_int32()`` / ``as_uint32()`` on an ``UntypedMetric``.
+   * - ``as_float()``
+     - ``as_float()`` / ``as_double()`` / ``value()``
+     - Use ``value()`` on a ``TypedMetric<float>``, or ``as_double()`` for double precision.
 
 ----------------
 Roadmap & Status
