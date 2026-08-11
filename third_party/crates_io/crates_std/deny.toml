@@ -20,9 +20,6 @@ unmaintained = "workspace"
 
 [bans]
 skip = [
-    { crate = "embedded-hal", reason = "multiple versions" },
-    { crate = "riscv", reason = "multiple versions" },
-    { crate = "riscv-macros", reason = "multiple versions" },
 ]
 
 [licenses]

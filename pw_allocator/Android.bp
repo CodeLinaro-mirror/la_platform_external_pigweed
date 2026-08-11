@@ -38,6 +38,7 @@ cc_library {
     export_static_lib_headers: [
         "pw_bytes",
         "pw_containers_intrusive_lists",
+        "pw_enum",
         "pw_metric",
         "pw_numeric",
         "pw_preprocessor",
@@ -54,16 +55,21 @@ cc_library {
         "block/poisonable.cc",
         "block_allocator.cc",
         "buddy_allocator.cc",
+        "bump_allocator.cc",
         "chunk_pool.cc",
         "control_block.cc",
         "fallback_allocator.cc",
         "fragmentation.cc",
+        "guarded_allocator.cc",
         "libc_allocator.cc",
         "managed_ptr.cc",
+        "null_allocator.cc",
+        "pmr_allocator.cc",
     ],
     static_libs: [
         "pw_bytes",
         "pw_containers_intrusive_lists",
+        "pw_enum",
         "pw_metric",
         "pw_numeric",
         "pw_preprocessor",
@@ -71,5 +77,27 @@ cc_library {
         "pw_span",
         "pw_status",
         "pw_tokenizer",
+    ],
+}
+
+cc_library_static {
+    name: "pw_allocator_async_pool",
+    export_include_dirs: [
+        "public",
+    ],
+    defaults: [
+        "pw_android_common_backends",
+        "pw_android_common_target_support",
+    ],
+    srcs: [
+        "async_pool.cc",
+    ],
+    static_libs: [
+        "pw_allocator",
+        "pw_async2",
+    ],
+    export_static_lib_headers: [
+        "pw_allocator",
+        "pw_async2",
     ],
 }

@@ -39,6 +39,8 @@ Each of the sections below represents a workflow. Summary:
 * rst: Align with Pigweed's reStructuredText (reST) style guide.
 * changelog: Update the Pigweed changelog.
 * doxygen: Create C/C++ API reference content.
+* security: Annotate a vulernability false positive.
+* bulletin: Create a security bulletin for a fixed vulnerability.
 
 All workflows follow this pattern:
 
@@ -56,11 +58,13 @@ Triggers:
 * "rest formatting"
 * The user is creating a significant amount of new documentation
   and has asked for help getting it ready to publish.
+* A workflow (such as `bulletin`) explicitly requires formatting of generated
+  RST files
 
 Guards:
 
 * Do not waste time on reST formatting for first draft content that
-  is likely to change a lot.
+  is likely to change a lot, unless required as a completion step by a workflow.
 * When the main goal requires only minor docs updates, do not touch
   reST that's unrelated to the main goal.
 
@@ -92,3 +96,30 @@ Guards:
 * "search the doxygen docs"
 
 Path: `//docs/agents/doxygen/AGENTS.md`
+
+### security
+
+Triggers:
+
+* "add a security note to MySymbol in my_file.h"
+
+Guards:
+
+* "add a comment to MySymbol"
+* "analyze this security note"
+
+Path: `//docs/agents/security/AGENTS.md`
+
+### bulletin
+
+Triggers:
+
+* "create a security bulletin"
+* "update the security bulletin"
+
+Guards:
+
+* "what CL fixed b/8675309"
+* "search the security bulletins"
+
+Path: `//docs/agents/bulletin/AGENTS.md`

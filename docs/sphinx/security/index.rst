@@ -18,6 +18,7 @@ If you have a concern about Pigweed's security, please do not hesitate to
 
    Report a vulnerability <../contributing/security>
    Agentic threat model <threat_model>
+   Handling false positives <false_positives>
 
 .. _docs-security-bulletins:
 
@@ -37,3 +38,5 @@ able to stay up-to-date.
 
 .. toctree::
    :maxdepth: 2
+
+   2026/index
